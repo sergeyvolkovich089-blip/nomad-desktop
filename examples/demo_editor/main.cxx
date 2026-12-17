@@ -296,6 +296,9 @@ int main(int argc, char **argv) {
   desc.height = 420;
   desc.title = "Giraffa Live Notes";
   desc.app_id = "giraffa-demo-editor";
+  // Opt into project restore (geometry + state); without snapshot callbacks
+  // libdisplay answers Unsupported, so the WM saves layout only.
+  desc.state_persistence = true;
 
   auto surface_opt = conn.create_surface(desc);
   if (!surface_opt) {

@@ -454,8 +454,13 @@ struct ShellSurfaceContent::Painter {
         }());
         text(d.x + 10, d.y + d.height * 0.5f, rc.hint, 11.0f, st.muted_fg, 400, d.width - 20);
       } else {
-        for (const auto &chp : rc.chips) {
+        for (std::size_t ci = 0; ci < rc.chips.size(); ++ci) {
+          const auto &chp = rc.chips[ci];
           const RectF d{r.x + 10, y - 6, r.width - 20, 24};
+          // Clickable (added after the card, so it wins the hit test).
+          if (rc.kind == RailCardKind::Shelf) {
+            add_hit(d, "shelf-item-" + std::to_string(ci));
+          }
           c.fill_rect(d, Radii{8, 8, 8, 8}, st.card_bg);
           c.draw_borders(d, uniform_border(1.0f, st.accent, Radii{8, 8, 8, 8}));
           text(d.x + 8, d.y + d.height * 0.5f, chp, 11.0f, st.fg, 600, d.width - 16);

@@ -77,6 +77,7 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
   cfg.trash_vault_dir = doc.get_string_or("paths", "trash_vault_dir", "");
   cfg.launch_memory_path = doc.get_string_or("paths", "launch_memory_path", "");
   cfg.projects_dir = doc.get_string_or("paths", "projects_dir", "");
+  cfg.apps_dir = doc.get_string_or("paths", "apps_dir", "");
 
   cfg.theme = doc.get_string_or("session", "theme", "");
   cfg.locale = doc.get_string_or("session", "locale", "en-US");
@@ -136,6 +137,9 @@ ConfigDocument SessionConfig::to_document() const {
   doc.set_string("paths", "trash_vault_dir", trash_vault_dir);
   doc.set_string("paths", "launch_memory_path", launch_memory_path);
   doc.set_string("paths", "projects_dir", projects_dir);
+  if (!apps_dir.empty()) {
+    doc.set_string("paths", "apps_dir", apps_dir);
+  }
 
   doc.set_string("session", "theme", theme);
   doc.set_string("session", "locale", locale);

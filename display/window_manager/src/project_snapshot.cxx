@@ -126,15 +126,24 @@ vfs::ProjectSnapshot ProjectSnapshotCollector::finish() {
 
 std::size_t queue_project_restore(raster::RasterEngine &engine,
                                   const vfs::ProjectSnapshot &snap) {
+  // A newly opened project replaces whatever an earlier open left unmatched.
+  engine.clear_pending_restores();
   std::size_t queued = 0;
   for (const auto &w : snap.native_windows) {
-    if (!w.is_native || w.app_id.empty() || w.state_schema.empty()) {
+    if (!w.is_native || w.app_id.empty()) {
       continue;
     }
-    engine.queue_state_restore(
-        w.app_id, w.state_schema,
-        std::vector<std::uint8_t>(w.state_payload.begin(),
-                                  w.state_payload.end()));
+    raster::PendingWindowRestore r;
+    r.app_id = w.app_id;
+    r.schema_version = w.state_schema;
+    r.state_bytes.assign(w.state_payload.begin(), w.state_payload.end());
+    if (w.width > 0 && w.height > 0) {
+      r.geometry = raster::RectF{static_cast<float>(w.x),
+                                 static_cast<float>(w.y),
+                                 static_cast<float>(w.width),
+                                 static_cast<float>(w.height)};
+    }
+    engine.queue_window_restore(std::move(r));
     ++queued;
   }
   return queued;

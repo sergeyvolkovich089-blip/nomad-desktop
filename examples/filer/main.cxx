@@ -242,6 +242,9 @@ int main(int argc, char **argv) {
   desc.height = 420;
   desc.title = "Filer";
   desc.app_id = "giraffa-filer";
+  // Opt into project restore (geometry + state); without snapshot callbacks
+  // libdisplay answers Unsupported, so the WM saves layout only.
+  desc.state_persistence = true;
 
   auto surf_opt = conn.create_surface(desc);
   if (!surf_opt) {

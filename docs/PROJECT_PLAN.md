@@ -210,7 +210,7 @@ flowchart TB
 
 ## 5. Текущий статус и дорожная карта реализации
 
-### Уже реализовано и покрыто тестами (9/9 CTest suites ✅)
+### Уже реализовано и покрыто тестами (10/10 CTest suites ✅)
 - [x] `shared/protocol` — FlatBuffers-протокол (Mode 1, Mode 2, Input, i18n, Live Presentations, Titlebar Widgets, Powerbox Transfer).
 - [x] `shared/ipc` — `OsHandle`, `SharedMemoryRegion`, `InMemoryTransport` + `POSIX AF_UNIX` (`SCM_RIGHTS` + `memfd_create`).
 - [x] `shared/i18n` — `Boost.Locale`, `.mo`/KV каталоги, живой `[data-i18n]`, RTL.
@@ -243,7 +243,11 @@ flowchart TB
     - libdisplay автоматически отвечает `SnapshotStatus::Unsupported`, если у клиента нет `on_state_snapshot_requested` — композитор не ждёт таймаут.
   - [x] Реализовать `ProjectSnapshotIO`: `wm::ProjectSnapshotCollector` (асинхронный сбор без блокировки WM-потока, таймаут 1.5 с → layout-only запись), `wm::collect_board_windows`, `wm::queue_project_restore` (состояние отдаётся первой нативной поверхности с тем же `app_id`); бинарно-безопасный `state_payload` (base64, чтение старого формата сохранено). Кнопка `💾` в `main.cxx` переведена на этот путь.
   - [x] Добавить модель **Предопределённых системных досок (`BoardKind::SystemLocked`)** и **Проектов (`BoardKind::UserProject`)** в `WorkspaceManager` / `SessionManager`.
-  - [ ] Открытие `.giraffa-project` из Filer/Полки: перезапуск приложений по `restore_command` + восстановление раскладки окон.
+  - [x] Открытие `.giraffa-project` (клик по файлу на Полке или `window_manager --open-project <file>`): переход на доску проекта → очередь восстановления окон (геометрия + состояние, в т.ч. layout-only) → запуск приложений.
+    - Манифесты приложений `.giraffa-app` (`shared/apps`: `AppManifest`, `AppRegistry`), генерируются CMake (`giraffa_add_app_manifest`) в `<build>/apps`; `[paths] apps_dir` переопределяет каталог.
+    - **Граница доверия:** `.giraffa-project` — переносимый документ, поэтому `restore_command` из него никогда не выполняется; команда берётся только из доверенного манифеста по `app_id`, приложения без манифеста пропускаются.
+    - Запуск процессов — HAL `IAppLauncher` (POSIX: `posix_spawnp` без shell + `waitpid` без зомби); для кастомной ОС нужна своя реализация.
+    - Пока не восстанавливаются режимы `maximized` / `widget` (окно открывается обычным) и открытие из Filer двойным кликом (нужно новое сообщение клиент → сервер).
   - [ ] Большие состояния через `OsHandle` (`state_handle_index`) — поле есть в протоколе, сервер пока принимает только inline `state_bytes`.
   - [ ] Подключить `giraffa_filer` / `demo_editor` к `StatePersistence` (колбэки снимка/восстановления; `app_id` уже передаётся).
   - [x] Глобально уникальные `SurfaceId` и изоляция клиентов: `Welcome.surface_id_base = client_id << 32`, `RasterEngine` отклоняет запросы к чужим поверхностям и передачам, ответы без поверхности (`Welcome` / `ErrorEvent` / `Pong`) идут только отправителю, а не всем клиентам (`client_isolation_test`).

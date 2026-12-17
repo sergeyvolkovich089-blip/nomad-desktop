@@ -50,6 +50,14 @@ struct SubmittedStateSnapshot {
   std::string restore_command;
 };
 
+/// One window of a reopened `.giraffa-project` waiting for its app to start.
+struct PendingWindowRestore {
+  std::string app_id;
+  std::string schema_version; // empty = layout-only
+  std::vector<std::uint8_t> state_bytes;
+  std::optional<RectF> geometry;
+};
+
 /// Thin Giraffa FlatBuffers protocol adapter driving a protocol-agnostic CompositorScene.
 /// Wayland frontends and async RasterWorkers can attach windows directly to `scene()`,
 /// sharing the exact same HTML+CSS WindowTheme, i18n locale, Z-order, and Live Objects.
@@ -140,10 +148,13 @@ public:
   /// Returns (and clears) all SubmitStateSnapshot replies received so far.
   [[nodiscard]] std::vector<SubmittedStateSnapshot> take_submitted_snapshots();
 
-  /// Remembers saved state for `app_id`; it is sent as RestoreStateSnapshot to
-  /// the next persistent surface created with that app_id.
-  void queue_state_restore(std::string app_id, std::string schema_version,
-                           std::vector<std::uint8_t> state_bytes);
+  /// Remembers a saved window of a reopened `.giraffa-project`. The next
+  /// Toplevel surface created with the same `app_id` consumes it: its geometry
+  /// is applied before the WM starts managing it and, when the surface opted
+  /// into state persistence and `schema_version` is set, the saved state is
+  /// sent as RestoreStateSnapshot.
+  void queue_window_restore(PendingWindowRestore restore);
+  void clear_pending_restores() noexcept;
   [[nodiscard]] std::size_t pending_restore_count() const noexcept;
 
   /// Responsive Windows: notifies the client that its surface was morphed.
@@ -290,15 +301,10 @@ private:
   std::unordered_map<SurfaceId, GiraffaSurfaceBinding> m_Bindings;
   std::unordered_map<TransferId, ActiveTransfer> m_ActiveTransfers;
 
-  struct PendingRestore {
-    std::string app_id;
-    std::string schema_version;
-    std::vector<std::uint8_t> state_bytes;
-  };
   /// (snapshot_id, surface_id) pairs we are still waiting for.
   std::vector<std::pair<std::uint64_t, SurfaceId>> m_OutstandingSnapshots;
   std::vector<SubmittedStateSnapshot> m_SubmittedSnapshots;
-  std::vector<PendingRestore> m_PendingRestores;
+  std::vector<PendingWindowRestore> m_PendingRestores;
   std::vector<RoutedPacket> m_PendingOut;
 
   std::uint64_t m_NextServerSeq = 1;

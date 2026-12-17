@@ -107,3 +107,12 @@ giraffa_add_module(client_isolation_test EXECUTABLE
 )
 
 add_test(NAME client_isolation_test COMMAND client_isolation_test)
+
+giraffa_add_module(apps_test EXECUTABLE
+    SOURCES
+        apps_test.cxx
+    DEPENDS
+        Giraffa::apps
+)
+
+add_test(NAME apps_test COMMAND apps_test)

@@ -421,20 +421,27 @@ bool RasterEngine::handle_client_packet_impl(
     const bool persistent = binding.state_persistence;
     m_Bindings.emplace(req->surface_id(), std::move(binding));
 
-    // Reopened `.giraffa-project`: hand saved state to the matching native app.
-    if (persistent && !params.app_id.empty()) {
-      auto it = std::find_if(
-          m_PendingRestores.begin(), m_PendingRestores.end(),
-          [&](const PendingRestore &r) { return r.app_id == params.app_id; });
+    // Reopened `.giraffa-project`: place the window and hand saved state
+    // back to the matching native app.
+    if (!params.app_id.empty() && params.role == protocol::SurfaceRole::Toplevel) {
+      auto it = std::find_if(m_PendingRestores.begin(), m_PendingRestores.end(),
+                             [&](const PendingWindowRestore &r) {
+                               return r.app_id == params.app_id;
+                             });
       if (it != m_PendingRestores.end()) {
-        flatbuffers::FlatBufferBuilder b(128 + it->state_bytes.size());
-        const auto schema = b.CreateString(it->schema_version);
-        const auto bytes = b.CreateVector(it->state_bytes);
-        const auto rs = protocol::CreateRestoreStateSnapshot(
-            b, req->surface_id(), schema, bytes, -1);
-        push_server_envelope(out_routed, req->surface_id(), b,
-                             protocol::ServerMessage::RestoreStateSnapshot,
-                             rs.Union());
+        if (it->geometry) {
+          m_Scene.set_window_geometry(req->surface_id(), *it->geometry);
+        }
+        if (persistent && !it->schema_version.empty()) {
+          flatbuffers::FlatBufferBuilder b(128 + it->state_bytes.size());
+          const auto schema = b.CreateString(it->schema_version);
+          const auto bytes = b.CreateVector(it->state_bytes);
+          const auto rs = protocol::CreateRestoreStateSnapshot(
+              b, req->surface_id(), schema, bytes, -1);
+          push_server_envelope(out_routed, req->surface_id(), b,
+                               protocol::ServerMessage::RestoreStateSnapshot,
+                               rs.Union());
+        }
         m_PendingRestores.erase(it);
       }
     }
@@ -1032,11 +1039,14 @@ std::vector<SubmittedStateSnapshot> RasterEngine::take_submitted_snapshots() {
   return std::exchange(m_SubmittedSnapshots, {});
 }
 
-void RasterEngine::queue_state_restore(std::string app_id,
-                                       std::string schema_version,
-                                       std::vector<std::uint8_t> state_bytes) {
-  m_PendingRestores.push_back(PendingRestore{
-      std::move(app_id), std::move(schema_version), std::move(state_bytes)});
+void RasterEngine::queue_window_restore(PendingWindowRestore restore) {
+  if (!restore.app_id.empty()) {
+    m_PendingRestores.push_back(std::move(restore));
+  }
+}
+
+void RasterEngine::clear_pending_restores() noexcept {
+  m_PendingRestores.clear();
 }
 
 std::size_t RasterEngine::pending_restore_count() const noexcept {

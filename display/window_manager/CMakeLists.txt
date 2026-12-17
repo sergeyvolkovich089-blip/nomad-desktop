@@ -22,8 +22,10 @@ giraffa_add_module(window_manager EXECUTABLE
         Giraffa::libdisplay
         Giraffa::config
         Giraffa::vfs
+        Giraffa::apps
 )
 
 target_compile_definitions(window_manager PRIVATE
     GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
+    GIRAFFA_DEFAULT_APPS_DIR="${GIRAFFA_APPS_DIR}"
 )

@@ -218,9 +218,21 @@ void test_snapshot_round_trip_and_restore() {
   h.pump_server();
   CHECK(h.errors == errors_before + 1);
 
-  // Reopen: saved state goes to the next persistent "giraffa.notes" surface.
-  CHECK(wm::queue_project_restore(h.engine, *parsed) == 1);
-  CHECK(h.engine.pending_restore_count() == 1);
+  // Reopen: every native window is queued (layout-only ones too); the next
+  // surface with the same app_id gets the saved geometry, persistent ones
+  // also get their state.
+  auto reopened = *parsed;
+  for (auto &w : reopened.native_windows) {
+    if (w.app_id == "giraffa.notes") {
+      w.x = 111; w.y = 222; w.width = 333; w.height = 244;
+    } else if (w.app_id == "giraffa.plain") {
+      w.x = 40; w.y = 50; w.width = 260; w.height = 180;
+    }
+  }
+  // A stale entry from an earlier open is dropped by the next open.
+  h.engine.queue_window_restore(raster::PendingWindowRestore{"stale.app", "", {}, {}});
+  CHECK(wm::queue_project_restore(h.engine, reopened) == 3);
+  CHECK(h.engine.pending_restore_count() == 3);
   std::optional<display::StateRestoreInfo> restored;
   h.client.callbacks().on_state_restore = [&](display::StateRestoreInfo &&r) {
     restored = std::move(r);
@@ -228,13 +240,26 @@ void test_snapshot_round_trip_and_restore() {
   (void)h.create("giraffa.other", true, "Other"); // does not match
   h.client.dispatch_pending();
   CHECK(!restored.has_value());
+  CHECK(h.engine.pending_restore_count() == 3);
   const auto notes2 = h.create("giraffa.notes", true, "Notes (restored)");
   h.client.dispatch_pending();
   CHECK(restored.has_value());
   CHECK(restored->surface_id == notes2);
   CHECK(restored->schema_version == "giraffa.notes.v1");
   CHECK(restored->state_bytes == kNotesState);
-  CHECK(h.engine.pending_restore_count() == 0);
+  const auto &g = h.engine.find_window(notes2)->geometry;
+  CHECK(g.x == 111.0f && g.y == 222.0f && g.width == 333.0f &&
+        g.height == 244.0f);
+  CHECK(h.engine.pending_restore_count() == 2);
+
+  // Layout-only, non-persistent app: placed, but no RestoreStateSnapshot.
+  restored.reset();
+  const auto plain2 = h.create("giraffa.plain", false, "Plain (restored)");
+  h.client.dispatch_pending();
+  CHECK(!restored.has_value());
+  const auto &pg = h.engine.find_window(plain2)->geometry;
+  CHECK(pg.x == 40.0f && pg.y == 50.0f && pg.width == 260.0f);
+  CHECK(h.engine.pending_restore_count() == 1); // giraffa.legacy still waiting
 
   // Responsive Windows: morph notification.
   std::optional<display::PresentationModeChangedInfo> pm;

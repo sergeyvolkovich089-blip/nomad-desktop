@@ -75,9 +75,11 @@ private:
   std::vector<Slot> m_Asked;
 };
 
-/// Queues saved native state of `snap` into the engine: each window's state is
-/// delivered (RestoreStateSnapshot) to the next persistent surface with the same app_id.
-/// Returns the number of queued restores. Launching the apps is up to the caller.
+/// Queues every native window of `snap` into the engine (clearing earlier,
+/// unmatched restores): the next surface with the same app_id gets the saved
+/// geometry and, if it is persistent, its saved state. Layout-only entries are
+/// queued too. Returns the number of queued windows. Launching the apps is up
+/// to the caller (see apps::plan_project_open) and must happen AFTER this call.
 std::size_t queue_project_restore(raster::RasterEngine &engine,
                                   const vfs::ProjectSnapshot &snap);
 

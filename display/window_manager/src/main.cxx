@@ -1,3 +1,5 @@
+#include <giraffa/apps/app_registry.hxx>
+#include <giraffa/apps/launcher.hxx>
 #include <giraffa/backend/libinput_source.hxx>
 #include <giraffa/backend/platform_backend.hxx>
 #include <giraffa/config/session_config.hxx>
@@ -285,6 +287,7 @@ int main(int argc, char **argv) {
   std::string config_path = "config/session.conf";
   std::string theme_override;
   std::string socket_path = "/tmp/giraffa-display.sock";
+  std::string open_project_path;
 
   if (const char *env_cfg = std::getenv("GIRAFFA_CONFIG");
       env_cfg != nullptr && env_cfg[0] != '\0') {
@@ -309,6 +312,8 @@ int main(int argc, char **argv) {
       socket_path = argv[++i];
     } else if (arg == "--frames" && i + 1 < argc) {
       max_frames = std::atoi(argv[++i]);
+    } else if (arg == "--open-project" && i + 1 < argc) {
+      open_project_path = argv[++i];
     }
   }
 
@@ -351,6 +356,18 @@ int main(int argc, char **argv) {
   const auto projects_dir = resolve_project_path(session.cfg.projects_dir);
   auto host_vfs = vfs::create_local_fs_vfs();
   host_vfs->mkdir_p(projects_dir.string());
+
+  // Trusted application manifests: the only source of commands the session runs.
+  const std::filesystem::path apps_dir =
+      session.cfg.apps_dir.empty()
+          ? std::filesystem::path(GIRAFFA_DEFAULT_APPS_DIR)
+          : resolve_project_path(session.cfg.apps_dir);
+  apps::AppRegistry app_registry;
+  (void)app_registry.load_dir(*host_vfs, apps_dir.string());
+  auto app_launcher = apps::create_posix_launcher();
+  std::cout << "[WM] Apps: " << app_registry.all().size() << " manifest(s) in "
+            << apps_dir << (app_launcher ? "" : " (no process launcher)")
+            << "\n";
 
   std::cout << "[WM] Config: " << resolved_cfg_path
             << " | Theme: " << session.theme.tokens.name
@@ -457,6 +474,54 @@ int main(int argc, char **argv) {
       session.running_windows.emplace_back(sid, title);
     }
     push_session_shell(shell, session);
+  };
+
+  // Reopens a `.giraffa-project` (call with state_mutex held):
+  // switch to its board, queue window restores, THEN start the apps, so a
+  // fast app cannot create its surface before the restore is queued.
+  auto open_project_locked = [&](const std::filesystem::path &path) {
+    const auto snap = vfs::ProjectSnapshot::load_from_vfs(*host_vfs, path.string());
+    if (!snap) {
+      session.status_text = "Cannot open project: " + path.filename().string();
+      refresh_shell_locked();
+      return;
+    }
+    for (std::size_t i = 0; i < session.cfg.boards.size(); ++i) {
+      const auto &b = session.cfg.boards[i];
+      if (!b.locked && b.name == snap->project_name) {
+        session.active_board_index = i;
+        wm_thread.post_command(
+            [i](raster::RasterEngine &, wm::WindowManager &wm) {
+              wm.switch_workspace(static_cast<wm::WorkspaceId>(i));
+            });
+        break;
+      }
+    }
+    wm_thread.post_command(
+        [snap = *snap](raster::RasterEngine &eng, wm::WindowManager &) {
+          (void)wm::queue_project_restore(eng, snap);
+        });
+    wm_thread.wait_idle();
+
+    const auto plan = apps::plan_project_open(*snap, app_registry, socket_path);
+    std::size_t started = 0;
+    for (const auto &rq : plan.launches) {
+      if (app_launcher && app_launcher->launch(rq)) {
+        ++started;
+      } else {
+        std::cerr << "[WM] Failed to launch " << rq.app_id << "\n";
+      }
+    }
+    session.status_text = "Opened " + snap->project_name + ": " +
+                          std::to_string(started) + " app(s)";
+    if (!plan.unknown_apps.empty()) {
+      session.status_text += ", not installed:";
+      for (const auto &id : plan.unknown_apps) {
+        session.status_text += " " + id;
+      }
+    }
+    std::cout << "[WM] " << session.status_text << "\n";
+    refresh_shell_locked();
   };
 
   std::thread ipc_thread;
@@ -723,6 +788,21 @@ int main(int argc, char **argv) {
                           });
                       session.status_text = "Popped widget back to window";
                       refresh_shell_locked();
+                    } else if (tid.starts_with("shelf-item-")) {
+                      const auto idx = static_cast<std::size_t>(
+                          std::strtoull(tid.c_str() + 11, nullptr, 10));
+                      if (idx < session.shelf_items.size()) {
+                        const std::string item = session.shelf_items[idx];
+                        // Only project files, and only from projects_dir.
+                        const auto name =
+                            std::filesystem::path(item).filename();
+                        if (name.extension() == ".giraffa-project") {
+                          open_project_locked(projects_dir / name);
+                        } else {
+                          session.status_text = "Shelf: " + item;
+                          refresh_shell_locked();
+                        }
+                      }
                     } else if (tid.starts_with("board-")) {
                       const std::string key = tid.substr(6);
                       for (std::size_t i = 0; i < session.cfg.boards.size();
@@ -906,6 +986,11 @@ int main(int argc, char **argv) {
   }
 #endif
 
+  if (!open_project_path.empty()) {
+    std::lock_guard lock(state_mutex);
+    open_project_locked(resolve_project_path(open_project_path));
+  }
+
   // 6) Main Presentation Loop (zero demo pixel stream!)
   input::InputQueue host_input(static_cast<float>(session.viewport_w),
                                static_cast<float>(session.viewport_h));
@@ -982,6 +1067,9 @@ int main(int argc, char **argv) {
         });
     wm_thread.post_tick(tick_dt);
     wm_thread.wait_idle();
+    if (app_launcher) {
+      (void)app_launcher->reap_exited();
+    }
 
     {
       std::vector<std::pair<bool, std::string>> done;

@@ -65,6 +65,8 @@ struct SessionConfig {
   std::string trash_vault_dir;
   std::string launch_memory_path;
   std::string projects_dir;
+  /// Trusted `.giraffa-app` manifest directory (empty = build/install default).
+  std::string apps_dir;
 
   // [session]
   std::string theme;
