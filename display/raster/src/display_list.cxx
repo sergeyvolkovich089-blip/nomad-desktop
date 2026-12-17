@@ -1,0 +1,140 @@
+#include <giraffa/raster/display_list.hxx>
+
+#include <utility>
+
+namespace giraffa::raster {
+
+void DisplayList::clear() noexcept {
+  m_Commands.clear();
+  m_Images.clear();
+}
+
+void DisplayList::upload_images(ICanvas2D &target) const {
+  for (const auto &[id, bitmap] : m_Images) {
+    target.upload_image(id, bitmap);
+  }
+}
+
+void DisplayList::replay_commands(ICanvas2D &target) const {
+  for (const auto &cmd : m_Commands) {
+    std::visit(
+        [&target](const auto &c) {
+          using T = std::decay_t<decltype(c)>;
+          if constexpr (std::is_same_v<T, CmdSave>) {
+            target.save();
+          } else if constexpr (std::is_same_v<T, CmdRestore>) {
+            target.restore();
+          } else if constexpr (std::is_same_v<T, CmdClipRect>) {
+            target.clip_rect(c.rect, c.radius);
+          } else if constexpr (std::is_same_v<T, CmdConcatTransform>) {
+            target.concat_transform(c.matrix);
+          } else if constexpr (std::is_same_v<T, CmdMultiplyOpacity>) {
+            target.multiply_opacity(c.alpha);
+          } else if constexpr (std::is_same_v<T, CmdFillRect>) {
+            target.fill_rect(c.rect, c.radius, c.color);
+          } else if constexpr (std::is_same_v<T, CmdFillLinearGradient>) {
+            target.fill_linear_gradient(c.rect, c.radius, c.gradient);
+          } else if constexpr (std::is_same_v<T, CmdFillRadialGradient>) {
+            target.fill_radial_gradient(c.rect, c.radius, c.gradient);
+          } else if constexpr (std::is_same_v<T, CmdDrawBorders>) {
+            target.draw_borders(c.rect, c.borders);
+          } else if constexpr (std::is_same_v<T, CmdDrawBoxShadow>) {
+            target.draw_box_shadow(c.shadow);
+          } else if constexpr (std::is_same_v<T, CmdDrawText>) {
+            target.draw_text(c.params);
+          } else if constexpr (std::is_same_v<T, CmdDrawImage>) {
+            target.draw_image(c.image_id, c.dst_rect, c.clip_radius, c.opacity);
+          } else if constexpr (std::is_same_v<T, CmdDrawScrollbar>) {
+            target.draw_scrollbar(c.track_rect, c.thumb_rect, c.track_color,
+                                  c.thumb_color, c.thin);
+          } else if constexpr (std::is_same_v<T, CmdDrawCheckboxMark>) {
+            target.draw_checkbox_mark(c.rect, c.color);
+          } else if constexpr (std::is_same_v<T, CmdDrawComboboxChevron>) {
+            target.draw_combobox_chevron(c.rect, c.color);
+          }
+        },
+        cmd);
+  }
+}
+
+void DisplayList::replay(ICanvas2D &target) const {
+  upload_images(target);
+  replay_commands(target);
+}
+
+void DisplayList::save() { m_Commands.emplace_back(CmdSave{}); }
+
+void DisplayList::restore() { m_Commands.emplace_back(CmdRestore{}); }
+
+void DisplayList::clip_rect(RectF rect, Radii radius) {
+  m_Commands.emplace_back(CmdClipRect{rect, radius});
+}
+
+void DisplayList::concat_transform(Transform2D matrix) {
+  m_Commands.emplace_back(CmdConcatTransform{matrix});
+}
+
+void DisplayList::multiply_opacity(float alpha) {
+  m_Commands.emplace_back(CmdMultiplyOpacity{alpha});
+}
+
+void DisplayList::fill_rect(RectF rect, Radii radius, Color color) {
+  m_Commands.emplace_back(CmdFillRect{rect, radius, color});
+}
+
+void DisplayList::fill_linear_gradient(RectF rect, Radii radius,
+                                       const LinearGradient &gradient) {
+  m_Commands.emplace_back(CmdFillLinearGradient{rect, radius, gradient});
+}
+
+void DisplayList::fill_radial_gradient(RectF rect, Radii radius,
+                                       const RadialGradient &gradient) {
+  m_Commands.emplace_back(CmdFillRadialGradient{rect, radius, gradient});
+}
+
+void DisplayList::draw_borders(RectF rect, const Borders &borders) {
+  m_Commands.emplace_back(CmdDrawBorders{rect, borders});
+}
+
+void DisplayList::draw_box_shadow(const BoxShadow &shadow) {
+  m_Commands.emplace_back(CmdDrawBoxShadow{shadow});
+}
+
+void DisplayList::draw_text(const TextDrawParams &params) {
+  m_Commands.emplace_back(CmdDrawText{params});
+}
+
+void DisplayList::draw_image(ImageId image_id, RectF dst_rect,
+                             Radii clip_radius, float opacity) {
+  m_Commands.emplace_back(CmdDrawImage{image_id, dst_rect, clip_radius, opacity});
+}
+
+void DisplayList::upload_image(ImageId image_id, const ImageBitmap &bitmap) {
+  if (!bitmap.valid()) {
+    return;
+  }
+  auto it = m_Images.find(image_id);
+  if (it != m_Images.end() && it->second.generation == bitmap.generation) {
+    return;
+  }
+  m_Images[image_id] = bitmap;
+}
+
+void DisplayList::release_image(ImageId image_id) { m_Images.erase(image_id); }
+
+void DisplayList::draw_scrollbar(RectF track_rect, RectF thumb_rect,
+                                 Color track_color, Color thumb_color,
+                                 bool thin) {
+  m_Commands.emplace_back(
+      CmdDrawScrollbar{track_rect, thumb_rect, track_color, thumb_color, thin});
+}
+
+void DisplayList::draw_checkbox_mark(RectF rect, Color color) {
+  m_Commands.emplace_back(CmdDrawCheckboxMark{rect, color});
+}
+
+void DisplayList::draw_combobox_chevron(RectF rect, Color color) {
+  m_Commands.emplace_back(CmdDrawComboboxChevron{rect, color});
+}
+
+} // namespace giraffa::raster

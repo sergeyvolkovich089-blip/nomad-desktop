@@ -1,0 +1,158 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  font-family: Roboto, sans-serif;
+  font-size: 12px;
+}
+
+.wm-window {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: {{card_bg}};
+  border: 1px solid {{border}};
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.wm-window.maximized {
+  border: 0;
+  border-radius: 0;
+  border-top-right-radius: {{inner_corner_radius}}px;
+}
+
+.wm-titlebar {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
+  height: {{header_height}}px;
+  background: {{app_secondary_bg}};
+  border-bottom: 1px solid {{border}};
+}
+
+.wm-window.inactive .wm-titlebar {
+  background: {{shell_bg}};
+}
+
+.wm-seg-primary {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px 0 6px;
+  height: {{header_height}}px;
+  background: {{app_primary_bg}};
+  color: {{app_primary_fg}};
+}
+
+.wm-window.inactive .wm-seg-primary {
+  background: {{surface_low_bg}};
+  color: {{muted_fg}};
+}
+
+.wm-app-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.14);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.wm-seg-slash {
+  width: 8px;
+  height: {{header_height}}px;
+  background: {{app_slash_bg}};
+}
+
+.wm-window.inactive .wm-seg-slash {
+  background: {{border}};
+}
+
+.wm-seg-secondary {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-grow: 1;
+  gap: 6px;
+  height: {{header_height}}px;
+  padding: 0 6px;
+  color: {{app_secondary_fg}};
+}
+
+.wm-title-tab {
+  display: flex;
+  align-items: center;
+  height: {{header_height}}px;
+  padding: 0 10px;
+  background: {{card_bg}};
+  color: {{fg}};
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.wm-slot {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+}
+
+.wm-slot-right {
+  margin-left: auto;
+}
+
+.wm-widget {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.14);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.wm-controls {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  height: {{header_height}}px;
+}
+
+.wm-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: {{header_height}}px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.wm-btn-max {
+  background: {{btn_maximize_bg}};
+  color: {{btn_maximize_fg}};
+}
+
+.wm-btn-close {
+  background: {{btn_close_bg}};
+  color: {{btn_close_fg}};
+}
+
+.wm-client-viewport {
+  flex-grow: 1;
+  width: 100%;
+  background: transparent;
+}

@@ -1,0 +1,494 @@
+#include <giraffa/vfs/vfs_backend.hxx>
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(__linux__)
+#include <sys/xattr.h>
+#endif
+
+namespace giraffa::vfs {
+
+namespace {
+
+std::string normalize_path(std::string_view raw) {
+  if (raw.empty()) {
+    return "/";
+  }
+  std::string p(raw);
+  // Collapse repeated slashes
+  std::string out;
+  out.reserve(p.size());
+  bool prev_slash = false;
+  for (char c : p) {
+    if (c == '/') {
+      if (!prev_slash) {
+        out.push_back(c);
+      }
+      prev_slash = true;
+    } else {
+      out.push_back(c);
+      prev_slash = false;
+    }
+  }
+  while (out.size() > 1 && out.back() == '/') {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string parent_of(std::string_view norm_path) {
+  const std::size_t slash = norm_path.rfind('/');
+  if (slash == std::string_view::npos) {
+    return {};
+  }
+  if (slash == 0) {
+    return "/";
+  }
+  return std::string(norm_path.substr(0, slash));
+}
+
+std::string basename_of(std::string_view norm_path) {
+  const std::size_t slash = norm_path.rfind('/');
+  if (slash == std::string_view::npos) {
+    return std::string(norm_path);
+  }
+  return std::string(norm_path.substr(slash + 1));
+}
+
+std::string lower_ext(std::string_view filename) {
+  const std::size_t dot = filename.rfind('.');
+  if (dot == std::string_view::npos || dot + 1 >= filename.size()) {
+    return {};
+  }
+  std::string ext(filename.substr(dot + 1));
+  for (char &c : ext) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return ext;
+}
+
+// ============================================================================
+// Pure C++ InMemoryVfsBackend (zero syscalls, full xattr support)
+// ============================================================================
+class InMemoryVfsBackend final : public IVfsBackend {
+public:
+  InMemoryVfsBackend() { m_Dirs.insert("/"); }
+
+  bool exists(std::string_view path) const override {
+    const std::string p = normalize_path(path);
+    return m_Dirs.contains(p) || m_Files.contains(p);
+  }
+
+  bool is_directory(std::string_view path) const override {
+    return m_Dirs.contains(normalize_path(path));
+  }
+
+  std::vector<DirEntry> list_dir(std::string_view dir_path) const override {
+    const std::string dir = normalize_path(dir_path);
+    std::vector<DirEntry> out;
+    if (!m_Dirs.contains(dir)) {
+      return out;
+    }
+
+    for (const auto &d : m_Dirs) {
+      if (d == dir) {
+        continue;
+      }
+      if (parent_of(d) == dir) {
+        DirEntry e;
+        e.name = basename_of(d);
+        e.full_path = d;
+        e.kind = EntryKind::Directory;
+        e.size_bytes = 0;
+        e.mime_type = infer_mime_type(e.name, e.kind);
+        out.push_back(std::move(e));
+      }
+    }
+
+    for (const auto &[fp, node] : m_Files) {
+      if (parent_of(fp) == dir) {
+        DirEntry e;
+        e.name = basename_of(fp);
+        e.full_path = fp;
+        e.kind = EntryKind::File;
+        e.size_bytes = node.data.size();
+        e.mime_type = infer_mime_type(e.name, e.kind);
+        out.push_back(std::move(e));
+      }
+    }
+
+    std::sort(out.begin(), out.end(), [](const DirEntry &a, const DirEntry &b) {
+      if (a.kind != b.kind) {
+        return a.kind == EntryKind::Directory;
+      }
+      return a.name < b.name;
+    });
+    return out;
+  }
+
+  std::optional<std::vector<std::uint8_t>>
+  read_bytes(std::string_view path) const override {
+    const std::string p = normalize_path(path);
+    auto it = m_Files.find(p);
+    if (it == m_Files.end()) {
+      return std::nullopt;
+    }
+    return it->second.data;
+  }
+
+  bool write_bytes(std::string_view path,
+                   std::span<const std::uint8_t> data) override {
+    const std::string p = normalize_path(path);
+    if (m_Dirs.contains(p)) {
+      return false;
+    }
+    const std::string par = parent_of(p);
+    if (!par.empty()) {
+      mkdir_p(par);
+    }
+    auto &node = m_Files[p];
+    node.data.assign(data.begin(), data.end());
+    return true;
+  }
+
+  bool mkdir_p(std::string_view dir_path) override {
+    const std::string p = normalize_path(dir_path);
+    if (m_Files.contains(p)) {
+      return false;
+    }
+    std::size_t pos = 1;
+    m_Dirs.insert("/");
+    while (pos <= p.size()) {
+      const std::size_t slash = p.find('/', pos);
+      const std::string sub =
+          (slash == std::string::npos) ? p : p.substr(0, slash);
+      if (!sub.empty()) {
+        m_Dirs.insert(sub);
+      }
+      if (slash == std::string::npos) {
+        break;
+      }
+      pos = slash + 1;
+    }
+    return true;
+  }
+
+  bool rename(std::string_view from_path, std::string_view to_path) override {
+    const std::string src = normalize_path(from_path);
+    const std::string dst = normalize_path(to_path);
+    if (src == dst) {
+      return exists(src);
+    }
+    if (auto it = m_Files.find(src); it != m_Files.end()) {
+      const std::string par = parent_of(dst);
+      if (!par.empty()) {
+        mkdir_p(par);
+      }
+      m_Files[dst] = std::move(it->second);
+      m_Files.erase(it);
+      return true;
+    }
+    return false;
+  }
+
+  bool remove_file(std::string_view path) override {
+    const std::string p = normalize_path(path);
+    return m_Files.erase(p) > 0;
+  }
+
+  bool shred_file(std::string_view path, std::uint32_t passes) override {
+    const std::string p = normalize_path(path);
+    auto it = m_Files.find(p);
+    if (it == m_Files.end()) {
+      return false;
+    }
+    const std::uint32_t n = std::max<std::uint32_t>(1, passes);
+    for (std::uint32_t pass = 0; pass < n; ++pass) {
+      const std::uint8_t pattern =
+          (pass + 1 == n) ? 0x00U : static_cast<std::uint8_t>(0xA5U ^ (pass * 37U));
+      std::fill(it->second.data.begin(), it->second.data.end(), pattern);
+    }
+    m_Files.erase(it);
+    return true;
+  }
+
+  bool set_xattr(std::string_view path, std::string_view name,
+                 std::string_view value) override {
+    const std::string p = normalize_path(path);
+    auto it = m_Files.find(p);
+    if (it == m_Files.end()) {
+      return false;
+    }
+    it->second.xattrs[std::string(name)] = std::string(value);
+    return true;
+  }
+
+  std::optional<std::string> get_xattr(std::string_view path,
+                                       std::string_view name) const override {
+    const std::string p = normalize_path(path);
+    auto it = m_Files.find(p);
+    if (it == m_Files.end()) {
+      return std::nullopt;
+    }
+    auto xit = it->second.xattrs.find(std::string(name));
+    if (xit == it->second.xattrs.end()) {
+      return std::nullopt;
+    }
+    return xit->second;
+  }
+
+  bool remove_xattr(std::string_view path, std::string_view name) override {
+    const std::string p = normalize_path(path);
+    auto it = m_Files.find(p);
+    if (it == m_Files.end()) {
+      return false;
+    }
+    return it->second.xattrs.erase(std::string(name)) > 0;
+  }
+
+private:
+  struct FileNode {
+    std::vector<std::uint8_t> data;
+    std::unordered_map<std::string, std::string> xattrs;
+  };
+
+  std::unordered_set<std::string> m_Dirs;
+  std::unordered_map<std::string, FileNode> m_Files;
+};
+
+// ============================================================================
+// Host LocalFsBackend (std::filesystem + POSIX xattr when supported)
+// ============================================================================
+class LocalFsBackend final : public IVfsBackend {
+public:
+  bool exists(std::string_view path) const override {
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(path), ec);
+  }
+
+  bool is_directory(std::string_view path) const override {
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path(path), ec);
+  }
+
+  std::vector<DirEntry> list_dir(std::string_view dir_path) const override {
+    std::vector<DirEntry> out;
+    std::error_code ec;
+    for (const auto &it :
+         std::filesystem::directory_iterator(std::filesystem::path(dir_path), ec)) {
+      if (ec) {
+        break;
+      }
+      DirEntry e;
+      e.name = it.path().filename().string();
+      e.full_path = it.path().string();
+      std::error_code tec;
+      e.kind = it.is_directory(tec) ? EntryKind::Directory : EntryKind::File;
+      if (e.kind == EntryKind::File) {
+        e.size_bytes = static_cast<std::uint64_t>(it.file_size(tec));
+        if (tec) {
+          e.size_bytes = 0;
+        }
+      }
+      e.mime_type = infer_mime_type(e.name, e.kind);
+      out.push_back(std::move(e));
+    }
+    std::sort(out.begin(), out.end(), [](const DirEntry &a, const DirEntry &b) {
+      if (a.kind != b.kind) {
+        return a.kind == EntryKind::Directory;
+      }
+      return a.name < b.name;
+    });
+    return out;
+  }
+
+  std::optional<std::vector<std::uint8_t>>
+  read_bytes(std::string_view path) const override {
+    std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      return std::nullopt;
+    }
+    const auto sz = ifs.tellg();
+    if (sz < 0) {
+      return std::nullopt;
+    }
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    if (sz > 0) {
+      ifs.read(reinterpret_cast<char *>(buf.data()), sz);
+    }
+    return buf;
+  }
+
+  bool write_bytes(std::string_view path,
+                   std::span<const std::uint8_t> data) override {
+    std::filesystem::path p(path);
+    std::error_code ec;
+    if (p.has_parent_path()) {
+      std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      return false;
+    }
+    if (!data.empty()) {
+      ofs.write(reinterpret_cast<const char *>(data.data()),
+                static_cast<std::streamsize>(data.size()));
+    }
+    return ofs.good();
+  }
+
+  bool mkdir_p(std::string_view dir_path) override {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(dir_path), ec);
+    return !ec;
+  }
+
+  bool rename(std::string_view from_path, std::string_view to_path) override {
+    std::error_code ec;
+    std::filesystem::path dst(to_path);
+    if (dst.has_parent_path()) {
+      std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    ec.clear();
+    std::filesystem::rename(std::filesystem::path(from_path), dst, ec);
+    return !ec;
+  }
+
+  bool remove_file(std::string_view path) override {
+    std::error_code ec;
+    return std::filesystem::remove(std::filesystem::path(path), ec) && !ec;
+  }
+
+  bool shred_file(std::string_view path, std::uint32_t passes) override {
+    std::filesystem::path p(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) {
+      return false;
+    }
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (!ec && sz > 0) {
+      const std::uint32_t n = std::max<std::uint32_t>(1, passes);
+      std::vector<char> chunk(std::min<std::size_t>(sz, 65536));
+      for (std::uint32_t pass = 0; pass < n; ++pass) {
+        const char fill = (pass + 1 == n)
+                              ? '\0'
+                              : static_cast<char>(0x5AU ^ (pass * 41U));
+        std::fill(chunk.begin(), chunk.end(), fill);
+        std::fstream fs(p, std::ios::binary | std::ios::in | std::ios::out);
+        if (!fs) {
+          break;
+        }
+        std::uint64_t rem = sz;
+        while (rem > 0) {
+          const std::size_t step =
+              static_cast<std::size_t>(std::min<std::uint64_t>(rem, chunk.size()));
+          fs.write(chunk.data(), static_cast<std::streamsize>(step));
+          rem -= step;
+        }
+        fs.flush();
+      }
+    }
+    return std::filesystem::remove(p, ec) && !ec;
+  }
+
+  bool set_xattr(std::string_view path, std::string_view name,
+                 std::string_view value) override {
+#if defined(__linux__)
+    std::string p(path);
+    std::string n(name);
+    return ::setxattr(p.c_str(), n.c_str(), value.data(), value.size(), 0) == 0;
+#else
+    (void)path;
+    (void)name;
+    (void)value;
+    return false;
+#endif
+  }
+
+  std::optional<std::string> get_xattr(std::string_view path,
+                                       std::string_view name) const override {
+#if defined(__linux__)
+    std::string p(path);
+    std::string n(name);
+    const ssize_t sz = ::getxattr(p.c_str(), n.c_str(), nullptr, 0);
+    if (sz < 0) {
+      return std::nullopt;
+    }
+    std::string val(static_cast<std::size_t>(sz), '\0');
+    if (sz > 0 && ::getxattr(p.c_str(), n.c_str(), val.data(), val.size()) < 0) {
+      return std::nullopt;
+    }
+    return val;
+#else
+    (void)path;
+    (void)name;
+    return std::nullopt;
+#endif
+  }
+
+  bool remove_xattr(std::string_view path, std::string_view name) override {
+#if defined(__linux__)
+    std::string p(path);
+    std::string n(name);
+    return ::removexattr(p.c_str(), n.c_str()) == 0;
+#else
+    (void)path;
+    (void)name;
+    return false;
+#endif
+  }
+};
+
+} // namespace
+
+std::string infer_mime_type(std::string_view filename, EntryKind kind) {
+  if (kind == EntryKind::Directory) {
+    return "giraffa/fs.dir";
+  }
+  const std::string ext = lower_ext(filename);
+  if (ext == "md" || ext == "markdown") {
+    return "text/markdown";
+  }
+  if (ext == "css") {
+    return "text/css";
+  }
+  if (ext == "html" || ext == "htm") {
+    return "text/html";
+  }
+  if (ext == "svg") {
+    return "image/svg+xml";
+  }
+  if (ext == "png") {
+    return "image/png";
+  }
+  if (ext == "jpg" || ext == "jpeg") {
+    return "image/jpeg";
+  }
+  if (ext == "json") {
+    return "application/json";
+  }
+  if (ext == "giraffa-project") {
+    return "giraffa/project.snapshot";
+  }
+  if (ext == "cxx" || ext == "cpp" || ext == "hxx" || ext == "h" ||
+      ext == "txt" || ext == "conf") {
+    return "text/plain";
+  }
+  return "giraffa/fs.file";
+}
+
+std::unique_ptr<IVfsBackend> create_in_memory_vfs() {
+  return std::make_unique<InMemoryVfsBackend>();
+}
+
+std::unique_ptr<IVfsBackend> create_local_fs_vfs() {
+  return std::make_unique<LocalFsBackend>();
+}
+
+} // namespace giraffa::vfs

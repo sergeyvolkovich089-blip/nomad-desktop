@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+  <body>
+    <div id="session-shell" class="shell">
+      <div id="panel-top" class="panel-top">
+        <div id="boards-bar" class="boards-bar">{{boards_html}}</div>
+        <div id="center-slot" class="center-slot">{{center_slot_html}}</div>
+        <div class="top-right">
+          <div id="btn-save-project" class="top-chip" data-action="save-project">.project</div>
+          <div id="btn-cycle-theme" class="top-chip" data-action="cycle-theme">{{theme_name}}</div>
+          <div id="btn-toggle-rail" class="top-chip" data-action="toggle-rail">{{rail_toggle_glyph}}</div>
+        </div>
+      </div>
+
+      <div class="shell-body">
+        <div id="desktop-stage" class="desktop-stage">
+          <div class="stage-label">{{stage_header}}</div>
+          <div id="board-content" class="board-content">{{board_content_html}}</div>
+          <div id="bottom-dock" class="bottom-dock">{{dock_html}}</div>
+        </div>
+
+        <div id="panel-right" class="panel-right {{rail_state_class}}">
+          {{right_rail_html}}
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

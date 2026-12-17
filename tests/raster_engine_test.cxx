@@ -1,0 +1,438 @@
+#include <giraffa/display.hxx>
+#include <giraffa/ipc/shared_memory.hxx>
+#include <giraffa/ipc/transport.hxx>
+#include <giraffa/protocol/codec.hxx>
+#include <giraffa/raster.hxx>
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace giraffa;
+
+void require(bool cond, const char *expr, int line) {
+  if (!cond) {
+    std::cerr << "[FAIL] line " << line << ": " << expr << '\n';
+    std::exit(1);
+  }
+}
+
+#define CHECK(expr) require((expr), #expr, __LINE__)
+
+template <typename CmdT>
+std::size_t count_commands(const raster::DisplayList &dl) {
+  std::size_t n = 0;
+  for (const auto &cmd : dl.commands()) {
+    if (std::holds_alternative<CmdT>(cmd)) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+void test_font_engine_harfbuzz() {
+  std::cout << "1) Testing HarfBuzz FontEngine with Roboto-Regular.ttf...\n";
+  raster::FontEngine fonts;
+  const bool loaded = fonts.register_font_file(
+      "Roboto", 400, false, GIRAFFA_TEST_FONT_PATH);
+  CHECK(loaded);
+
+  raster::FontMetrics fm{};
+  raster::FontSpec spec;
+  spec.family = "Roboto, sans-serif";
+  spec.size_px = 20.0f;
+  const raster::FontId fid = fonts.resolve_font(spec, &fm);
+  CHECK(fid != 0);
+  CHECK(fm.ascent > 10.0f);
+  CHECK(fm.descent > 1.0f);
+  CHECK(fm.x_height > 5.0f);
+  CHECK(fm.ch_width > 5.0f);
+
+  const float w_hello = fonts.measure_text(fid, "Hello");
+  const float w_long = fonts.measure_text(fid, "Hello GiraffaOS!");
+  CHECK(w_hello > 20.0f);
+  CHECK(w_long > w_hello * 2.0f);
+
+  const auto glyphs = fonts.shape_text(fid, "Giraffa");
+  CHECK(glyphs.size() == 7);
+  CHECK(glyphs[0].x_advance > 0.0f);
+  CHECK(!fonts.font_bytes(fid).empty());
+  fonts.release_font(fid);
+  std::cout << "   [PASS] HarfBuzz metrics & shaping (width('Hello')="
+            << w_hello << "px)\n";
+}
+
+void test_document_surface_html_css_svg() {
+  std::cout << "2) Testing DocumentSurface (litehtml + LunaSVG + DisplayList)...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+
+  raster::DocumentSurface doc(fonts);
+  doc.set_viewport(640, 480, 2.0f);
+
+  const std::string ext_svg =
+      "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'>"
+      "<circle cx='16' cy='16' r='14' fill='#38bdf8'/></svg>";
+  CHECK(doc.register_resource(
+      "giraffa://icons/dot.svg", protocol::ResourceKind::Svg,
+      {reinterpret_cast<const std::uint8_t *>(ext_svg.data()),
+       ext_svg.size()}));
+
+  const std::string html = R"(
+    <!DOCTYPE html>
+    <html>
+      <head><title>Giraffa Panel</title></head>
+      <body>
+        <div id="card" class="panel">
+          <h1 id="heading">Giraffa Desktop</h1>
+          <img id="ext-icon" src="giraffa://icons/dot.svg" width="32" height="32" />
+          <svg id="inline-icon" width="24" height="24" viewBox="0 0 24 24">
+            <rect x="2" y="2" width="20" height="20" rx="4" fill="currentColor" />
+          </svg>
+          <button id="btn-apply" value="go">Apply</button>
+          <div id="removable">Temp</div>
+        </div>
+      </body>
+    </html>
+  )";
+
+  const std::string css = R"(
+    body { margin: 0; font-family: Roboto, sans-serif; color: #f8fafc; }
+    #card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 300px;
+      padding: 16px;
+      background: linear-gradient(90deg, #1e293b, #0f172a);
+      border: 2px solid #38bdf8;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    }
+    #btn-apply {
+      display: block;
+      width: 120px;
+      height: 36px;
+      background: #2563eb;
+      color: #ffffff;
+      border-radius: 6px;
+    }
+  )";
+
+  CHECK(doc.load_document(html, css, "giraffa://app/"));
+  CHECK(doc.title() == "Giraffa Panel");
+
+  const float content_h = doc.layout();
+  CHECK(content_h > 80.0f);
+  CHECK(doc.query_inner_text("#heading") == "Giraffa Desktop");
+
+  const auto btn_rect = doc.query_element_rect("#btn-apply");
+  CHECK(btn_rect.width >= 100.0f);
+  CHECK(btn_rect.height >= 30.0f);
+
+  const auto &dl = doc.ensure_display_list();
+  CHECK(!dl.empty());
+  CHECK(count_commands<raster::CmdFillLinearGradient>(dl) >= 1);
+  CHECK(count_commands<raster::CmdDrawBorders>(dl) >= 1);
+  CHECK(count_commands<raster::CmdDrawBoxShadow>(dl) >= 1);
+  CHECK(count_commands<raster::CmdDrawText>(dl) >= 2);
+  // Both external <img> SVG and inline <svg> should emit DrawImage commands!
+  CHECK(count_commands<raster::CmdDrawImage>(dl) >= 2);
+
+  // Verify hit-testing & semantic Click event on #btn-apply
+  const float cx = btn_rect.x + btn_rect.width * 0.5f;
+  const float cy = btn_rect.y + btn_rect.height * 0.5f;
+  doc.on_pointer_move(cx, cy);
+  doc.on_pointer_button(0, true, cx, cy);
+  doc.on_pointer_button(0, false, cx, cy);
+
+  const auto ui_events = doc.drain_ui_events();
+  bool got_click = false;
+  for (const auto &ev : ui_events) {
+    if (ev.kind == protocol::UiEventKind::Click && ev.target_id == "btn-apply") {
+      got_click = true;
+    }
+  }
+  CHECK(got_click);
+
+  std::cout << "   [PASS] DocumentSurface commands=" << dl.command_count()
+            << ", button rect=(" << btn_rect.x << "," << btn_rect.y << " "
+            << btn_rect.width << "x" << btn_rect.height << ")\n";
+}
+
+void test_hybrid_client_to_raster_engine() {
+  std::cout << "3) Testing end-to-end libdisplay <-> RasterEngine (Mode 1 + Mode 2)...\n";
+
+  auto pair = ipc::create_in_memory_transport_pair();
+  auto shm = ipc::create_in_memory_shm_allocator();
+
+  raster::RasterEngine engine(shm);
+  CHECK(engine.fonts().register_font_file("Roboto", 400, false,
+                                          GIRAFFA_TEST_FONT_PATH));
+  engine.fonts().set_default_family("Roboto");
+
+  auto pump_server = [&]() {
+    ipc::Packet req;
+    while (pair.server->recv(req, 0) == ipc::TransportStatus::Ok) {
+      std::vector<ipc::Packet> responses;
+      CHECK(engine.handle_client_packet(std::move(req), responses, 1000));
+      for (auto &resp : responses) {
+        CHECK(pair.server->send(std::move(resp)) == ipc::TransportStatus::Ok);
+      }
+    }
+  };
+
+  display::Connection client(std::move(pair.client), shm);
+  bool got_buffer_release = false;
+  bool got_frame_pixel = false;
+  bool got_frame_doc = false;
+  bool got_ui_click = false;
+
+  display::EventCallbacks cbs;
+  cbs.on_buffer_release = [&](const display::BufferReleaseInfo &rel) {
+    CHECK(rel.buffer_id != 0);
+    got_buffer_release = true;
+  };
+  cbs.on_frame_done = [&](const display::FrameDoneInfo &fd) {
+    if (fd.frame_token == 10) {
+      got_frame_pixel = true;
+    } else if (fd.frame_token == 20) {
+      got_frame_doc = true;
+    }
+  };
+  cbs.on_ui_event = [&](const display::UiEventInfo &ev) {
+    if (ev.kind == protocol::UiEventKind::Click && ev.target_id == "action") {
+      got_ui_click = true;
+    }
+  };
+  client.set_callbacks(std::move(cbs));
+
+  // Handshake (client sends Hello, we pump server, client reads Welcome)
+  // Using a tiny helper thread or non-blocking manual pump:
+  // Since handshake() sends then blocks for recv, send via helper thread:
+  std::optional<display::WelcomeInfo> welcome;
+  {
+    flatbuffers::FlatBufferBuilder b(128);
+    const auto name = b.CreateString("hybrid-client");
+    const auto hello = protocol::CreateHello(
+        b, protocol::kProtocolVersion, name,
+        static_cast<std::uint32_t>(protocol::CapabilityFlag::PixelShm) |
+            static_cast<std::uint32_t>(
+                protocol::CapabilityFlag::DocumentHtmlCss));
+    CHECK(client.send_client_envelope(b, protocol::ClientMessage::Hello,
+                                      hello.Union()) ==
+          ipc::TransportStatus::Ok);
+    pump_server();
+    bool got_welcome = false;
+    client.callbacks().on_welcome = [&](const display::WelcomeInfo &w) {
+      welcome = w;
+      got_welcome = true;
+    };
+    CHECK(client.dispatch_pending() == 1);
+    CHECK(got_welcome && welcome->server_name == "GiraffaRasterEngine");
+  }
+
+  // ---- Surface 1: Mode 1 (Pixel SHM BGRA8888) at (0, 0, 32x32) ----
+  auto pixel_surf = client.create_pixel_surface(32, 32, "Wayland-like Pixel");
+  CHECK(pixel_surf.has_value());
+  CHECK(pixel_surf->set_geometry(protocol::Rect(0, 0, 32, 32)) ==
+        ipc::TransportStatus::Ok);
+  auto pbuf =
+      pixel_surf->allocate_pixel_buffer(32, 32, protocol::PixelFormat::BGRA8888);
+  CHECK(pbuf.has_value());
+  // Write BGRA (B=0x11, G=0x22, R=0x33, A=0xFF) at pixel (0,0)
+  pbuf->pixels()[0] = 0x11;
+  pbuf->pixels()[1] = 0x22;
+  pbuf->pixels()[2] = 0x33;
+  pbuf->pixels()[3] = 0xFF;
+  CHECK(pixel_surf->attach_buffer(*pbuf) == ipc::TransportStatus::Ok);
+  CHECK(pixel_surf->commit(/*frame_token=*/10) == ipc::TransportStatus::Ok);
+
+  // ---- Surface 2: Mode 2 (HTML+CSS Document) at (100, 50, 300x200) ----
+  auto doc_surf = client.create_document_surface(300, 200, "Native HTML UI");
+  CHECK(doc_surf.has_value());
+  CHECK(doc_surf->set_geometry(protocol::Rect(100, 50, 300, 200)) ==
+        ipc::TransportStatus::Ok);
+  CHECK(doc_surf->load_document(
+            "<div id='box'><span id='label'>Old</span>"
+            "<button id='action'>Click</button></div>",
+            "body{margin:0}#action{display:block;width:100px;height:40px;"
+            "background:#10b981;color:#fff}") == ipc::TransportStatus::Ok);
+
+  auto patch = doc_surf->begin_patch();
+  patch.set_text("label", "Updated via Patch")
+      .toggle_class("action", "primary", true)
+      .set_inline_style("box", "padding", "10px");
+  CHECK(patch.send() == ipc::TransportStatus::Ok);
+  CHECK(doc_surf->commit(/*frame_token=*/20) == ipc::TransportStatus::Ok);
+
+  // Server processes all queued messages and replies
+  pump_server();
+  CHECK(client.dispatch_pending() >= 3);
+  CHECK(got_buffer_release);
+  CHECK(got_frame_pixel);
+  CHECK(got_frame_doc);
+
+  // Verify Mode 1 BGRA -> RGBA8888 lazy conversion in PixelSurfaceContent
+  const auto *s1 = engine.find_window(pixel_surf->id());
+  CHECK(s1 != nullptr && s1->content != nullptr &&
+        s1->content->kind() == raster::ContentKind::Pixel);
+  const auto *px1 =
+      static_cast<const raster::PixelSurfaceContent *>(s1->content.get());
+  CHECK(px1->native_frame().format == protocol::PixelFormat::BGRA8888);
+  const auto &rgba1 = px1->rgba_bitmap();
+  CHECK(rgba1.valid());
+  CHECK(rgba1.rgba[0] == 0x33); // R
+  CHECK(rgba1.rgba[1] == 0x22); // G
+  CHECK(rgba1.rgba[2] == 0x11); // B
+  CHECK(rgba1.rgba[3] == 0xFF); // A
+
+  // Verify Mode 2 DOM patch applied on CommitSurface
+  const auto *s2 = engine.find_window(doc_surf->id());
+  CHECK(s2 != nullptr && s2->content != nullptr &&
+        s2->content->kind() == raster::ContentKind::Document);
+  const auto *doc2 =
+      static_cast<const raster::DocumentSurfaceContent *>(s2->content.get());
+  CHECK(doc2->document().query_inner_text("#label") == "Updated via Patch");
+
+  // Composite BOTH Mode 1 and Mode 2 into a single unified DisplayList!
+  raster::DisplayList composite;
+  engine.paint_all(composite);
+  CHECK(count_commands<raster::CmdDrawImage>(composite) >= 1); // Mode 1 surface
+  CHECK(count_commands<raster::CmdDrawText>(composite) >= 2);  // Mode 2 surface
+
+  // Route compositor pointer click into Surface 2's #action button using theme's client-viewport
+  const auto btn_local = doc2->document().query_element_rect("#action");
+  const auto content_screen = s2->content_rect_screen();
+  const float click_x = content_screen.x + btn_local.x + btn_local.width * 0.5f;
+  const float click_y =
+      content_screen.y + btn_local.y + btn_local.height * 0.5f;
+
+  std::vector<ipc::Packet> ui_packets;
+  engine.dispatch_pointer_move(click_x, click_y, 0, ui_packets, 2000);
+  engine.dispatch_pointer_button(0, true, click_x, click_y, 0, ui_packets, 2001);
+  engine.dispatch_pointer_button(0, false, click_x, click_y, 0, ui_packets, 2002);
+  for (auto &ev_pkt : ui_packets) {
+    CHECK(pair.server->send(std::move(ev_pkt)) == ipc::TransportStatus::Ok);
+  }
+  CHECK(client.dispatch_pending() >= 1);
+  CHECK(got_ui_click);
+
+  std::cout << "   [PASS] Hybrid composite commands=" << composite.command_count()
+            << ", semantic UiEvent(Click, 'action') received by client\n";
+}
+
+
+void test_native_shell_surface() {
+  std::cout << "4) Testing native (non-HTML) ShellSurfaceContent...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false,
+                                 GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+
+  auto model = std::make_shared<raster::ShellModel>();
+  model->style = raster::ShellStyle::from_tokens(config::ThemeTokens{});
+  model->theme_name = "material-dark";
+  model->boards = {{"system", "System", true, true, {}},
+                   {"work", "Work", false, false, {}}};
+  raster::RailCard shelf;
+  shelf.kind = raster::RailCardKind::Shelf;
+  shelf.id = "shelf-drop";
+  shelf.title = "Flow Shelf";
+  shelf.hint = "Drop here";
+  shelf.obj_type = "giraffa/fs.dir";
+  shelf.obj_ref = "giraffa://session/shelf";
+  shelf.accepts = {"text/*"};
+  model->rail = {shelf};
+
+  raster::ShellSurfaceContent shell(fonts);
+  shell.set_viewport(1280, 720, 1.0f);
+  shell.set_model(model);
+  raster::DisplayList dl;
+  shell.paint(dl, raster::RectF{0, 0, 1280, 720});
+  CHECK(dl.command_count() > 20);
+
+  auto click_scan = [&](float x0, float x1, const char *want) {
+    for (float x = x0; x < x1; x += 4) {
+      shell.on_pointer_move(x, 17, 0);
+      shell.on_pointer_button(0, true, x, 17, 0);
+      for (auto &ev : shell.on_pointer_button(0, false, x, 17, 0)) {
+        if (ev.target_id == want) return true;
+      }
+    }
+    return false;
+  };
+  // Previously clicks on the worker-backed desktop were silently dropped.
+  CHECK(click_scan(1000, 1270, "btn-toggle-rail"));
+  CHECK(click_scan(12, 300, "board-work"));
+
+
+  // Same click through the full RasterEngine pointer path (what main.cxx sees).
+  {
+    auto shm = ipc::create_in_memory_shm_allocator();
+    raster::RasterEngine engine(shm);
+    auto content = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
+    content->set_model(model);
+    CHECK(engine.register_native_surface(9000, raster::RectF{0, 0, 1280, 720},
+                                         content));
+    raster::DisplayList d2;
+    engine.scene().paint_all(d2);
+    auto clicked = [&](float x, float y) {
+      std::vector<ipc::Packet> pk;
+      engine.dispatch_pointer_move(x, y, 0, pk, 1);
+      engine.dispatch_pointer_button(0, true, x, y, 0, pk, 2);
+      engine.dispatch_pointer_button(0, false, x, y, 0, pk, 3);
+      std::vector<std::string> ids;
+      for (auto &p : pk) {
+        if (const auto *env = protocol::decode_server_envelope(p.payload)) {
+          if (env->payload_type() == protocol::ServerMessage::UiEvent) {
+            if (const auto *ui = env->payload_as_UiEvent(); ui && ui->target_id())
+              ids.push_back(ui->target_id()->str());
+          }
+        }
+      }
+      return ids;
+    };
+    bool got = false;
+    for (float x = 1000; x < 1275; x += 2) {
+      auto ids = clicked(x, 17);
+      for (auto &i : ids) {
+        if (i == "btn-toggle-rail") { got = true; std::cout << "   toggle at x=" << x << " n=" << ids.size() << "\n"; }
+      }
+      if (got) break;
+    }
+    CHECK(got);
+  }
+
+  auto snap = shell.presentation_snapshot();
+  CHECK(snap != nullptr && snap->entries.size() == 1);
+  const auto &e = snap->entries[0];
+  CHECK(e.element_id == "shelf-drop");
+  CHECK(snap->hit_test_drop_target(e.bounds.x + 5, e.bounds.y + 5) != nullptr);
+
+  // Maximized-window header merged into the top branch.
+  auto m2 = std::make_shared<raster::ShellModel>(*model);
+  m2->merged.active = true;
+  m2->merged.title = "Filer";
+  shell.set_model(m2);
+  dl.clear();
+  shell.paint(dl, raster::RectF{0, 0, 1280, 720});
+  CHECK(click_scan(300, 1000, "btn-merged-close"));
+  std::cout << "   [PASS] native shell: clicks, drop targets, merged header\n";
+}
+
+} // namespace
+
+int main() {
+  test_font_engine_harfbuzz();
+  test_document_surface_html_css_svg();
+  test_hybrid_client_to_raster_engine();
+  test_native_shell_surface();
+  std::cout << "All rasterizer tests passed.\n";
+  return 0;
+}

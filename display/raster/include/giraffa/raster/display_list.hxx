@@ -1,0 +1,130 @@
+#pragma once
+
+#include <giraffa/raster/canvas.hxx>
+
+#include <cstddef>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+namespace giraffa::raster {
+
+struct CmdSave {};
+struct CmdRestore {};
+struct CmdClipRect {
+  RectF rect;
+  Radii radius;
+};
+struct CmdConcatTransform {
+  Transform2D matrix;
+};
+struct CmdMultiplyOpacity {
+  float alpha = 1.0f;
+};
+struct CmdFillRect {
+  RectF rect;
+  Radii radius;
+  Color color;
+};
+struct CmdFillLinearGradient {
+  RectF rect;
+  Radii radius;
+  LinearGradient gradient;
+};
+struct CmdFillRadialGradient {
+  RectF rect;
+  Radii radius;
+  RadialGradient gradient;
+};
+struct CmdDrawBorders {
+  RectF rect;
+  Borders borders;
+};
+struct CmdDrawBoxShadow {
+  BoxShadow shadow;
+};
+struct CmdDrawText {
+  TextDrawParams params;
+};
+struct CmdDrawImage {
+  ImageId image_id = 0;
+  RectF dst_rect;
+  Radii clip_radius;
+  float opacity = 1.0f;
+};
+struct CmdDrawScrollbar {
+  RectF track_rect;
+  RectF thumb_rect;
+  Color track_color;
+  Color thumb_color;
+  bool thin = false;
+};
+struct CmdDrawCheckboxMark {
+  RectF rect;
+  Color color;
+};
+struct CmdDrawComboboxChevron {
+  RectF rect;
+  Color color;
+};
+
+using DrawCommand =
+    std::variant<CmdSave, CmdRestore, CmdClipRect, CmdConcatTransform,
+                 CmdMultiplyOpacity, CmdFillRect, CmdFillLinearGradient,
+                 CmdFillRadialGradient, CmdDrawBorders, CmdDrawBoxShadow,
+                 CmdDrawText, CmdDrawImage, CmdDrawScrollbar,
+                 CmdDrawCheckboxMark, CmdDrawComboboxChevron>;
+
+/// Recorded, backend-agnostic sequence of 2D draw commands.
+/// Cached per DocumentSurface so static HTML+CSS frames do not re-run litehtml
+/// paint traversal on every compositor VSync.
+class DisplayList final : public ICanvas2D {
+public:
+  void clear() noexcept;
+
+  [[nodiscard]] bool empty() const noexcept { return m_Commands.empty(); }
+  [[nodiscard]] std::size_t command_count() const noexcept {
+    return m_Commands.size();
+  }
+  [[nodiscard]] const std::vector<DrawCommand> &commands() const noexcept {
+    return m_Commands;
+  }
+
+  /// Uploads all recorded bitmaps to `target` (call BEFORE Vulkan command buffer recording).
+  void upload_images(ICanvas2D &target) const;
+
+  /// Replays recorded draw commands onto `target` (call INSIDE active frame / render pass).
+  void replay_commands(ICanvas2D &target) const;
+
+  /// Convenience helper: uploads images then replays all recorded commands onto `target`.
+  void replay(ICanvas2D &target) const;
+
+  // ICanvas2D overrides
+  void save() override;
+  void restore() override;
+  void clip_rect(RectF rect, Radii radius = {}) override;
+  void concat_transform(Transform2D matrix) override;
+  void multiply_opacity(float alpha) override;
+  void fill_rect(RectF rect, Radii radius, Color color) override;
+  void fill_linear_gradient(RectF rect, Radii radius,
+                            const LinearGradient &gradient) override;
+  void fill_radial_gradient(RectF rect, Radii radius,
+                            const RadialGradient &gradient) override;
+  void draw_borders(RectF rect, const Borders &borders) override;
+  void draw_box_shadow(const BoxShadow &shadow) override;
+  void draw_text(const TextDrawParams &params) override;
+  void draw_image(ImageId image_id, RectF dst_rect, Radii clip_radius = {},
+                  float opacity = 1.0f) override;
+  void upload_image(ImageId image_id, const ImageBitmap &bitmap) override;
+  void release_image(ImageId image_id) override;
+  void draw_scrollbar(RectF track_rect, RectF thumb_rect, Color track_color,
+                      Color thumb_color, bool thin) override;
+  void draw_checkbox_mark(RectF rect, Color color) override;
+  void draw_combobox_chevron(RectF rect, Color color) override;
+
+private:
+  std::vector<DrawCommand> m_Commands;
+  std::unordered_map<ImageId, ImageBitmap> m_Images;
+};
+
+} // namespace giraffa::raster

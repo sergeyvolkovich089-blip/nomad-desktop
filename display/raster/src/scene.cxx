@@ -1,0 +1,1205 @@
+#include <giraffa/raster/scene.hxx>
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace giraffa::raster {
+
+namespace {
+
+bool rect_contains(RectF r, float x, float y) noexcept {
+  return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
+}
+
+input::CursorShape cursor_for_resize_edges(std::uint8_t edges) noexcept {
+  const bool n = (edges & input::EdgeTop) != 0;
+  const bool s = (edges & input::EdgeBottom) != 0;
+  const bool w = (edges & input::EdgeLeft) != 0;
+  const bool e = (edges & input::EdgeRight) != 0;
+  if (n && w) {
+    return input::CursorShape::ResizeNW;
+  }
+  if (n && e) {
+    return input::CursorShape::ResizeNE;
+  }
+  if (s && w) {
+    return input::CursorShape::ResizeSW;
+  }
+  if (s && e) {
+    return input::CursorShape::ResizeSE;
+  }
+  if (n) {
+    return input::CursorShape::ResizeN;
+  }
+  if (s) {
+    return input::CursorShape::ResizeS;
+  }
+  if (w) {
+    return input::CursorShape::ResizeW;
+  }
+  if (e) {
+    return input::CursorShape::ResizeE;
+  }
+  return input::CursorShape::Default;
+}
+
+input::CursorShape cursor_from_css_name(std::string_view name) noexcept {
+  if (name == "pointer") {
+    return input::CursorShape::Pointer;
+  }
+  if (name == "text") {
+    return input::CursorShape::Text;
+  }
+  if (name == "grab") {
+    return input::CursorShape::Grab;
+  }
+  if (name == "grabbing") {
+    return input::CursorShape::Grabbing;
+  }
+  if (name == "move") {
+    return input::CursorShape::Move;
+  }
+  if (name == "crosshair") {
+    return input::CursorShape::Crosshair;
+  }
+  if (name == "not-allowed") {
+    return input::CursorShape::NotAllowed;
+  }
+  return input::CursorShape::Default;
+}
+
+bool wants_raw_pointer(const Window &w) noexcept {
+  if (!w.content) {
+    return false;
+  }
+  return w.content->kind() == ContentKind::Pixel || w.want_raw_input;
+}
+
+} // namespace
+
+CompositorScene::CompositorScene() : m_Theme(WindowTheme::default_theme()) {}
+
+bool CompositorScene::uses_themed_chrome(const Window &w) const noexcept {
+  return w.role == protocol::SurfaceRole::Toplevel &&
+         w.decoration == protocol::DecorationMode::Themed &&
+         w.origin != ClientOrigin::InternalWorker;
+}
+
+std::uint8_t CompositorScene::detect_resize_edges(const Window &w, float wx,
+                                                  float wy) const noexcept {
+  if (!uses_themed_chrome(w) || w.maximized) {
+    return input::EdgeNone;
+  }
+  std::uint8_t edges = input::EdgeNone;
+  if (wx >= 0.0f && wx < kResizeBorderPx) {
+    edges |= input::EdgeLeft;
+  } else if (wx > w.geometry.width - kResizeBorderPx &&
+             wx <= w.geometry.width) {
+    edges |= input::EdgeRight;
+  }
+  if (wy >= 0.0f && wy < kResizeBorderPx) {
+    edges |= input::EdgeTop;
+  } else if (wy > w.geometry.height - kResizeBorderPx &&
+             wy <= w.geometry.height) {
+    edges |= input::EdgeBottom;
+  }
+  return edges;
+}
+
+void CompositorScene::sync_content_viewport(Window &w) {
+  if (!w.content) {
+    return;
+  }
+  const RectF cr = w.content_rect_local();
+  w.content->set_viewport(
+      static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
+      static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
+      w.scale_factor);
+}
+
+void CompositorScene::rebuild_chrome(Window &w) {
+  if (!uses_themed_chrome(w)) {
+    w.chrome.reset();
+    w.chrome_layout = {};
+    sync_content_viewport(w);
+    return;
+  }
+
+  if (!w.chrome) {
+    w.chrome =
+        std::make_unique<WindowChrome>(m_Fonts);
+    w.chrome->set_locale(m_SystemLocale);
+  }
+
+  WindowFrameState state;
+  state.title = w.title;
+  state.app_id = w.app_id;
+  state.focused = w.focused;
+  state.maximized = w.maximized;
+  state.is_wayland_client = (w.origin == ClientOrigin::Wayland);
+
+  w.chrome_layout = w.chrome->relayout(
+      m_Theme, state, w.titlebar_widgets,
+      static_cast<std::uint32_t>(std::max(1.0f, w.geometry.width)),
+      static_cast<std::uint32_t>(std::max(1.0f, w.geometry.height)));
+  sync_content_viewport(w);
+}
+
+void CompositorScene::set_window_theme(WindowTheme theme) {
+  m_Theme = std::move(theme);
+  for (auto &[id, win] : m_Windows) {
+    if (win->content) {
+      win->content->set_theme_css(m_Theme.app_tokens_css);
+    }
+    win->chrome.reset();
+    rebuild_chrome(*win);
+  }
+}
+
+void CompositorScene::set_system_locale(const i18n::LocaleId &locale) {
+  m_SystemLocale = locale;
+  for (auto &[id, win] : m_Windows) {
+    if (win->content) {
+      win->content->set_locale(locale);
+    }
+    if (win->chrome) {
+      win->chrome->set_locale(locale);
+    }
+  }
+}
+
+Window *
+CompositorScene::create_window(const WindowCreateParams &params,
+                               std::shared_ptr<ISurfaceContent> content) {
+  if (params.id == 0 || m_Windows.contains(params.id)) {
+    return nullptr;
+  }
+
+  auto win = std::make_unique<Window>();
+  win->id = params.id;
+  win->origin = params.origin;
+  win->role = params.role;
+  win->decoration = params.decoration;
+  win->parent_id = params.parent_id;
+  win->title = params.title;
+  win->app_id = params.app_id;
+  win->geometry = params.geometry;
+  win->scale_factor = params.scale_factor;
+  win->want_raw_input = params.want_raw_input;
+  win->content = std::move(content);
+
+  if (win->content) {
+    win->content->set_locale(m_SystemLocale);
+    win->content->set_theme_css(m_Theme.app_tokens_css);
+  }
+
+  rebuild_chrome(*win);
+
+  Window *raw = win.get();
+  m_Windows.emplace(params.id, std::move(win));
+  if (params.role == protocol::SurfaceRole::Desktop) {
+    m_ZOrder.insert(m_ZOrder.begin(), params.id);
+  } else {
+    m_ZOrder.push_back(params.id);
+    if (m_FocusedWindow == 0) {
+      m_FocusedWindow = params.id;
+    }
+  }
+  return raw;
+}
+
+void CompositorScene::destroy_window(SurfaceId id) {
+  m_Windows.erase(id);
+  m_ZOrder.erase(std::remove(m_ZOrder.begin(), m_ZOrder.end(), id),
+                 m_ZOrder.end());
+  if (m_HoveredWindow == id) {
+    m_HoveredWindow = 0;
+  }
+  if (m_FocusedWindow == id) {
+    m_FocusedWindow = 0;
+  }
+  if (m_ActiveExpectation.surface_id == id) {
+    clear_input_expectation();
+  }
+  cancel_active_grab();
+}
+
+Window *CompositorScene::find_window(SurfaceId id) noexcept {
+  auto it = m_Windows.find(id);
+  return it != m_Windows.end() ? it->second.get() : nullptr;
+}
+
+const Window *CompositorScene::find_window(SurfaceId id) const noexcept {
+  auto it = m_Windows.find(id);
+  return it != m_Windows.end() ? it->second.get() : nullptr;
+}
+
+bool CompositorScene::set_window_content(
+    SurfaceId id, std::shared_ptr<ISurfaceContent> content) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->content = std::move(content);
+  if (w->content) {
+    w->content->set_locale(m_SystemLocale);
+    w->content->set_theme_css(m_Theme.app_tokens_css);
+    sync_content_viewport(*w);
+  }
+  return true;
+}
+
+bool CompositorScene::set_window_geometry(SurfaceId id, RectF geometry) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->geometry = geometry;
+  rebuild_chrome(*w);
+  return true;
+}
+
+bool CompositorScene::set_window_title(SurfaceId id, std::string title) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->title = std::move(title);
+  rebuild_chrome(*w);
+  return true;
+}
+
+bool CompositorScene::set_window_decoration(SurfaceId id,
+                                            protocol::DecorationMode mode) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->decoration = mode;
+  rebuild_chrome(*w);
+  return true;
+}
+
+bool CompositorScene::set_window_maximized(SurfaceId id, bool maximized) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->maximized = maximized;
+  rebuild_chrome(*w);
+  return true;
+}
+
+bool CompositorScene::set_window_focused(SurfaceId id) {
+  auto *target = find_window(id);
+  if (target == nullptr) {
+    return false;
+  }
+  if (m_FocusedWindow == id) {
+    return true;
+  }
+  if (auto *prev = find_window(m_FocusedWindow)) {
+    prev->focused = false;
+    rebuild_chrome(*prev);
+  }
+  m_FocusedWindow = id;
+  target->focused = true;
+  rebuild_chrome(*target);
+  return true;
+}
+
+bool CompositorScene::raise_window(SurfaceId id) {
+  auto *w = find_window(id);
+  if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {
+    return false;
+  }
+  auto it = std::find(m_ZOrder.begin(), m_ZOrder.end(), id);
+  if (it != m_ZOrder.end()) {
+    m_ZOrder.erase(it);
+    m_ZOrder.push_back(id);
+  }
+  return true;
+}
+
+bool CompositorScene::set_window_locale(SurfaceId id,
+                                        const i18n::LocaleId &locale) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  if (w->content) {
+    w->content->set_locale(locale);
+  }
+  if (w->chrome) {
+    w->chrome->set_locale(locale);
+  }
+  return true;
+}
+
+bool CompositorScene::set_window_titlebar_widgets(
+    SurfaceId id, std::vector<objects::LiveWidget> widgets) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->titlebar_widgets = std::move(widgets);
+  rebuild_chrome(*w);
+  return true;
+}
+
+void CompositorScene::set_input_expectation(InputExpectation expectation) {
+  if (!expectation.active()) {
+    clear_input_expectation();
+    return;
+  }
+  m_ActiveExpectation = std::move(expectation);
+}
+
+void CompositorScene::clear_input_expectation() noexcept {
+  m_ActiveExpectation = {};
+  m_Highlight.reset();
+}
+
+void CompositorScene::update_presentation_state(std::string_view object_uri,
+                                                bool stale,
+                                                std::string_view new_label) {
+  for (auto &[id, win] : m_Windows) {
+    if (win->content) {
+      win->content->update_presentation_state(object_uri, stale, new_label);
+    }
+    if (win->chrome) {
+      win->chrome->update_presentation_state(object_uri, stale,
+                                                      new_label);
+    }
+  }
+}
+
+Window *CompositorScene::hit_test(float x, float y) noexcept {
+  for (auto it = m_ZOrder.rbegin(); it != m_ZOrder.rend(); ++it) {
+    auto *w = find_window(*it);
+    if (w != nullptr && w->interactive && rect_contains(w->geometry, x, y)) {
+      return w;
+    }
+  }
+  return nullptr;
+}
+
+void CompositorScene::update_cursor_for_hover(const Window *hit, float wx,
+                                              float wy) noexcept {
+  if (std::holds_alternative<LiveDragGrab>(m_Grab) || m_ActiveDrag.has_value()) {
+    m_EffectiveCursor = input::CursorShape::Grabbing;
+    return;
+  }
+  if (std::holds_alternative<WindowMoveGrab>(m_Grab)) {
+    m_EffectiveCursor = input::CursorShape::Move;
+    return;
+  }
+  if (const auto *rg = std::get_if<WindowResizeGrab>(&m_Grab)) {
+    m_EffectiveCursor = cursor_for_resize_edges(rg->edges);
+    return;
+  }
+  if (hit == nullptr) {
+    m_EffectiveCursor = input::CursorShape::Default;
+    return;
+  }
+
+  const std::uint8_t edges = detect_resize_edges(*hit, wx, wy);
+  if (edges != input::EdgeNone) {
+    m_EffectiveCursor = cursor_for_resize_edges(edges);
+    return;
+  }
+
+  const RectF cr = hit->content_rect_local();
+  if (!rect_contains(cr, wx, wy)) {
+    m_EffectiveCursor = input::CursorShape::Default;
+    return;
+  }
+
+  if (hit->content) {
+    m_EffectiveCursor = cursor_from_css_name(hit->content->cursor_name());
+  } else {
+    m_EffectiveCursor = input::CursorShape::Default;
+  }
+}
+
+// ============================================================================
+// Unified OS-agnostic Input Pipeline
+// ============================================================================
+
+std::vector<SceneEvent>
+CompositorScene::process_input(const input::InputEvent &event) {
+  std::vector<SceneEvent> out;
+
+  std::visit(
+      [&](const auto &ev) {
+        using T = std::decay_t<decltype(ev)>;
+        if constexpr (std::is_same_v<T, input::PointerMoveEvent>) {
+          handle_pointer_move(ev, out);
+        } else if constexpr (std::is_same_v<T, input::PointerButtonEvent>) {
+          handle_pointer_button(ev, out);
+        } else if constexpr (std::is_same_v<T, input::PointerScrollEvent>) {
+          handle_pointer_scroll(ev, out);
+        } else if constexpr (std::is_same_v<T, input::PointerLeaveEvent>) {
+          if (auto *prev = find_window(m_HoveredWindow); prev && prev->content) {
+            for (auto &ui : prev->content->on_pointer_leave()) {
+              out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+            }
+          }
+          m_HoveredWindow = 0;
+          m_Highlight.reset();
+          m_EffectiveCursor = input::CursorShape::Default;
+        } else if constexpr (std::is_same_v<T, input::KeyInputEvent>) {
+          handle_key_event(ev, out);
+        } else if constexpr (std::is_same_v<T, input::TextInputEvent>) {
+          handle_text_input(ev, out);
+        }
+      },
+      event);
+
+  return out;
+}
+
+void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
+                                          std::vector<SceneEvent> &out) {
+  // 1) Active Live Drag
+  if (std::holds_alternative<LiveDragGrab>(m_Grab) || m_ActiveDrag.has_value()) {
+    update_drag(ev.x, ev.y);
+    m_EffectiveCursor = input::CursorShape::Grabbing;
+    return;
+  }
+
+  // 2) Pending Click-vs-Drag (promote to LiveDragGrab once threshold crossed!)
+  if (auto *pd = std::get_if<PendingDragGrab>(&m_Grab)) {
+    const float dist = std::hypot(ev.x - pd->start_x, ev.y - pd->start_y);
+    if (dist >= kDragThresholdPx && pd->presentation.has_value()) {
+      ActiveDragSession drag;
+      drag.source_surface_id = pd->source_surface_id;
+      drag.source_widget_id = pd->widget_id;
+      drag.object = *pd->presentation;
+      drag.pointer_x = ev.x;
+      drag.pointer_y = ev.y;
+      m_ActiveDrag = std::move(drag);
+      m_Grab = LiveDragGrab{};
+      update_drag(ev.x, ev.y);
+      m_EffectiveCursor = input::CursorShape::Grabbing;
+    }
+    return;
+  }
+
+  // 3) Interactive Window Move Grab
+  if (const auto *mg = std::get_if<WindowMoveGrab>(&m_Grab)) {
+    if (auto *w = find_window(mg->window_id)) {
+      w->geometry.x = ev.x - mg->grab_offset_x;
+      w->geometry.y = ev.y - mg->grab_offset_y;
+      m_EffectiveCursor = input::CursorShape::Move;
+    }
+    return;
+  }
+
+  // 4) Interactive Window Resize Grab
+  if (const auto *rg = std::get_if<WindowResizeGrab>(&m_Grab)) {
+    if (auto *w = find_window(rg->window_id)) {
+      const float dx = ev.x - rg->start_x;
+      const float dy = ev.y - rg->start_y;
+      RectF next = rg->start_geometry;
+
+      if ((rg->edges & input::EdgeRight) != 0) {
+        next.width = std::max(kMinWindowWidth, rg->start_geometry.width + dx);
+      }
+      if ((rg->edges & input::EdgeBottom) != 0) {
+        next.height =
+            std::max(kMinWindowHeight, rg->start_geometry.height + dy);
+      }
+      if ((rg->edges & input::EdgeLeft) != 0) {
+        const float new_w =
+            std::max(kMinWindowWidth, rg->start_geometry.width - dx);
+        next.x = rg->start_geometry.x + (rg->start_geometry.width - new_w);
+        next.width = new_w;
+      }
+      if ((rg->edges & input::EdgeTop) != 0) {
+        const float new_h =
+            std::max(kMinWindowHeight, rg->start_geometry.height - dy);
+        next.y = rg->start_geometry.y + (rg->start_geometry.height - new_h);
+        next.height = new_h;
+      }
+
+      set_window_geometry(w->id, next);
+      const RectF cr = w->content_rect_local();
+      out.emplace_back(SceneWindowConfigured{
+          w->id,
+          static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
+          static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
+          w->scale_factor,
+          w->focused,
+          w->maximized,
+      });
+      m_EffectiveCursor = cursor_for_resize_edges(rg->edges);
+    }
+    return;
+  }
+
+  // 5) Client Button Grab (keeps routing move to captured window even outside bounds)
+  if (const auto *cg = std::get_if<ClientButtonGrab>(&m_Grab)) {
+    if (auto *w = find_window(cg->window_id); w && w->content) {
+      const RectF cr = w->content_rect_screen();
+      const float cx = ev.x - cr.x;
+      const float cy = ev.y - cr.y;
+      if (wants_raw_pointer(*w)) {
+        out.emplace_back(SceneRawInputEvent{
+            w->id,
+            input::PointerMoveEvent{cx, cy, ev.modifiers, ev.timestamp_ns}});
+      }
+      for (auto &ui : w->content->on_pointer_move(cx, cy, ev.modifiers)) {
+        out.emplace_back(SceneUiEvent{w->id, std::move(ui)});
+      }
+    }
+    return;
+  }
+
+  // 6) Standard Hover Routing (no active grab)
+  auto *hit = hit_test(ev.x, ev.y);
+  const SurfaceId hit_id = hit ? hit->id : 0;
+
+  if (m_HoveredWindow != 0 && m_HoveredWindow != hit_id) {
+    if (auto *prev = find_window(m_HoveredWindow); prev && prev->content) {
+      for (auto &ui : prev->content->on_pointer_leave()) {
+        out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+      }
+    }
+  }
+  m_HoveredWindow = hit_id;
+  m_Highlight.reset();
+
+  if (hit == nullptr) {
+    m_EffectiveCursor = input::CursorShape::Default;
+    return;
+  }
+
+  const float wx = ev.x - hit->geometry.x;
+  const float wy = ev.y - hit->geometry.y;
+  const RectF cr = hit->content_rect_local();
+  const bool in_content = rect_contains(cr, wx, wy);
+
+  // Genera context sensitivity highlighting
+  if (m_ActiveExpectation.active()) {
+    const objects::PresentationHitEntry *pres_hit = nullptr;
+    float base_x = hit->geometry.x;
+    float base_y = hit->geometry.y;
+
+    if (!in_content && hit->chrome) {
+      if (auto snap = hit->chrome->presentation_snapshot()) {
+        pres_hit = snap->hit_test_presentation(wx, wy);
+      }
+    } else if (in_content && hit->content) {
+      if (auto snap = hit->content->presentation_snapshot()) {
+        base_x += cr.x;
+        base_y += cr.y;
+        pres_hit = snap->hit_test_presentation(wx - cr.x, wy - cr.y);
+      }
+    }
+
+    if (pres_hit != nullptr && pres_hit->presentation.has_value()) {
+      if (auto match = m_Types.match_or_translate(
+              *pres_hit->presentation, m_ActiveExpectation.accepted_types)) {
+        CompositorHighlight hl;
+        hl.surface_id = hit->id;
+        hl.element_id = pres_hit->element_id;
+        hl.screen_rect = RectF{base_x + pres_hit->bounds.x,
+                               base_y + pres_hit->bounds.y,
+                               pres_hit->bounds.width, pres_hit->bounds.height};
+        hl.badge_text = "[" + match->presentation.object_type + "] " +
+                        match->presentation.label;
+        hl.is_drop_target = false;
+        m_Highlight = std::move(hl);
+      }
+    }
+  }
+
+  if (in_content && hit->content) {
+    const float cx = wx - cr.x;
+    const float cy = wy - cr.y;
+    if (wants_raw_pointer(*hit)) {
+      out.emplace_back(SceneRawInputEvent{
+          hit->id,
+          input::PointerMoveEvent{cx, cy, ev.modifiers, ev.timestamp_ns}});
+    }
+    for (auto &ui : hit->content->on_pointer_move(cx, cy, ev.modifiers)) {
+      out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+    }
+  }
+
+  update_cursor_for_hover(hit, wx, wy);
+}
+
+void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
+                                            std::vector<SceneEvent> &out) {
+  const bool pressed = (ev.action == input::ButtonAction::Pressed);
+  const bool is_left =
+      (ev.button == static_cast<std::uint32_t>(input::MouseButton::Left));
+
+  // ---- Handle button release for active Grabs ----
+  if (!pressed) {
+    if (std::holds_alternative<LiveDragGrab>(m_Grab) ||
+        m_ActiveDrag.has_value()) {
+      if (is_left) {
+        auto dropped = drop_drag(ev.x, ev.y);
+        m_Grab = GrabNone{};
+        m_EffectiveCursor = input::CursorShape::Default;
+        if (dropped.has_value()) {
+          out.emplace_back(std::move(*dropped));
+        }
+      }
+      return;
+    }
+
+    if (const auto *pd = std::get_if<PendingDragGrab>(&m_Grab)) {
+      if (is_left) {
+        const PendingDragGrab copy = *pd;
+        m_Grab = GrabNone{};
+        if (copy.from_chrome && !copy.widget_id.empty()) {
+          out.emplace_back(
+              SceneTitlebarWidgetActivated{copy.source_surface_id,
+                                           copy.widget_id});
+        } else if (auto *w = find_window(copy.source_surface_id);
+                   w && w->content) {
+          const RectF cr = w->content_rect_screen();
+          for (auto &ui : w->content->on_pointer_button(
+                   ev.button, false, ev.x - cr.x, ev.y - cr.y, ev.modifiers)) {
+            out.emplace_back(SceneUiEvent{w->id, std::move(ui)});
+          }
+        }
+      }
+      return;
+    }
+
+    if (std::holds_alternative<WindowMoveGrab>(m_Grab) ||
+        std::holds_alternative<WindowResizeGrab>(m_Grab)) {
+      if (is_left) {
+        m_Grab = GrabNone{};
+        if (auto *hit = hit_test(ev.x, ev.y)) {
+          update_cursor_for_hover(hit, ev.x - hit->geometry.x,
+                                  ev.y - hit->geometry.y);
+        } else {
+          m_EffectiveCursor = input::CursorShape::Default;
+        }
+      }
+      return;
+    }
+
+    if (const auto *cg = std::get_if<ClientButtonGrab>(&m_Grab)) {
+      if (ev.button == cg->button) {
+        const SurfaceId captured_id = cg->window_id;
+        m_Grab = GrabNone{};
+        if (auto *w = find_window(captured_id); w && w->content) {
+          const RectF cr = w->content_rect_screen();
+          const float cx = ev.x - cr.x;
+          const float cy = ev.y - cr.y;
+          if (wants_raw_pointer(*w)) {
+            out.emplace_back(SceneRawInputEvent{
+                w->id,
+                input::PointerButtonEvent{ev.button, ev.action, cx, cy,
+                                          ev.modifiers, ev.timestamp_ns}});
+          }
+          for (auto &ui :
+               w->content->on_pointer_button(ev.button, false, cx, cy,
+                                             ev.modifiers)) {
+            out.emplace_back(SceneUiEvent{w->id, std::move(ui)});
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  auto *hit = hit_test(ev.x, ev.y);
+  if (hit == nullptr) {
+    return;
+  }
+
+  const float wx = ev.x - hit->geometry.x;
+  const float wy = ev.y - hit->geometry.y;
+  const RectF cr = hit->content_rect_local();
+  const bool in_content = rect_contains(cr, wx, wy);
+
+  // 1) Genera pick-on-click when an active InputExpectation matches a Live Object
+  if (is_left && !pressed && m_ActiveExpectation.active()) {
+    const objects::PresentationHitEntry *pres_hit = nullptr;
+    if (!in_content && hit->chrome) {
+      if (auto snap = hit->chrome->presentation_snapshot()) {
+        pres_hit = snap->hit_test_presentation(wx, wy);
+      }
+    } else if (in_content && hit->content) {
+      if (auto snap = hit->content->presentation_snapshot()) {
+        pres_hit = snap->hit_test_presentation(wx - cr.x, wy - cr.y);
+      }
+    }
+
+    if (pres_hit != nullptr && pres_hit->presentation.has_value()) {
+      if (auto match = m_Types.match_or_translate(
+              *pres_hit->presentation, m_ActiveExpectation.accepted_types)) {
+        out.emplace_back(ScenePresentationPicked{
+            m_ActiveExpectation.surface_id,
+            m_ActiveExpectation.expectation_id,
+            hit->id,
+            std::move(match->presentation),
+            std::move(match->translated_from_type),
+        });
+        clear_input_expectation();
+        return;
+      }
+    }
+  }
+
+  // 2) Raise & focus on click for non-desktop windows
+  if (pressed && hit->role != protocol::SurfaceRole::Desktop) {
+    raise_window(hit->id);
+    if (m_FocusedWindow != hit->id) {
+      const SurfaceId old_focused = m_FocusedWindow;
+      set_window_focused(hit->id);
+      if (old_focused != 0) {
+        out.emplace_back(SceneFocusChanged{old_focused, false});
+      }
+      out.emplace_back(SceneFocusChanged{hit->id, true});
+    }
+  }
+
+  // 3) Chrome / Titlebar controls, app-handle gestures, Live Widgets & outer 5px Resize Border
+  if (hit->chrome) {
+    const bool is_right =
+        (ev.button == static_cast<std::uint32_t>(input::MouseButton::Right));
+    const bool is_middle =
+        (ev.button == static_cast<std::uint32_t>(input::MouseButton::Middle));
+
+    if (!in_content && pressed) {
+      // 3a) App-icon move handle gestures: MMB closes window, RMB closes current tab
+      const RectF handle_rc =
+          hit->chrome->element_rect("wm-app-handle");
+      if (!handle_rc.empty() && rect_contains(handle_rc, wx, wy)) {
+        if (is_middle) {
+          out.emplace_back(
+              SceneWindowAction{hit->id, WindowChromeAction::Close});
+          return;
+        }
+        if (is_right) {
+          out.emplace_back(
+              SceneWindowAction{hit->id, WindowChromeAction::CloseTab});
+          return;
+        }
+      }
+
+      // 3b) Window header buttons: Close (✕) and Maximize (⤢)
+      if (is_left) {
+        const RectF close_rc =
+            hit->chrome->element_rect("wm-btn-close");
+        if (!close_rc.empty() && rect_contains(close_rc, wx, wy)) {
+          out.emplace_back(
+              SceneWindowAction{hit->id, WindowChromeAction::Close});
+          return;
+        }
+        const RectF max_rc =
+            hit->chrome->element_rect("wm-btn-maximize");
+        if (!max_rc.empty() && rect_contains(max_rc, wx, wy)) {
+          out.emplace_back(
+              SceneWindowAction{hit->id, WindowChromeAction::ToggleMaximize});
+          return;
+        }
+      }
+    }
+
+    if (is_left) {
+      if (!in_content) {
+        if (auto snap = hit->chrome->presentation_snapshot()) {
+          for (auto it = snap->entries.rbegin(); it != snap->entries.rend();
+               ++it) {
+            if (!it->titlebar_widget_id.empty() &&
+                it->bounds.contains(wx, wy)) {
+              if (pressed) {
+                m_Grab = PendingDragGrab{hit->id, it->titlebar_widget_id,
+                                         it->presentation, ev.x, ev.y,
+                                         /*from_chrome=*/true};
+              } else {
+                out.emplace_back(SceneTitlebarWidgetActivated{
+                    hit->id, it->titlebar_widget_id});
+              }
+              return;
+            }
+          }
+        }
+      }
+
+      if (pressed) {
+        const std::uint8_t edges = detect_resize_edges(*hit, wx, wy);
+        if (edges != input::EdgeNone) {
+          m_Grab = WindowResizeGrab{hit->id, edges, ev.x, ev.y, hit->geometry};
+          m_EffectiveCursor = cursor_for_resize_edges(edges);
+          return;
+        }
+
+        // Titlebar / app-handle drag -> interactive window move!
+        if (!in_content && !hit->maximized) {
+          m_Grab = WindowMoveGrab{hit->id, wx, wy};
+          m_EffectiveCursor = input::CursorShape::Move;
+          return;
+        }
+      } else if (!in_content) {
+        return;
+      }
+    }
+  }
+
+  // 4) Client viewport interaction (Mode 1 Pixel / Mode 2 Document / Worker)
+  if (in_content && hit->content) {
+    const float cx = wx - cr.x;
+    const float cy = wy - cr.y;
+
+    if (pressed) {
+      // Check if pressing on a draggable Live Presentation in Mode 2 (when not in expectation mode)
+      if (is_left && !m_ActiveExpectation.active() &&
+          hit->content->kind() == ContentKind::Document) {
+        if (auto snap = hit->content->presentation_snapshot()) {
+          if (const auto *entry = snap->hit_test_presentation(cx, cy);
+              entry && entry->presentation.has_value()) {
+            m_Grab = PendingDragGrab{hit->id, entry->element_id,
+                                     entry->presentation, ev.x, ev.y,
+                                     /*from_chrome=*/false};
+            for (auto &ui : hit->content->on_pointer_button(ev.button, true, cx,
+                                                            cy, ev.modifiers)) {
+              out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+            }
+            return;
+          }
+        }
+      }
+
+      m_Grab = ClientButtonGrab{hit->id, ev.button};
+    }
+
+    if (wants_raw_pointer(*hit)) {
+      out.emplace_back(SceneRawInputEvent{
+          hit->id,
+          input::PointerButtonEvent{ev.button, ev.action, cx, cy, ev.modifiers,
+                                    ev.timestamp_ns}});
+    }
+    for (auto &ui :
+         hit->content->on_pointer_button(ev.button, pressed, cx, cy,
+                                         ev.modifiers)) {
+      out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+    }
+  }
+}
+
+void CompositorScene::handle_pointer_scroll(const input::PointerScrollEvent &ev,
+                                            std::vector<SceneEvent> &out) {
+  auto *hit = hit_test(ev.x, ev.y);
+  if (hit == nullptr || !hit->content) {
+    return;
+  }
+  const RectF cr = hit->content_rect_screen();
+  if (!rect_contains(cr, ev.x, ev.y)) {
+    return;
+  }
+  const float cx = ev.x - cr.x;
+  const float cy = ev.y - cr.y;
+
+  if (wants_raw_pointer(*hit)) {
+    out.emplace_back(SceneRawInputEvent{
+        hit->id, input::PointerScrollEvent{ev.delta_x, ev.delta_y, cx, cy,
+                                           ev.modifiers, ev.timestamp_ns}});
+  }
+  (void)hit->content->on_scroll(ev.delta_x, ev.delta_y, cx, cy);
+}
+
+void CompositorScene::handle_key_event(const input::KeyInputEvent &ev,
+                                       std::vector<SceneEvent> &out) {
+  // Global Escape cancels any active grab, live drag, or Genera expectation
+  if (ev.key == input::KeyCode::Escape &&
+      ev.action == input::KeyAction::Pressed) {
+    if (!std::holds_alternative<GrabNone>(m_Grab) || m_ActiveDrag.has_value() ||
+        m_ActiveExpectation.active()) {
+      cancel_active_grab();
+      clear_input_expectation();
+      return;
+    }
+  }
+
+  auto *focused = find_window(m_FocusedWindow);
+  if (focused == nullptr || !focused->content) {
+    return;
+  }
+
+  if (wants_raw_pointer(*focused)) {
+    out.emplace_back(SceneRawInputEvent{focused->id, ev});
+  }
+}
+
+void CompositorScene::handle_text_input(const input::TextInputEvent &ev,
+                                        std::vector<SceneEvent> &out) {
+  auto *focused = find_window(m_FocusedWindow);
+  if (focused == nullptr || !focused->content) {
+    return;
+  }
+  if (wants_raw_pointer(*focused)) {
+    out.emplace_back(SceneRawInputEvent{focused->id, ev});
+  }
+}
+
+std::vector<SceneEvent>
+CompositorScene::dispatch_pointer_move(float x, float y,
+                                       std::uint32_t modifiers) {
+  return process_input(input::PointerMoveEvent{x, y, modifiers, 0});
+}
+
+std::vector<SceneEvent>
+CompositorScene::dispatch_pointer_button(std::uint32_t button, bool pressed,
+                                         float x, float y,
+                                         std::uint32_t modifiers) {
+  return process_input(input::PointerButtonEvent{
+      button,
+      pressed ? input::ButtonAction::Pressed : input::ButtonAction::Released, x,
+      y, modifiers, 0});
+}
+
+// ============================================================================
+// Live Drag & Drop
+// ============================================================================
+
+bool CompositorScene::begin_drag_from_titlebar_widget(
+    SurfaceId source_surface_id, std::string_view widget_id) {
+  auto *w = find_window(source_surface_id);
+  if (w == nullptr || !w->chrome) {
+    return false;
+  }
+  auto snap = w->chrome->presentation_snapshot();
+  if (!snap) {
+    return false;
+  }
+  const auto *entry = snap->find_by_widget_id(widget_id);
+  if (entry == nullptr || !entry->presentation.has_value()) {
+    return false;
+  }
+
+  ActiveDragSession drag;
+  drag.source_surface_id = source_surface_id;
+  drag.source_widget_id = std::string(widget_id);
+  drag.object = *entry->presentation;
+  drag.pointer_x = w->geometry.x + entry->bounds.x + entry->bounds.width * 0.5f;
+  drag.pointer_y = w->geometry.y + entry->bounds.y + entry->bounds.height * 0.5f;
+  m_ActiveDrag = std::move(drag);
+  m_Grab = LiveDragGrab{};
+  m_EffectiveCursor = input::CursorShape::Grabbing;
+  return true;
+}
+
+bool CompositorScene::begin_drag_at(float x, float y) {
+  auto *hit = hit_test(x, y);
+  if (hit == nullptr) {
+    return false;
+  }
+  const float wx = x - hit->geometry.x;
+  const float wy = y - hit->geometry.y;
+  const RectF cr = hit->content_rect_local();
+  const bool in_content = rect_contains(cr, wx, wy);
+
+  const objects::PresentationHitEntry *entry = nullptr;
+  if (!in_content && hit->chrome) {
+    if (auto snap = hit->chrome->presentation_snapshot()) {
+      entry = snap->hit_test_presentation(wx, wy);
+    }
+  } else if (in_content && hit->content) {
+    if (auto snap = hit->content->presentation_snapshot()) {
+      entry = snap->hit_test_presentation(wx - cr.x, wy - cr.y);
+    }
+  }
+
+  if (entry == nullptr || !entry->presentation.has_value()) {
+    return false;
+  }
+
+  ActiveDragSession drag;
+  drag.source_surface_id = hit->id;
+  drag.source_widget_id = entry->titlebar_widget_id;
+  drag.object = *entry->presentation;
+  drag.pointer_x = x;
+  drag.pointer_y = y;
+  m_ActiveDrag = std::move(drag);
+  m_Grab = LiveDragGrab{};
+  m_EffectiveCursor = input::CursorShape::Grabbing;
+  return true;
+}
+
+void CompositorScene::update_drag(float x, float y) {
+  if (!m_ActiveDrag.has_value()) {
+    return;
+  }
+  m_ActiveDrag->pointer_x = x;
+  m_ActiveDrag->pointer_y = y;
+  m_Highlight.reset();
+
+  auto *hit = hit_test(x, y);
+  if (hit == nullptr) {
+    return;
+  }
+
+  const float wx = x - hit->geometry.x;
+  const float wy = y - hit->geometry.y;
+  const RectF cr = hit->content_rect_local();
+  const bool in_content = rect_contains(cr, wx, wy);
+
+  const objects::PresentationHitEntry *target = nullptr;
+  float base_x = hit->geometry.x;
+  float base_y = hit->geometry.y;
+  if (!in_content && hit->chrome) {
+    if (auto snap = hit->chrome->presentation_snapshot()) {
+      target = snap->hit_test_drop_target(wx, wy);
+    }
+  } else if (in_content && hit->content) {
+    if (auto snap = hit->content->presentation_snapshot()) {
+      base_x += cr.x;
+      base_y += cr.y;
+      target = snap->hit_test_drop_target(wx - cr.x, wy - cr.y);
+    }
+  }
+
+  if (target != nullptr &&
+      m_Types.match_or_translate(m_ActiveDrag->object,
+                                 target->accepted_drop_types)
+          .has_value()) {
+    CompositorHighlight hl;
+    hl.surface_id = hit->id;
+    hl.element_id = target->element_id;
+    hl.screen_rect =
+        RectF{base_x + target->bounds.x, base_y + target->bounds.y,
+              target->bounds.width, target->bounds.height};
+    hl.badge_text = "Drop -> " + (target->presentation
+                                      ? target->presentation->label
+                                      : target->element_id);
+    hl.is_drop_target = true;
+    m_Highlight = std::move(hl);
+  }
+}
+
+std::optional<ScenePresentationDrop> CompositorScene::drop_drag(float x,
+                                                                float y) {
+  if (!m_ActiveDrag.has_value()) {
+    return std::nullopt;
+  }
+  update_drag(x, y);
+
+  const ActiveDragSession drag = std::move(*m_ActiveDrag);
+  m_ActiveDrag.reset();
+  m_Highlight.reset();
+  m_Grab = GrabNone{};
+  m_EffectiveCursor = input::CursorShape::Default;
+
+  auto *hit = hit_test(x, y);
+  if (hit == nullptr) {
+    return std::nullopt;
+  }
+
+  const float wx = x - hit->geometry.x;
+  const float wy = y - hit->geometry.y;
+  const RectF cr = hit->content_rect_local();
+  const bool in_content = rect_contains(cr, wx, wy);
+
+  const objects::PresentationHitEntry *target = nullptr;
+  float lx = wx;
+  float ly = wy;
+  if (!in_content && hit->chrome) {
+    if (auto snap = hit->chrome->presentation_snapshot()) {
+      target = snap->hit_test_drop_target(wx, wy);
+    }
+  } else if (in_content && hit->content) {
+    if (auto snap = hit->content->presentation_snapshot()) {
+      lx = wx - cr.x;
+      ly = wy - cr.y;
+      target = snap->hit_test_drop_target(lx, ly);
+    }
+  }
+
+  if (target == nullptr ||
+      !m_Types.match_or_translate(drag.object, target->accepted_drop_types)
+           .has_value()) {
+    return std::nullopt;
+  }
+
+  return ScenePresentationDrop{
+      hit->id,
+      !target->element_id.empty() ? target->element_id
+                                  : target->titlebar_widget_id,
+      drag.source_surface_id,
+      drag.object,
+      lx,
+      ly,
+  };
+}
+
+void CompositorScene::cancel_drag() noexcept {
+  m_ActiveDrag.reset();
+  m_Highlight.reset();
+  if (std::holds_alternative<LiveDragGrab>(m_Grab) ||
+      std::holds_alternative<PendingDragGrab>(m_Grab)) {
+    m_Grab = GrabNone{};
+  }
+  m_EffectiveCursor = input::CursorShape::Default;
+}
+
+void CompositorScene::cancel_active_grab() noexcept {
+  m_ActiveDrag.reset();
+  m_Highlight.reset();
+  m_Grab = GrabNone{};
+  m_EffectiveCursor = input::CursorShape::Default;
+}
+
+// ============================================================================
+// Compositing
+// ============================================================================
+
+void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas) {
+  auto *w = find_window(id);
+  if (w == nullptr || w->geometry.empty()) {
+    return;
+  }
+
+  canvas.save();
+  canvas.clip_rect(w->geometry);
+  canvas.concat_transform(
+      Transform2D{1.0f, 0.0f, 0.0f, 1.0f, w->geometry.x, w->geometry.y});
+
+  if (w->chrome) {
+    w->chrome->paint(canvas);
+  }
+
+  if (w->content) {
+    const RectF cr = w->content_rect_local();
+    const Radii radius =
+        w->chrome ? w->chrome_layout.client_radius : Radii{};
+    w->content->paint(canvas, cr, radius);
+  }
+
+  canvas.restore();
+}
+
+void CompositorScene::paint_all(ICanvas2D &canvas) {
+  for (const SurfaceId id : m_ZOrder) {
+    paint_window(id, canvas);
+  }
+
+  if (m_Highlight.has_value() && !m_Highlight->screen_rect.empty()) {
+    const Color accent = m_Highlight->is_drop_target
+                             ? Color{34, 197, 94, 255}
+                             : Color{56, 189, 248, 255};
+    const Color tint{accent.r, accent.g, accent.b, 42};
+    canvas.fill_rect(m_Highlight->screen_rect, Radii{6, 6, 6, 6}, tint);
+
+    Borders b;
+    b.top = BorderEdge{2.0f, BorderStyle::Solid, accent};
+    b.right = b.top;
+    b.bottom = b.top;
+    b.left = b.top;
+    b.radius = Radii{6, 6, 6, 6};
+    canvas.draw_borders(m_Highlight->screen_rect, b);
+  }
+}
+
+} // namespace giraffa::raster

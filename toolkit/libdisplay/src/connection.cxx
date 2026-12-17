@@ -1,0 +1,603 @@
+#include <giraffa/display/connection.hxx>
+#include <giraffa/protocol/codec.hxx>
+
+#include <utility>
+
+namespace giraffa::display {
+
+namespace {
+
+i18n::LocaleId decode_locale(const protocol::LocaleInfo *loc) {
+  i18n::LocaleId out;
+  if (loc == nullptr) {
+    return out;
+  }
+  if (loc->language() != nullptr) {
+    out.language = loc->language()->str();
+  }
+  if (loc->region() != nullptr) {
+    out.region = loc->region()->str();
+  } else {
+    out.region.clear();
+  }
+  out.direction = loc->direction();
+  if (loc->fallback_languages() != nullptr) {
+    for (const auto *fb : *loc->fallback_languages()) {
+      if (fb != nullptr) {
+        out.fallbacks.push_back(fb->str());
+      }
+    }
+  }
+  return out;
+}
+
+objects::LivePresentation
+decode_presentation(const protocol::PresentationRef *ref) {
+  objects::LivePresentation out;
+  if (ref == nullptr) {
+    return out;
+  }
+  if (ref->object_type()) {
+    out.object_type = ref->object_type()->str();
+  }
+  if (ref->object_uri()) {
+    out.object_uri = ref->object_uri()->str();
+  }
+  if (ref->label()) {
+    out.label = ref->label()->str();
+  }
+  if (ref->preview_uri()) {
+    out.preview_uri = ref->preview_uri()->str();
+  }
+  if (ref->offered_types()) {
+    for (const auto *t : *ref->offered_types()) {
+      if (t != nullptr) {
+        out.offered_types.push_back(t->str());
+      }
+    }
+  }
+  if (ref->metadata()) {
+    for (const auto *kv : *ref->metadata()) {
+      if (kv && kv->key()) {
+        out.metadata.emplace_back(kv->key()->str(),
+                                  kv->value() ? kv->value()->str() : "");
+      }
+    }
+  }
+  return out;
+}
+
+ipc::OsHandle take_handle(std::vector<ipc::OsHandle> &handles,
+                          std::int32_t index) {
+  if (index >= 0 && static_cast<std::size_t>(index) < handles.size()) {
+    return std::move(handles[static_cast<std::size_t>(index)]);
+  }
+  return {};
+}
+
+} // namespace
+
+Connection::Connection(
+    std::unique_ptr<ipc::ITransportChannel> channel,
+    std::shared_ptr<ipc::ISharedMemoryAllocator> shm_allocator)
+    : m_Channel(std::move(channel)),
+      m_ShmAllocator(shm_allocator ? std::move(shm_allocator)
+                                   : ipc::create_in_memory_shm_allocator()) {}
+
+Connection::~Connection() { close(); }
+
+bool Connection::is_open() const noexcept {
+  return m_Channel && m_Channel->is_open();
+}
+
+void Connection::close() noexcept {
+  if (m_Channel) {
+    m_Channel->close();
+  }
+}
+
+void Connection::set_callbacks(EventCallbacks callbacks) {
+  m_Callbacks = std::move(callbacks);
+}
+
+ipc::TransportStatus Connection::send_client_envelope(
+    flatbuffers::FlatBufferBuilder &builder,
+    protocol::ClientMessage payload_type,
+    flatbuffers::Offset<void> payload_offset,
+    std::vector<ipc::OsHandle> handles) {
+  if (!is_open()) {
+    return ipc::TransportStatus::Closed;
+  }
+
+  const auto seq = m_NextSeq.fetch_add(1, std::memory_order_relaxed);
+  const auto env = protocol::CreateClientEnvelope(builder, seq, payload_type,
+                                                  payload_offset);
+  builder.Finish(env);
+
+  ipc::Packet pkt;
+  pkt.payload = protocol::extract_bytes(builder);
+  pkt.handles = std::move(handles);
+  return m_Channel->send(std::move(pkt));
+}
+
+std::optional<WelcomeInfo>
+Connection::handshake(std::string_view client_name,
+                      std::uint32_t requested_capabilities,
+                      std::int32_t timeout_ms) {
+  flatbuffers::FlatBufferBuilder builder(256);
+  const auto name_off =
+      builder.CreateString(client_name.data(), client_name.size());
+  const auto hello_off = protocol::CreateHello(
+      builder, protocol::kProtocolVersion, name_off, requested_capabilities);
+
+  if (send_client_envelope(builder, protocol::ClientMessage::Hello,
+                           hello_off.Union()) != ipc::TransportStatus::Ok) {
+    return std::nullopt;
+  }
+
+  ipc::Packet pkt;
+  if (m_Channel->recv(pkt, timeout_ms) != ipc::TransportStatus::Ok) {
+    return std::nullopt;
+  }
+
+  const auto *env = protocol::decode_server_envelope(pkt.payload);
+  if (env == nullptr || env->payload_type() != protocol::ServerMessage::Welcome) {
+    return std::nullopt;
+  }
+
+  const auto *welcome = env->payload_as_Welcome();
+  if (welcome == nullptr) {
+    return std::nullopt;
+  }
+
+  WelcomeInfo info;
+  info.protocol_version = welcome->protocol_version();
+  if (welcome->server_name() != nullptr) {
+    info.server_name = welcome->server_name()->str();
+  }
+  info.capabilities = welcome->capabilities();
+  info.locale = decode_locale(welcome->locale());
+
+  if (m_Callbacks.on_welcome) {
+    m_Callbacks.on_welcome(info);
+  }
+  return info;
+}
+
+std::optional<Surface>
+Connection::create_surface(const SurfaceCreateDesc &desc) {
+  if (!is_open()) {
+    return std::nullopt;
+  }
+
+  const SurfaceId id = m_NextSurfaceId.fetch_add(1, std::memory_order_relaxed);
+
+  flatbuffers::FlatBufferBuilder builder(256);
+  const auto title_off =
+      desc.title.empty() ? flatbuffers::Offset<flatbuffers::String>{}
+                         : builder.CreateString(desc.title);
+  const auto app_id_off =
+      desc.app_id.empty() ? flatbuffers::Offset<flatbuffers::String>{}
+                          : builder.CreateString(desc.app_id);
+  const protocol::Size size(desc.width, desc.height);
+  const auto req = protocol::CreateCreateSurface(
+      builder, id, desc.mode, desc.role, &size, desc.parent_surface_id,
+      title_off, desc.decoration, app_id_off, desc.state_persistence);
+
+  if (send_client_envelope(builder, protocol::ClientMessage::CreateSurface,
+                           req.Union()) != ipc::TransportStatus::Ok) {
+    return std::nullopt;
+  }
+
+  return Surface(*this, id, desc.mode);
+}
+
+std::optional<Surface>
+Connection::create_pixel_surface(std::uint32_t width, std::uint32_t height,
+                                 std::string_view title,
+                                 protocol::SurfaceRole role) {
+  SurfaceCreateDesc desc;
+  desc.mode = protocol::SurfaceMode::Pixel;
+  desc.role = role;
+  desc.width = width;
+  desc.height = height;
+  desc.title = std::string(title);
+  return create_surface(desc);
+}
+
+std::optional<Surface>
+Connection::create_document_surface(std::uint32_t width, std::uint32_t height,
+                                    std::string_view title,
+                                    protocol::SurfaceRole role) {
+  SurfaceCreateDesc desc;
+  desc.mode = protocol::SurfaceMode::Document;
+  desc.role = role;
+  desc.width = width;
+  desc.height = height;
+  desc.title = std::string(title);
+  return create_surface(desc);
+}
+
+ipc::TransportStatus Connection::ping(std::uint64_t timestamp_ns) {
+  flatbuffers::FlatBufferBuilder builder(64);
+  const auto req = protocol::CreatePing(builder, timestamp_ns);
+  return send_client_envelope(builder, protocol::ClientMessage::Ping,
+                              req.Union());
+}
+
+ipc::TransportStatus
+Connection::update_presentation_state(std::string_view object_uri, bool stale,
+                                      std::string_view new_label) {
+  flatbuffers::FlatBufferBuilder builder(128 + object_uri.size() +
+                                         new_label.size());
+  const auto uri_off =
+      builder.CreateString(object_uri.data(), object_uri.size());
+  const auto lbl_off =
+      new_label.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(new_label.data(), new_label.size());
+  const auto req =
+      protocol::CreateUpdatePresentationState(builder, uri_off, stale, lbl_off);
+  return send_client_envelope(
+      builder, protocol::ClientMessage::UpdatePresentationState, req.Union());
+}
+
+ipc::TransportStatus Connection::accept_transfer(
+    TransferId transfer_id, bool accepted, std::string_view negotiated_type,
+    std::string_view target_uri, ipc::OsHandle target_handle) {
+  flatbuffers::FlatBufferBuilder builder(128 + negotiated_type.size() +
+                                         target_uri.size());
+  const auto type_off =
+      negotiated_type.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(negotiated_type.data(), negotiated_type.size());
+  const auto uri_off =
+      target_uri.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(target_uri.data(), target_uri.size());
+
+  std::vector<ipc::OsHandle> handles;
+  std::int32_t handle_idx = -1;
+  if (target_handle.valid()) {
+    handle_idx = 0;
+    handles.push_back(std::move(target_handle));
+  }
+
+  const auto req = protocol::CreateAcceptTransfer(
+      builder, transfer_id, accepted, type_off, uri_off, handle_idx);
+  return send_client_envelope(builder, protocol::ClientMessage::AcceptTransfer,
+                              req.Union(), std::move(handles));
+}
+
+ipc::TransportStatus
+Connection::complete_transfer(TransferId transfer_id,
+                              protocol::TransferStatus status,
+                              std::string_view message) {
+  flatbuffers::FlatBufferBuilder builder(128 + message.size());
+  const auto msg_off =
+      message.empty() ? flatbuffers::Offset<flatbuffers::String>{}
+                      : builder.CreateString(message.data(), message.size());
+  const auto req =
+      protocol::CreateCompleteTransfer(builder, transfer_id, status, msg_off);
+  return send_client_envelope(
+      builder, protocol::ClientMessage::CompleteTransfer, req.Union());
+}
+
+ipc::TransportStatus
+Connection::submit_state_snapshot(std::uint64_t snapshot_id,
+                                  SurfaceId surface_id,
+                                  const StateSnapshotReply &reply) {
+  flatbuffers::FlatBufferBuilder builder(128 + reply.state_bytes.size() +
+                                         reply.schema_version.size() +
+                                         reply.restore_command.size());
+  const auto schema_off =
+      reply.schema_version.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(reply.schema_version);
+  const auto bytes_off =
+      reply.state_bytes.empty()
+          ? flatbuffers::Offset<flatbuffers::Vector<std::uint8_t>>{}
+          : builder.CreateVector(reply.state_bytes);
+  const auto cmd_off =
+      reply.restore_command.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(reply.restore_command);
+  const auto req = protocol::CreateSubmitStateSnapshot(
+      builder, snapshot_id, surface_id, schema_off, reply.status, bytes_off,
+      -1, cmd_off);
+  return send_client_envelope(
+      builder, protocol::ClientMessage::SubmitStateSnapshot, req.Union());
+}
+
+ipc::TransportStatus Connection::poll_once(std::int32_t timeout_ms) {
+  if (!is_open()) {
+    return ipc::TransportStatus::Closed;
+  }
+
+  ipc::Packet pkt;
+  const auto st = m_Channel->recv(pkt, timeout_ms);
+  if (st != ipc::TransportStatus::Ok) {
+    return st;
+  }
+
+  const auto *env = protocol::decode_server_envelope(pkt.payload);
+  if (env == nullptr) {
+    return ipc::TransportStatus::Error;
+  }
+
+  dispatch_envelope(*env, pkt.handles);
+  return ipc::TransportStatus::Ok;
+}
+
+std::size_t Connection::dispatch_pending() {
+  std::size_t count = 0;
+  while (poll_once(0) == ipc::TransportStatus::Ok) {
+    ++count;
+  }
+  return count;
+}
+
+void Connection::dispatch_envelope(const protocol::ServerEnvelope &env,
+                                   std::vector<ipc::OsHandle> &handles) {
+  switch (env.payload_type()) {
+  case protocol::ServerMessage::Welcome: {
+    if (const auto *w = env.payload_as_Welcome(); w && m_Callbacks.on_welcome) {
+      WelcomeInfo info;
+      info.protocol_version = w->protocol_version();
+      if (w->server_name()) {
+        info.server_name = w->server_name()->str();
+      }
+      info.capabilities = w->capabilities();
+      info.locale = decode_locale(w->locale());
+      m_Callbacks.on_welcome(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::ErrorEvent: {
+    if (const auto *e = env.payload_as_ErrorEvent(); e && m_Callbacks.on_error) {
+      ErrorInfo info;
+      info.request_seq = e->request_seq();
+      info.code = e->code();
+      if (e->message()) {
+        info.message = e->message()->str();
+      }
+      m_Callbacks.on_error(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::ConfigureSurface: {
+    if (const auto *c = env.payload_as_ConfigureSurface();
+        c && m_Callbacks.on_configure) {
+      ConfigureInfo info;
+      info.surface_id = c->surface_id();
+      info.serial = c->serial();
+      if (c->size()) {
+        info.width = c->size()->width();
+        info.height = c->size()->height();
+      }
+      info.scale_factor = c->scale_factor();
+      info.states = c->states();
+      m_Callbacks.on_configure(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::FrameDone: {
+    if (const auto *f = env.payload_as_FrameDone();
+        f && m_Callbacks.on_frame_done) {
+      FrameDoneInfo info{f->surface_id(), f->frame_token(), f->timestamp_ns()};
+      m_Callbacks.on_frame_done(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::BufferRelease: {
+    if (const auto *b = env.payload_as_BufferRelease();
+        b && m_Callbacks.on_buffer_release) {
+      BufferReleaseInfo info{b->surface_id(), b->buffer_id()};
+      m_Callbacks.on_buffer_release(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::SurfaceClosed: {
+    if (const auto *s = env.payload_as_SurfaceClosed();
+        s && m_Callbacks.on_surface_closed) {
+      m_Callbacks.on_surface_closed(s->surface_id());
+    }
+    break;
+  }
+  case protocol::ServerMessage::InputEvent: {
+    if (const auto *in = env.payload_as_InputEvent();
+        in && m_Callbacks.on_input_event) {
+      m_Callbacks.on_input_event(*in);
+    }
+    break;
+  }
+  case protocol::ServerMessage::UiEvent: {
+    if (const auto *ui = env.payload_as_UiEvent();
+        ui && m_Callbacks.on_ui_event) {
+      UiEventInfo info;
+      info.surface_id = ui->surface_id();
+      info.timestamp_ns = ui->timestamp_ns();
+      info.kind = ui->kind();
+      if (ui->target_id()) {
+        info.target_id = ui->target_id()->str();
+      }
+      if (ui->value()) {
+        info.value = ui->value()->str();
+      }
+      if (ui->local_pos()) {
+        info.local_x = ui->local_pos()->x();
+        info.local_y = ui->local_pos()->y();
+      }
+      info.modifiers = ui->modifiers();
+      m_Callbacks.on_ui_event(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::Pong: {
+    if (const auto *p = env.payload_as_Pong(); p && m_Callbacks.on_pong) {
+      m_Callbacks.on_pong(p->timestamp_ns());
+    }
+    break;
+  }
+  case protocol::ServerMessage::LocaleChanged: {
+    if (const auto *lc = env.payload_as_LocaleChanged();
+        lc && m_Callbacks.on_locale_changed) {
+      m_Callbacks.on_locale_changed(decode_locale(lc->locale()));
+    }
+    break;
+  }
+  case protocol::ServerMessage::PresentationPicked: {
+    if (const auto *pp = env.payload_as_PresentationPicked();
+        pp && m_Callbacks.on_presentation_picked) {
+      PresentationPickedInfo info;
+      info.target_surface_id = pp->target_surface_id();
+      info.expectation_id = pp->expectation_id();
+      info.source_surface_id = pp->source_surface_id();
+      info.object = decode_presentation(pp->object());
+      if (pp->translated_from_type()) {
+        info.translated_from_type = pp->translated_from_type()->str();
+      }
+      if (pp->object()) {
+        info.capability_handle =
+            take_handle(handles, pp->object()->capability_handle_index());
+      }
+      m_Callbacks.on_presentation_picked(std::move(info));
+    }
+    break;
+  }
+  case protocol::ServerMessage::PresentationDropped: {
+    if (const auto *pd = env.payload_as_PresentationDropped();
+        pd && m_Callbacks.on_presentation_dropped) {
+      PresentationDroppedInfo info;
+      info.transfer_id = pd->transfer_id();
+      info.target_surface_id = pd->target_surface_id();
+      if (pd->target_element_id()) {
+        info.target_element_id = pd->target_element_id()->str();
+      }
+      info.source_surface_id = pd->source_surface_id();
+      info.object = decode_presentation(pd->object());
+      if (pd->local_pos()) {
+        info.local_x = pd->local_pos()->x();
+        info.local_y = pd->local_pos()->y();
+      }
+      if (pd->object()) {
+        info.capability_handle =
+            take_handle(handles, pd->object()->capability_handle_index());
+      }
+      m_Callbacks.on_presentation_dropped(std::move(info));
+    }
+    break;
+  }
+  case protocol::ServerMessage::TransferRequested: {
+    if (const auto *tr = env.payload_as_TransferRequested();
+        tr && m_Callbacks.on_transfer_requested) {
+      TransferRequestedInfo info;
+      info.transfer_id = tr->transfer_id();
+      info.source_surface_id = tr->source_surface_id();
+      if (tr->object_uri()) {
+        info.object_uri = tr->object_uri()->str();
+      }
+      if (tr->negotiated_type()) {
+        info.negotiated_type = tr->negotiated_type()->str();
+      }
+      if (tr->target_uri()) {
+        info.target_uri = tr->target_uri()->str();
+      }
+      info.target_handle = take_handle(handles, tr->target_handle_index());
+      m_Callbacks.on_transfer_requested(std::move(info));
+    }
+    break;
+  }
+  case protocol::ServerMessage::TransferFinished: {
+    if (const auto *tf = env.payload_as_TransferFinished();
+        tf && m_Callbacks.on_transfer_finished) {
+      TransferFinishedInfo info;
+      info.transfer_id = tf->transfer_id();
+      info.status = tf->status();
+      if (tf->message()) {
+        info.message = tf->message()->str();
+      }
+      m_Callbacks.on_transfer_finished(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::PresentationActionInvoked: {
+    if (const auto *pa = env.payload_as_PresentationActionInvoked();
+        pa && m_Callbacks.on_presentation_action_invoked) {
+      PresentationActionInvokedInfo info;
+      if (pa->action_id()) {
+        info.action_id = pa->action_id()->str();
+      }
+      info.object = decode_presentation(pa->object());
+      info.source_surface_id = pa->source_surface_id();
+      if (pa->object()) {
+        info.capability_handle =
+            take_handle(handles, pa->object()->capability_handle_index());
+      }
+      m_Callbacks.on_presentation_action_invoked(std::move(info));
+    }
+    break;
+  }
+  case protocol::ServerMessage::TitlebarWidgetActivated: {
+    if (const auto *tw = env.payload_as_TitlebarWidgetActivated();
+        tw && m_Callbacks.on_titlebar_widget_activated) {
+      TitlebarWidgetActivatedInfo info;
+      info.surface_id = tw->surface_id();
+      if (tw->widget_id()) {
+        info.widget_id = tw->widget_id()->str();
+      }
+      m_Callbacks.on_titlebar_widget_activated(info);
+    }
+    break;
+  }
+  case protocol::ServerMessage::RequestStateSnapshot: {
+    const auto *rq = env.payload_as_RequestStateSnapshot();
+    if (rq == nullptr) {
+      break;
+    }
+    StateSnapshotRequestInfo info{rq->snapshot_id(), rq->surface_id(),
+                                  rq->reason()};
+    std::optional<StateSnapshotReply> reply;
+    if (m_Callbacks.on_state_snapshot_requested) {
+      reply = m_Callbacks.on_state_snapshot_requested(info);
+    }
+    if (!reply) {
+      // Always answer so the compositor does not wait for its timeout.
+      reply = StateSnapshotReply{};
+      reply->status = protocol::SnapshotStatus::Unsupported;
+    }
+    (void)submit_state_snapshot(info.snapshot_id, info.surface_id, *reply);
+    break;
+  }
+  case protocol::ServerMessage::RestoreStateSnapshot: {
+    if (const auto *rs = env.payload_as_RestoreStateSnapshot();
+        rs && m_Callbacks.on_state_restore) {
+      StateRestoreInfo info;
+      info.surface_id = rs->surface_id();
+      if (rs->schema_version()) {
+        info.schema_version = rs->schema_version()->str();
+      }
+      if (rs->state_bytes()) {
+        info.state_bytes.assign(rs->state_bytes()->begin(),
+                                rs->state_bytes()->end());
+      }
+      info.state_handle = take_handle(handles, rs->state_handle_index());
+      m_Callbacks.on_state_restore(std::move(info));
+    }
+    break;
+  }
+  case protocol::ServerMessage::PresentationModeChanged: {
+    if (const auto *pm = env.payload_as_PresentationModeChanged();
+        pm && m_Callbacks.on_presentation_mode_changed) {
+      m_Callbacks.on_presentation_mode_changed(
+          PresentationModeChangedInfo{pm->surface_id(), pm->mode()});
+    }
+    break;
+  }
+  case protocol::ServerMessage::NONE:
+  default:
+    break;
+  }
+}
+
+} // namespace giraffa::display

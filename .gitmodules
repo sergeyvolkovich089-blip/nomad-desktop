@@ -1,0 +1,12 @@
+[submodule "extern/litehtml"]
+	path = extern/litehtml
+	url = https://github.com/litehtml/litehtml.git
+[submodule "extern/nanovg"]
+	path = extern/nanovg
+	url = https://github.com/memononen/nanovg.git
+[submodule "extern/harfbuzz"]
+	path = extern/harfbuzz
+	url = https://github.com/harfbuzz/harfbuzz.git
+[submodule "extern/flatbuffers"]
+	path = extern/flatbuffers
+	url = https://github.com/google/flatbuffers.git

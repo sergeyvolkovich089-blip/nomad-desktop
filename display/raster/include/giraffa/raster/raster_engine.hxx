@@ -1,0 +1,281 @@
+#pragma once
+
+#include <giraffa/ipc/shared_memory.hxx>
+#include <giraffa/ipc/transport.hxx>
+#include <giraffa/protocol/messages_generated.h>
+#include <giraffa/raster/raster_worker.hxx>
+#include <giraffa/raster/scene.hxx>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace giraffa::raster {
+
+/// Server event packet annotated with the destination surface (0 = broadcast/caller).
+struct RoutedPacket {
+  SurfaceId destination_surface = 0;
+  ipc::Packet packet;
+};
+
+/// A native client's reply to RequestStateSnapshot (Native State Snapshot API).
+struct SubmittedStateSnapshot {
+  std::uint64_t snapshot_id = 0;
+  SurfaceId surface_id = 0;
+  protocol::SnapshotStatus status = protocol::SnapshotStatus::Ok;
+  std::string schema_version;
+  std::vector<std::uint8_t> state_bytes;
+  std::string restore_command;
+};
+
+/// Thin Giraffa FlatBuffers protocol adapter driving a protocol-agnostic CompositorScene.
+/// Wayland frontends and async RasterWorkers can attach windows directly to `scene()`,
+/// sharing the exact same HTML+CSS WindowTheme, i18n locale, Z-order, and Live Objects.
+class RasterEngine {
+public:
+  explicit RasterEngine(
+      std::shared_ptr<ipc::ISharedMemoryAllocator> shm_allocator = nullptr);
+  ~RasterEngine() = default;
+
+  RasterEngine(const RasterEngine &) = delete;
+  RasterEngine &operator=(const RasterEngine &) = delete;
+
+  /// Direct access to the protocol-agnostic CompositorScene (for Wayland frontends,
+  /// custom WM policies, or direct window creation).
+  [[nodiscard]] CompositorScene &scene() noexcept { return m_Scene; }
+  [[nodiscard]] const CompositorScene &scene() const noexcept { return m_Scene; }
+
+  // Convenience forwarders to CompositorScene
+  [[nodiscard]] FontEngine &fonts() noexcept { return m_Scene.fonts(); }
+  [[nodiscard]] const FontEngine &fonts() const noexcept {
+    return m_Scene.fonts();
+  }
+  [[nodiscard]] ResourceStore &shared_resources() noexcept {
+    return m_Scene.shared_resources();
+  }
+  [[nodiscard]] objects::TypeRegistry &types() noexcept {
+    return m_Scene.types();
+  }
+  [[nodiscard]] const objects::TypeRegistry &types() const noexcept {
+    return m_Scene.types();
+  }
+  void set_window_theme(WindowTheme theme) {
+    m_Scene.set_window_theme(std::move(theme));
+  }
+  [[nodiscard]] const WindowTheme &window_theme() const noexcept {
+    return m_Scene.window_theme();
+  }
+
+  /// Updates OS-wide locale across the entire CompositorScene and returns a
+  /// LocaleChanged FlatBuffers packet to broadcast to Giraffa clients.
+  [[nodiscard]] ipc::Packet set_system_locale(const i18n::LocaleId &locale);
+  [[nodiscard]] const i18n::LocaleId &system_locale() const noexcept {
+    return m_Scene.system_locale();
+  }
+
+  /// Convenience helper registering an async RasterWorker (e.g. Desktop thread) into `scene()`.
+  bool register_worker_surface(SurfaceId id, RectF geometry,
+                               RasterWorker *worker,
+                               protocol::SurfaceRole role =
+                                   protocol::SurfaceRole::Desktop);
+
+  /// Registers a natively drawn (non-HTML) surface such as the session shell.
+  bool register_native_surface(SurfaceId id, RectF geometry,
+                               std::shared_ptr<ISurfaceContent> content,
+                               protocol::SurfaceRole role =
+                                   protocol::SurfaceRole::Desktop);
+
+  // ---- Giraffa FlatBuffers IPC handling ----
+  bool handle_client_packet(ipc::Packet &&packet,
+                            std::vector<ipc::Packet> &out_responses,
+                            std::uint64_t now_ns = 0);
+
+  bool handle_client_packet_routed(ipc::Packet &&packet,
+                                   std::vector<RoutedPacket> &out_routed,
+                                   std::uint64_t now_ns = 0);
+
+  // ---- Native State Snapshot API (`.giraffa-project`) ----
+
+  /// True if `id` is a native Giraffa surface that opted into state persistence.
+  [[nodiscard]] bool supports_state_persistence(SurfaceId id) const noexcept;
+
+  /// Queues RequestStateSnapshot for every surface in `surfaces` that supports
+  /// state persistence (ephemeral Wayland/internal surfaces are skipped).
+  /// Returns the surfaces actually asked; replies arrive via take_submitted_snapshots().
+  std::vector<SurfaceId>
+  request_state_snapshots(std::uint64_t snapshot_id,
+                          const std::vector<SurfaceId> &surfaces,
+                          protocol::SnapshotReason reason =
+                              protocol::SnapshotReason::ProjectSave);
+
+  /// Stops waiting for late replies to `snapshot_id` (e.g. after a timeout).
+  void cancel_state_snapshot(std::uint64_t snapshot_id);
+
+  /// Returns (and clears) all SubmitStateSnapshot replies received so far.
+  [[nodiscard]] std::vector<SubmittedStateSnapshot> take_submitted_snapshots();
+
+  /// Remembers saved state for `app_id`; it is sent as RestoreStateSnapshot to
+  /// the next persistent surface created with that app_id.
+  void queue_state_restore(std::string app_id, std::string schema_version,
+                           std::vector<std::uint8_t> state_bytes);
+  [[nodiscard]] std::size_t pending_restore_count() const noexcept;
+
+  /// Responsive Windows: notifies the client that its surface was morphed.
+  bool notify_presentation_mode(SurfaceId id,
+                                protocol::SurfacePresentationMode mode);
+
+  /// Moves packets produced outside of handle_client_packet_routed()/input
+  /// dispatch (snapshot requests, mode changes) into `out`.
+  void drain_pending_outgoing(std::vector<RoutedPacket> &out);
+
+  // ---- Scene queries & pointer/drag forwarding ----
+  [[nodiscard]] Window *find_window(SurfaceId id) noexcept {
+    return m_Scene.find_window(id);
+  }
+  [[nodiscard]] const Window *find_window(SurfaceId id) const noexcept {
+    return m_Scene.find_window(id);
+  }
+  [[nodiscard]] const std::vector<SurfaceId> &z_order() const noexcept {
+    return m_Scene.z_order();
+  }
+
+  void dispatch_pointer_move(float x, float y, std::uint32_t modifiers,
+                             std::vector<ipc::Packet> &out_events,
+                             std::uint64_t now_ns = 0);
+
+  void dispatch_pointer_button(std::uint32_t button, bool pressed, float x,
+                               float y, std::uint32_t modifiers,
+                               std::vector<ipc::Packet> &out_events,
+                               std::uint64_t now_ns = 0);
+
+  void dispatch_pointer_button_routed(std::uint32_t button, bool pressed,
+                                      float x, float y,
+                                      std::uint32_t modifiers,
+                                      std::vector<RoutedPacket> &out_events,
+                                      std::uint64_t now_ns = 0);
+
+  /// Unified OS-agnostic input entrypoint: feeds `event` into CompositorScene
+  /// and serializes all resulting events (UiEvent, InputEvent, ConfigureSurface,
+  /// PresentationDropped, PresentationPicked, TitlebarWidgetActivated).
+  void process_input(const input::InputEvent &event,
+                     std::vector<RoutedPacket> &out_events,
+                     std::uint64_t now_ns = 0);
+
+  /// Serializes protocol-neutral SceneEvents produced by WindowManager::process_input()
+  /// into RoutedPackets for connected Giraffa clients.
+  void emit_scene_events(const std::vector<SceneEvent> &events,
+                         std::vector<RoutedPacket> &out_events,
+                         std::uint64_t now_ns = 0);
+
+  [[nodiscard]] input::CursorShape effective_cursor() const noexcept {
+    return m_Scene.effective_cursor();
+  }
+
+  bool begin_drag_from_titlebar_widget(SurfaceId source_surface_id,
+                                       std::string_view widget_id) {
+    return m_Scene.begin_drag_from_titlebar_widget(source_surface_id,
+                                                   widget_id);
+  }
+  bool begin_drag_at(float x, float y) { return m_Scene.begin_drag_at(x, y); }
+  void update_drag(float x, float y) { m_Scene.update_drag(x, y); }
+  bool drop_drag(float x, float y, std::vector<RoutedPacket> &out_events);
+  void cancel_drag() noexcept { m_Scene.cancel_drag(); }
+
+  [[nodiscard]] bool is_dragging() const noexcept {
+    return m_Scene.is_dragging();
+  }
+  [[nodiscard]] const std::optional<CompositorHighlight> &
+  current_highlight() const noexcept {
+    return m_Scene.current_highlight();
+  }
+
+  void paint_surface(SurfaceId id, ICanvas2D &canvas) {
+    m_Scene.paint_window(id, canvas);
+  }
+  void paint_all(ICanvas2D &canvas) { m_Scene.paint_all(canvas); }
+
+private:
+  /// Giraffa-protocol-only double-buffered state (kept separate from CompositorScene::Window).
+  struct GiraffaSurfaceBinding {
+    protocol::SurfaceMode mode = protocol::SurfaceMode::Document;
+    BufferId committed_buffer_id = 0;
+    bool state_persistence = false;
+
+    std::shared_ptr<PixelSurfaceContent> pixel_content;
+    std::shared_ptr<DocumentSurfaceContent> document_content;
+
+    // Pending state committed atomically on CommitSurface
+    std::optional<protocol::SurfaceMode> pending_mode;
+    std::optional<protocol::DecorationMode> pending_decoration;
+    std::optional<RectF> pending_geometry;
+
+    bool has_pending_pixels = false;
+    BufferId pending_buffer_id = 0;
+    std::uint32_t pending_px_w = 0;
+    std::uint32_t pending_px_h = 0;
+    std::uint32_t pending_px_stride = 0;
+    protocol::PixelFormat pending_px_fmt = protocol::PixelFormat::Unknown;
+    std::vector<std::uint8_t> pending_px_bytes;
+
+    bool has_pending_doc = false;
+    std::string pending_html;
+    std::string pending_css;
+    std::string pending_base_uri;
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> pending_viewport;
+    std::vector<std::vector<std::uint8_t>> pending_patches;
+  };
+
+  struct ActiveTransfer {
+    TransferId id = 0;
+    SurfaceId source_surface_id = 0;
+    SurfaceId target_surface_id = 0;
+    std::string object_uri;
+  };
+
+  void serialize_scene_events(const std::vector<SceneEvent> &scene_events,
+                              std::vector<RoutedPacket> &out_routed,
+                              std::uint64_t now_ns);
+
+  void push_server_envelope(std::vector<RoutedPacket> &out,
+                            SurfaceId destination,
+                            flatbuffers::FlatBufferBuilder &builder,
+                            protocol::ServerMessage type,
+                            flatbuffers::Offset<void> payload,
+                            std::vector<ipc::OsHandle> handles = {});
+
+  void push_error(std::vector<RoutedPacket> &out, std::uint64_t req_seq,
+                  protocol::ProtocolErrorCode code, std::string_view msg);
+
+  flatbuffers::Offset<protocol::LocaleInfo>
+  build_locale_fb(flatbuffers::FlatBufferBuilder &b,
+                  const i18n::LocaleId &loc) const;
+
+  flatbuffers::Offset<protocol::PresentationRef>
+  build_presentation_fb(flatbuffers::FlatBufferBuilder &b,
+                        const objects::LivePresentation &pres,
+                        std::int32_t cap_handle_index = -1) const;
+
+  std::shared_ptr<ipc::ISharedMemoryAllocator> m_ShmAllocator;
+  CompositorScene m_Scene;
+  std::unordered_map<SurfaceId, GiraffaSurfaceBinding> m_Bindings;
+  std::unordered_map<TransferId, ActiveTransfer> m_ActiveTransfers;
+
+  struct PendingRestore {
+    std::string app_id;
+    std::string schema_version;
+    std::vector<std::uint8_t> state_bytes;
+  };
+  /// (snapshot_id, surface_id) pairs we are still waiting for.
+  std::vector<std::pair<std::uint64_t, SurfaceId>> m_OutstandingSnapshots;
+  std::vector<SubmittedStateSnapshot> m_SubmittedSnapshots;
+  std::vector<PendingRestore> m_PendingRestores;
+  std::vector<RoutedPacket> m_PendingOut;
+
+  std::uint64_t m_NextServerSeq = 1;
+  TransferId m_NextTransferId = 1;
+};
+
+} // namespace giraffa::raster

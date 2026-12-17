@@ -1,0 +1,217 @@
+include "common.fbs";
+include "pixel_mode.fbs";
+include "document_mode.fbs";
+include "input.fbs";
+include "presentations.fbs";
+
+namespace giraffa.protocol;
+
+// ============================================================================
+// Client -> Server requests
+// ============================================================================
+
+table Hello {
+  protocol_version: uint32 = 1;
+  client_name: string;
+  requested_capabilities: uint32 = 0;
+}
+
+table CreateSurface {
+  surface_id: uint64;
+  mode: SurfaceMode = Document;
+  role: SurfaceRole = Toplevel;
+  size: Size;
+  /// Parent surface id for Popup / Subsurface roles (0 if none).
+  parent_surface_id: uint64 = 0;
+  title: string;
+  decoration: DecorationMode = Themed;
+  /// Stable application id (e.g. "giraffa.filer"): per-app header colors,
+  /// launch memory and `.giraffa-project` state matching.
+  app_id: string;
+  /// Surface participates in Native State Snapshot API (requires StatePersistence).
+  state_persistence: bool = false;
+}
+
+table DestroySurface {
+  surface_id: uint64;
+}
+
+/// Dynamically switches a surface between Mode 1 (Pixel) and Mode 2 (Document).
+/// Takes effect on CommitSurface.
+table SetSurfaceMode {
+  surface_id: uint64;
+  mode: SurfaceMode = Document;
+}
+
+table SetSurfaceGeometry {
+  surface_id: uint64;
+  geometry: Rect;
+}
+
+table SetSurfaceTitle {
+  surface_id: uint64;
+  title: string (required);
+}
+
+/// Atomically applies all pending surface state (attached pixel buffer,
+/// loaded document, DOM patches, mode change, geometry).
+table CommitSurface {
+  surface_id: uint64;
+  /// Non-zero token requests a matching FrameDone callback after presentation.
+  frame_token: uint64 = 0;
+}
+
+table AckConfigure {
+  surface_id: uint64;
+  serial: uint64;
+}
+
+table Ping {
+  timestamp_ns: uint64;
+}
+
+/// Overrides the locale for a specific surface (null/empty inherits system locale).
+table SetSurfaceLocale {
+  surface_id: uint64;
+  locale: LocaleInfo;
+}
+
+union ClientMessage {
+  Hello,
+  CreateSurface,
+  DestroySurface,
+  SetSurfaceMode,
+  SetSurfaceGeometry,
+  SetSurfaceTitle,
+  CommitSurface,
+  AckConfigure,
+  Ping,
+  AttachBuffer,
+  LoadDocument,
+  ApplyDomPatch,
+  RegisterResource,
+  UnregisterResource,
+  SetSurfaceLocale,
+  SetDecorationMode,
+  SetTitlebarWidgets,
+  SetInputExpectation,
+  RegisterObjectActions,
+  UpdatePresentationState,
+  AcceptTransfer,
+  CompleteTransfer,
+  SubmitStateSnapshot,
+}
+
+/// Reply to RequestStateSnapshot. Always sent (status=Unsupported when the client
+/// cannot serialize), so the compositor never waits for the timeout needlessly.
+table SubmitStateSnapshot {
+  snapshot_id: uint64;
+  surface_id: uint64;
+  /// App-defined schema id, e.g. "giraffa.filer.v1".
+  schema_version: string;
+  status: SnapshotStatus = Ok;
+  state_bytes: [ubyte];
+  /// Optional out-of-band OsHandle index in ipc::Packet for large states (-1 = none).
+  state_handle_index: int32 = -1;
+  /// Command line used to relaunch the app when the project is reopened.
+  restore_command: string;
+}
+
+table ClientEnvelope {
+  seq: uint64 = 0;
+  payload: ClientMessage (required);
+}
+
+// ============================================================================
+// Server -> Client events
+// ============================================================================
+
+table Welcome {
+  protocol_version: uint32 = 1;
+  server_name: string;
+  capabilities: uint32 = 0;
+  locale: LocaleInfo;
+}
+
+table LocaleChanged {
+  locale: LocaleInfo (required);
+}
+
+table ErrorEvent {
+  request_seq: uint64 = 0;
+  code: ProtocolErrorCode = Ok;
+  message: string;
+}
+
+table ConfigureSurface {
+  surface_id: uint64;
+  serial: uint64;
+  size: Size;
+  /// Logical-to-physical scale factor (e.g. 1.0, 1.5, 2.0).
+  scale_factor: float32 = 1.0;
+  /// Bitmask of SurfaceStateFlag.
+  states: uint32 = 0;
+}
+
+table FrameDone {
+  surface_id: uint64;
+  frame_token: uint64;
+  timestamp_ns: uint64;
+}
+
+table SurfaceClosed {
+  surface_id: uint64;
+}
+
+table Pong {
+  timestamp_ns: uint64;
+}
+
+/// Asks a native client to serialize its state (e.g. for `.giraffa-project`).
+table RequestStateSnapshot {
+  snapshot_id: uint64;
+  surface_id: uint64;
+  reason: SnapshotReason = ProjectSave;
+}
+
+/// Hands previously saved state back to a freshly created native surface.
+table RestoreStateSnapshot {
+  surface_id: uint64;
+  schema_version: string;
+  state_bytes: [ubyte];
+  state_handle_index: int32 = -1;
+}
+
+/// Responsive Windows: the compositor morphed the surface (window <-> widget <-> mini).
+/// Mode 2 clients typically toggle `.giraffa-mode-widget` / `.giraffa-mode-mini`.
+table PresentationModeChanged {
+  surface_id: uint64;
+  mode: SurfacePresentationMode = Window;
+}
+
+union ServerMessage {
+  Welcome,
+  ErrorEvent,
+  ConfigureSurface,
+  FrameDone,
+  BufferRelease,
+  SurfaceClosed,
+  InputEvent,
+  UiEvent,
+  Pong,
+  LocaleChanged,
+  PresentationPicked,
+  PresentationDropped,
+  TransferRequested,
+  TransferFinished,
+  PresentationActionInvoked,
+  TitlebarWidgetActivated,
+  RequestStateSnapshot,
+  RestoreStateSnapshot,
+  PresentationModeChanged,
+}
+
+table ServerEnvelope {
+  seq: uint64 = 0;
+  payload: ServerMessage (required);
+}

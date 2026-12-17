@@ -1,0 +1,450 @@
+#include <giraffa/ipc/posix_transport.hxx>
+#include <giraffa/protocol/codec.hxx>
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+namespace giraffa::ipc::posix {
+
+namespace {
+
+struct WireHeader {
+  std::uint32_t payload_size;
+  std::uint32_t handle_count;
+};
+static_assert(sizeof(WireHeader) == 8);
+
+void close_posix_fd(OsHandle::NativeValue raw) noexcept {
+  if (raw >= 0) {
+    ::close(static_cast<int>(raw));
+  }
+}
+
+OsHandle::NativeValue dup_posix_fd(OsHandle::NativeValue raw) noexcept {
+  if (raw < 0) {
+    return OsHandle::kInvalid;
+  }
+  const int duplicated = ::fcntl(static_cast<int>(raw), F_DUPFD_CLOEXEC, 0);
+  if (duplicated < 0) {
+    return OsHandle::kInvalid;
+  }
+  return static_cast<OsHandle::NativeValue>(duplicated);
+}
+
+int create_memfd_fd(std::string_view debug_name) {
+  std::string name(debug_name.empty() ? "giraffa-shm" : debug_name);
+#if defined(__linux__)
+  int fd = ::memfd_create(name.c_str(), MFD_CLOEXEC);
+  if (fd >= 0) {
+    return fd;
+  }
+#endif
+  return -1;
+}
+
+TransportStatus wait_readable(int fd, std::int32_t timeout_ms) {
+  struct pollfd pfd {};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+
+  while (true) {
+    const int rc = ::poll(&pfd, 1, timeout_ms);
+    if (rc > 0) {
+      if ((pfd.revents & POLLNVAL) != 0) {
+        return TransportStatus::Error;
+      }
+      return TransportStatus::Ok;
+    }
+    if (rc == 0) {
+      return TransportStatus::Timeout;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return TransportStatus::Error;
+  }
+}
+
+bool send_all_plain(int fd, const std::uint8_t *data, std::size_t size) {
+  std::size_t sent = 0;
+  while (sent < size) {
+    const ssize_t n =
+        ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+TransportStatus recv_exact_plain(int fd, std::uint8_t *data, std::size_t size) {
+  std::size_t received = 0;
+  while (received < size) {
+    const ssize_t n = ::recv(fd, data + received, size - received, 0);
+    if (n > 0) {
+      received += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      return TransportStatus::Closed;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return TransportStatus::Error;
+  }
+  return TransportStatus::Ok;
+}
+
+class PosixUnixChannel final : public ITransportChannel {
+public:
+  explicit PosixUnixChannel(int fd) noexcept : m_Fd(fd) {}
+
+  ~PosixUnixChannel() override { close(); }
+
+  TransportStatus send(Packet &&packet) override {
+    if (m_Fd < 0) {
+      return TransportStatus::Closed;
+    }
+    if (packet.payload.size() > protocol::kMaxPacketBytes ||
+        packet.handles.size() > protocol::kMaxHandlesPerPacket) {
+      return TransportStatus::Error;
+    }
+
+    WireHeader header{
+        static_cast<std::uint32_t>(packet.payload.size()),
+        static_cast<std::uint32_t>(packet.handles.size()),
+    };
+
+    // Send header alongside SCM_RIGHTS ancillary data so handle ownership is
+    // strictly bound to this exact message header.
+    struct iovec iov {};
+    iov.iov_base = &header;
+    iov.iov_len = sizeof(header);
+
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    std::vector<char> control_buf;
+    if (!packet.handles.empty()) {
+      const std::size_t fds_bytes = packet.handles.size() * sizeof(int);
+      control_buf.resize(CMSG_SPACE(fds_bytes), 0);
+      msg.msg_control = control_buf.data();
+      msg.msg_controllen = control_buf.size();
+
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(fds_bytes);
+
+      std::vector<int> fds;
+      fds.reserve(packet.handles.size());
+      for (const auto &h : packet.handles) {
+        if (!h.valid()) {
+          return TransportStatus::Error;
+        }
+        fds.push_back(static_cast<int>(h.raw()));
+      }
+      std::memcpy(CMSG_DATA(cmsg), fds.data(), fds_bytes);
+    }
+
+    std::size_t header_sent = 0;
+    while (header_sent < sizeof(header)) {
+      iov.iov_base = reinterpret_cast<std::uint8_t *>(&header) + header_sent;
+      iov.iov_len = sizeof(header) - header_sent;
+      const ssize_t n = ::sendmsg(m_Fd, &msg, MSG_NOSIGNAL);
+      if (n > 0) {
+        header_sent += static_cast<std::size_t>(n);
+        // Ancillary handles are sent once on the first non-zero sendmsg.
+        msg.msg_control = nullptr;
+        msg.msg_controllen = 0;
+        continue;
+      }
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+        return TransportStatus::Closed;
+      }
+      return TransportStatus::Error;
+    }
+
+    if (!packet.payload.empty()) {
+      if (!send_all_plain(m_Fd, packet.payload.data(), packet.payload.size())) {
+        return (errno == EPIPE || errno == ECONNRESET)
+                   ? TransportStatus::Closed
+                   : TransportStatus::Error;
+      }
+    }
+
+    return TransportStatus::Ok;
+  }
+
+  TransportStatus recv(Packet &out_packet, std::int32_t timeout_ms) override {
+    out_packet.payload.clear();
+    out_packet.handles.clear();
+
+    if (m_Fd < 0) {
+      return TransportStatus::Closed;
+    }
+
+    const auto wait_st = wait_readable(m_Fd, timeout_ms);
+    if (wait_st != TransportStatus::Ok) {
+      return wait_st;
+    }
+
+    WireHeader header{};
+    std::size_t header_read = 0;
+    std::vector<OsHandle> received_handles;
+
+    // Control buffer sized to fit up to kMaxHandlesPerPacket fds.
+    std::vector<char> control_buf(
+        CMSG_SPACE(protocol::kMaxHandlesPerPacket * sizeof(int)), 0);
+
+    while (header_read < sizeof(header)) {
+      struct iovec iov {};
+      iov.iov_base = reinterpret_cast<std::uint8_t *>(&header) + header_read;
+      iov.iov_len = sizeof(header) - header_read;
+
+      struct msghdr msg {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = control_buf.data();
+      msg.msg_controllen = control_buf.size();
+
+      const ssize_t n = ::recvmsg(m_Fd, &msg, MSG_CMSG_CLOEXEC);
+      if (n == 0) {
+        return TransportStatus::Closed;
+      }
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return TransportStatus::Error;
+      }
+
+      header_read += static_cast<std::size_t>(n);
+
+      for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+           cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+          const std::size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+          const std::size_t fd_count = data_len / sizeof(int);
+          const auto *fd_ptr = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
+          for (std::size_t i = 0; i < fd_count; ++i) {
+            received_handles.push_back(wrap_fd(fd_ptr[i]));
+          }
+        }
+      }
+    }
+
+    if (header.payload_size > protocol::kMaxPacketBytes ||
+        header.handle_count > protocol::kMaxHandlesPerPacket ||
+        received_handles.size() != header.handle_count) {
+      return TransportStatus::Error;
+    }
+
+    out_packet.payload.resize(header.payload_size);
+    if (header.payload_size > 0) {
+      const auto body_st =
+          recv_exact_plain(m_Fd, out_packet.payload.data(), header.payload_size);
+      if (body_st != TransportStatus::Ok) {
+        out_packet.payload.clear();
+        return body_st;
+      }
+    }
+
+    out_packet.handles = std::move(received_handles);
+    return TransportStatus::Ok;
+  }
+
+  bool is_open() const noexcept override { return m_Fd >= 0; }
+
+  void close() noexcept override {
+    if (m_Fd >= 0) {
+      ::close(m_Fd);
+      m_Fd = -1;
+    }
+  }
+
+private:
+  int m_Fd = -1;
+};
+
+class PosixUnixServer final : public ITransportServer {
+public:
+  PosixUnixServer(int listen_fd, std::string socket_path)
+      : m_ListenFd(listen_fd), m_SocketPath(std::move(socket_path)) {}
+
+  ~PosixUnixServer() override { close(); }
+
+  std::unique_ptr<ITransportChannel>
+  accept(std::int32_t timeout_ms) override {
+    if (m_ListenFd < 0) {
+      return nullptr;
+    }
+    if (wait_readable(m_ListenFd, timeout_ms) != TransportStatus::Ok) {
+      return nullptr;
+    }
+
+    while (true) {
+#if defined(__linux__)
+      const int client_fd =
+          ::accept4(m_ListenFd, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+      const int client_fd = ::accept(m_ListenFd, nullptr, nullptr);
+      if (client_fd >= 0) {
+        ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+      }
+#endif
+      if (client_fd >= 0) {
+        return std::make_unique<PosixUnixChannel>(client_fd);
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      return nullptr;
+    }
+  }
+
+  void close() noexcept override {
+    if (m_ListenFd >= 0) {
+      ::close(m_ListenFd);
+      m_ListenFd = -1;
+    }
+    if (!m_SocketPath.empty()) {
+      ::unlink(m_SocketPath.c_str());
+      m_SocketPath.clear();
+    }
+  }
+
+private:
+  int m_ListenFd = -1;
+  std::string m_SocketPath;
+};
+
+class PosixSharedMemoryAllocator final : public ISharedMemoryAllocator {
+public:
+  SharedMemoryRegion allocate(std::size_t size,
+                              std::string_view debug_name) override {
+    if (size == 0) {
+      return {};
+    }
+    const int fd = create_memfd_fd(debug_name);
+    if (fd < 0) {
+      return {};
+    }
+    OsHandle handle = wrap_fd(fd);
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+      return {};
+    }
+    return map(std::move(handle), size, /*writable=*/true);
+  }
+
+  SharedMemoryRegion map(OsHandle handle, std::size_t size,
+                         bool writable) override {
+    if (!handle.valid() || size == 0) {
+      return {};
+    }
+    const int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void *mapped = ::mmap(nullptr, size, prot, MAP_SHARED,
+                          static_cast<int>(handle.raw()), 0);
+    if (mapped == MAP_FAILED) {
+      return {};
+    }
+    return SharedMemoryRegion(
+        static_cast<std::uint8_t *>(mapped), size, std::move(handle),
+        [](std::uint8_t *ptr, std::size_t len) { ::munmap(ptr, len); });
+  }
+};
+
+} // namespace
+
+OsHandle wrap_fd(int fd) noexcept {
+  if (fd < 0) {
+    return {};
+  }
+  return OsHandle(static_cast<OsHandle::NativeValue>(fd), &close_posix_fd,
+                  &dup_posix_fd);
+}
+
+std::unique_ptr<ITransportServer>
+create_unix_server(std::string_view socket_path) {
+  if (socket_path.empty() || socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+    return nullptr;
+  }
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return nullptr;
+  }
+
+  std::string path_str(socket_path);
+  ::unlink(path_str.c_str());
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
+
+  if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return nullptr;
+  }
+
+  if (::listen(fd, 16) != 0) {
+    ::close(fd);
+    ::unlink(path_str.c_str());
+    return nullptr;
+  }
+
+  return std::make_unique<PosixUnixServer>(fd, std::move(path_str));
+}
+
+std::unique_ptr<ITransportChannel>
+connect_unix_socket(std::string_view socket_path) {
+  if (socket_path.empty() || socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+    return nullptr;
+  }
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return nullptr;
+  }
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, socket_path.data(), socket_path.size());
+  addr.sun_path[socket_path.size()] = '\0';
+
+  if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) !=
+      0) {
+    ::close(fd);
+    return nullptr;
+  }
+
+  return std::make_unique<PosixUnixChannel>(fd);
+}
+
+std::shared_ptr<ISharedMemoryAllocator> create_posix_shm_allocator() {
+  return std::make_shared<PosixSharedMemoryAllocator>();
+}
+
+} // namespace giraffa::ipc::posix
