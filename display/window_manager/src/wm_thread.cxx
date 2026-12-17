@@ -51,10 +51,11 @@ void WindowManagerThread::post_input(input::InputEvent event) {
   m_Cv.notify_one();
 }
 
-void WindowManagerThread::post_client_packet(ipc::Packet packet) {
+void WindowManagerThread::post_client_packet(ipc::Packet packet,
+                                             raster::ClientId client) {
   {
     std::lock_guard lock(m_Mutex);
-    m_IncomingPackets.push_back(std::move(packet));
+    m_IncomingPackets.push_back(IncomingPacket{client, std::move(packet)});
     m_HasPendingWork = true;
   }
   m_Cv.notify_one();
@@ -121,7 +122,7 @@ void WindowManagerThread::thread_main() {
   while (true) {
     std::deque<std::function<void(raster::RasterEngine &, WindowManager &)>>
         cmds;
-    std::deque<ipc::Packet> pkts;
+    std::deque<IncomingPacket> pkts;
     float tick_dt = 0.0f;
 
     {
@@ -144,7 +145,7 @@ void WindowManagerThread::thread_main() {
     std::vector<raster::RoutedPacket> out_packets;
 
     // 1) Process incoming Giraffa IPC packets
-    for (auto &pkt : pkts) {
+    for (auto &[client, pkt] : pkts) {
       // Capture surface creation so WM manages new Giraffa windows automatically
       std::optional<raster::SurfaceId> maybe_created;
       if (const auto *env = protocol::decode_client_envelope(pkt.payload);
@@ -154,8 +155,9 @@ void WindowManagerThread::thread_main() {
         }
       }
 
-      engine.handle_client_packet_routed(std::move(pkt), out_packets);
-      if (maybe_created.has_value()) {
+      const bool ok = engine.handle_client_packet_routed(
+          std::move(pkt), out_packets, 0, client);
+      if (ok && maybe_created.has_value()) {
         wm.manage_window(*maybe_created);
       }
     }

@@ -210,7 +210,7 @@ flowchart TB
 
 ## 5. Текущий статус и дорожная карта реализации
 
-### Уже реализовано и покрыто тестами (8/8 CTest suites ✅)
+### Уже реализовано и покрыто тестами (9/9 CTest suites ✅)
 - [x] `shared/protocol` — FlatBuffers-протокол (Mode 1, Mode 2, Input, i18n, Live Presentations, Titlebar Widgets, Powerbox Transfer).
 - [x] `shared/ipc` — `OsHandle`, `SharedMemoryRegion`, `InMemoryTransport` + `POSIX AF_UNIX` (`SCM_RIGHTS` + `memfd_create`).
 - [x] `shared/i18n` — `Boost.Locale`, `.mo`/KV каталоги, живой `[data-i18n]`, RTL.
@@ -220,6 +220,10 @@ flowchart TB
 - [x] `display/window_manager` — `SpringFloat`/`SpringRect`, `LayoutEngine`, `WorkspaceManager`, `WindowManagerThread`, живой IPC-сервер.
 - [x] `display/backend` — `IPlatformBackend`, `evdev_keymap`, `LibinputSource` и `WaylandVulkanBackend` (`nanovg::vk` + `xdg-shell` + `xkbcommon`).
 - [x] `examples/demo_editor` — тестовый клиент на `Giraffa::libdisplay`.
+
+### Инфраструктура
+- Git: сторонние litehtml / nanovg / harfbuzz / flatbuffers — подмодули (`git clone --recurse-submodules`), остальное в `extern/`.
+- Локальный CI: `tools/ci.sh` (сборка + `ctest`), `tools/ci.sh --full` (+ ASan/UBSan в `build-asan/`, нужны `libasan libubsan`). Хук перед коммитом: `git config core.hooksPath tools/git-hooks`.
 
 ### Следующие этапы реализации (Roadmap)
 
@@ -242,7 +246,7 @@ flowchart TB
   - [ ] Открытие `.giraffa-project` из Filer/Полки: перезапуск приложений по `restore_command` + восстановление раскладки окон.
   - [ ] Большие состояния через `OsHandle` (`state_handle_index`) — поле есть в протоколе, сервер пока принимает только inline `state_bytes`.
   - [ ] Подключить `giraffa_filer` / `demo_editor` к `StatePersistence` (колбэки снимка/восстановления; `app_id` уже передаётся).
-  - [ ] Глобально уникальные `SurfaceId`: каждый `Connection` нумерует поверхности с 1, при нескольких клиентах id совпадают (`surface_owner` в `main.cxx` перезаписывается).
+  - [x] Глобально уникальные `SurfaceId` и изоляция клиентов: `Welcome.surface_id_base = client_id << 32`, `RasterEngine` отклоняет запросы к чужим поверхностям и передачам, ответы без поверхности (`Welcome` / `ErrorEvent` / `Pong`) идут только отправителю, а не всем клиентам (`client_isolation_test`).
 
 - **Этап 4 — Новая `30px` Material Tonal тема и монолитная `┐`-панель**
   - [ ] Обновить `WindowTheme` под 4 встроенных пакета тем (`material-dark`, `material-light`, `haiku-classic`, `amiga-slate`), `30px` сплошную двухцветную шапку с индивидуальными цветами по `app_id`, кнопками `⤢` / `✕` во всю высоту, иконкой-ручкой переноса (ЛКМ-перенос / ПКМ-вкладка / СКМ-окно) и слиянием шапки при `⤢`.

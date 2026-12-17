@@ -97,3 +97,13 @@ giraffa_add_module(project_snapshot_test EXECUTABLE
 )
 
 add_test(NAME project_snapshot_test COMMAND project_snapshot_test)
+
+giraffa_add_module(client_isolation_test EXECUTABLE
+    SOURCES
+        client_isolation_test.cxx
+    DEPENDS
+        Giraffa::raster
+        Giraffa::libdisplay
+)
+
+add_test(NAME client_isolation_test COMMAND client_isolation_test)

@@ -22,6 +22,8 @@ struct WelcomeInfo {
   std::string server_name;
   std::uint32_t capabilities = 0;
   i18n::LocaleId locale;
+  /// This connection's surface id range start (0 = legacy, ids from 1).
+  SurfaceId surface_id_base = 0;
 };
 
 struct ErrorInfo {

@@ -244,9 +244,78 @@ bool RasterEngine::handle_client_packet(ipc::Packet &&packet,
   return ok;
 }
 
+namespace {
+
+/// True if every surface id referenced by `env` lies in `client`'s range.
+/// A zero id means "none" where the protocol allows it (parent, resource scope,
+/// clearing an input expectation).
+bool references_only_own_surfaces(const protocol::ClientEnvelope &env,
+                                  ClientId client) {
+  const auto own = [client](SurfaceId id) {
+    return id != 0 && client_of_surface(id) == client;
+  };
+  const auto own_or_none = [&](SurfaceId id) { return id == 0 || own(id); };
+
+  switch (env.payload_type()) {
+  case protocol::ClientMessage::CreateSurface: {
+    const auto *m = env.payload_as_CreateSurface();
+    return m && own(m->surface_id()) && own_or_none(m->parent_surface_id());
+  }
+#define GIRAFFA_OWN_SURFACE(Type)                                              \
+  case protocol::ClientMessage::Type: {                                        \
+    const auto *m = env.payload_as_##Type();                                   \
+    return m && own(m->surface_id());                                          \
+  }
+    GIRAFFA_OWN_SURFACE(DestroySurface)
+    GIRAFFA_OWN_SURFACE(SetSurfaceMode)
+    GIRAFFA_OWN_SURFACE(SetSurfaceGeometry)
+    GIRAFFA_OWN_SURFACE(SetSurfaceTitle)
+    GIRAFFA_OWN_SURFACE(CommitSurface)
+    GIRAFFA_OWN_SURFACE(AckConfigure)
+    GIRAFFA_OWN_SURFACE(AttachBuffer)
+    GIRAFFA_OWN_SURFACE(LoadDocument)
+    GIRAFFA_OWN_SURFACE(ApplyDomPatch)
+    GIRAFFA_OWN_SURFACE(SetSurfaceLocale)
+    GIRAFFA_OWN_SURFACE(SetDecorationMode)
+    GIRAFFA_OWN_SURFACE(SetTitlebarWidgets)
+    GIRAFFA_OWN_SURFACE(SubmitStateSnapshot)
+#undef GIRAFFA_OWN_SURFACE
+#define GIRAFFA_OWN_SURFACE_OR_NONE(Type)                                      \
+  case protocol::ClientMessage::Type: {                                        \
+    const auto *m = env.payload_as_##Type();                                   \
+    return m && own_or_none(m->surface_id());                                  \
+  }
+    GIRAFFA_OWN_SURFACE_OR_NONE(RegisterResource)
+    GIRAFFA_OWN_SURFACE_OR_NONE(UnregisterResource)
+    GIRAFFA_OWN_SURFACE_OR_NONE(SetInputExpectation)
+#undef GIRAFFA_OWN_SURFACE_OR_NONE
+  default:
+    // Hello, Ping, RegisterObjectActions, UpdatePresentationState carry no
+    // surface; Accept/CompleteTransfer are checked against the transfer itself.
+    return true;
+  }
+}
+
+} // namespace
+
 bool RasterEngine::handle_client_packet_routed(
     ipc::Packet &&packet, std::vector<RoutedPacket> &out_routed,
-    std::uint64_t now_ns) {
+    std::uint64_t now_ns, ClientId client) {
+  const std::size_t first_new = out_routed.size();
+  const bool ok =
+      handle_client_packet_impl(std::move(packet), out_routed, now_ns, client);
+  // Surface-less replies belong to the requesting connection only.
+  for (std::size_t i = first_new; i < out_routed.size(); ++i) {
+    if (out_routed[i].destination_surface == 0) {
+      out_routed[i].destination_client = client;
+    }
+  }
+  return ok;
+}
+
+bool RasterEngine::handle_client_packet_impl(
+    ipc::Packet &&packet, std::vector<RoutedPacket> &out_routed,
+    std::uint64_t now_ns, ClientId client) {
   const auto *env = protocol::decode_client_envelope(packet.payload);
   if (env == nullptr) {
     push_error(out_routed, 0, protocol::ProtocolErrorCode::MalformedMessage,
@@ -255,6 +324,12 @@ bool RasterEngine::handle_client_packet_routed(
   }
 
   const std::uint64_t seq = env->seq();
+
+  if (client != 0 && !references_only_own_surfaces(*env, client)) {
+    push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+               "Surface does not belong to this client");
+    return false;
+  }
 
   switch (env->payload_type()) {
   case protocol::ClientMessage::Hello: {
@@ -286,7 +361,8 @@ bool RasterEngine::handle_client_packet_routed(
     const auto loc = build_locale_fb(b, m_Scene.system_locale());
     const auto welcome = protocol::CreateWelcome(
         b, protocol::kProtocolVersion, name,
-        hello->requested_capabilities() & supported, loc);
+        hello->requested_capabilities() & supported, loc,
+        surface_id_base(client));
     push_server_envelope(out_routed, 0, b, protocol::ServerMessage::Welcome,
                          welcome.Union());
     return true;
@@ -507,6 +583,11 @@ bool RasterEngine::handle_client_packet_routed(
       return false;
     }
     const ActiveTransfer xfer = it->second;
+    if (client != 0 && client_of_surface(xfer.target_surface_id) != client) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+                 "AcceptTransfer from a client that is not the drop target");
+      return false;
+    }
 
     if (!req->accepted()) {
       m_ActiveTransfers.erase(it);
@@ -553,6 +634,11 @@ bool RasterEngine::handle_client_packet_routed(
     }
     auto it = m_ActiveTransfers.find(req->transfer_id());
     if (it == m_ActiveTransfers.end()) {
+      return false;
+    }
+    if (client != 0 && client_of_surface(it->second.source_surface_id) != client) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+                 "CompleteTransfer from a client that is not the source");
       return false;
     }
     const ActiveTransfer xfer = it->second;

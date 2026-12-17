@@ -47,7 +47,9 @@ public:
   void post_input(input::InputEvent event);
 
   /// Submits an incoming Giraffa IPC client packet (thread-safe).
-  void post_client_packet(ipc::Packet packet);
+  /// `client` is the sending connection (0 = trusted in-process client);
+  /// it limits which surfaces the packet may reference.
+  void post_client_packet(ipc::Packet packet, raster::ClientId client = 0);
 
   /// Runs a custom command on the WM thread with direct access to RasterEngine & WindowManager
   /// (e.g. registering a Desktop RasterWorker, Wayland window, or loading a theme/font).
@@ -80,7 +82,11 @@ private:
   std::condition_variable m_IdleCv;
   std::deque<std::function<void(raster::RasterEngine &, WindowManager &)>>
       m_Commands;
-  std::deque<ipc::Packet> m_IncomingPackets;
+  struct IncomingPacket {
+    raster::ClientId client = 0;
+    ipc::Packet packet;
+  };
+  std::deque<IncomingPacket> m_IncomingPackets;
   float m_PendingTickDt = 0.0f;
   bool m_HasPendingWork = false;
   bool m_Running = false;

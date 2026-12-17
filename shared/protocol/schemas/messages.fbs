@@ -131,6 +131,10 @@ table Welcome {
   server_name: string;
   capabilities: uint32 = 0;
   locale: LocaleInfo;
+  /// Start of this connection's surface id range: the client must allocate
+  /// surface ids in (surface_id_base, surface_id_base + 2^32). The compositor
+  /// rejects requests that reference surfaces outside of that range.
+  surface_id_base: uint64 = 0;
 }
 
 table LocaleChanged {

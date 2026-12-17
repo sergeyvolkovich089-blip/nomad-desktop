@@ -157,6 +157,8 @@ Connection::handshake(std::string_view client_name,
   }
   info.capabilities = welcome->capabilities();
   info.locale = decode_locale(welcome->locale());
+  info.surface_id_base = welcome->surface_id_base();
+  adopt_surface_id_base(info.surface_id_base);
 
   if (m_Callbacks.on_welcome) {
     m_Callbacks.on_welcome(info);
@@ -309,6 +311,16 @@ Connection::submit_state_snapshot(std::uint64_t snapshot_id,
       builder, protocol::ClientMessage::SubmitStateSnapshot, req.Union());
 }
 
+void Connection::adopt_surface_id_base(SurfaceId base) noexcept {
+  if (base == 0) {
+    return; // legacy / in-process compositor: keep ids starting at 1
+  }
+  // Only before the first surface was created: existing ids must stay valid.
+  SurfaceId expected = 1;
+  (void)m_NextSurfaceId.compare_exchange_strong(expected, base + 1,
+                                                std::memory_order_relaxed);
+}
+
 ipc::TransportStatus Connection::poll_once(std::int32_t timeout_ms) {
   if (!is_open()) {
     return ipc::TransportStatus::Closed;
@@ -341,8 +353,13 @@ void Connection::dispatch_envelope(const protocol::ServerEnvelope &env,
                                    std::vector<ipc::OsHandle> &handles) {
   switch (env.payload_type()) {
   case protocol::ServerMessage::Welcome: {
-    if (const auto *w = env.payload_as_Welcome(); w && m_Callbacks.on_welcome) {
+    const auto *w = env.payload_as_Welcome();
+    if (w != nullptr) {
+      adopt_surface_id_base(w->surface_id_base());
+    }
+    if (w && m_Callbacks.on_welcome) {
       WelcomeInfo info;
+      info.surface_id_base = w->surface_id_base();
       info.protocol_version = w->protocol_version();
       if (w->server_name()) {
         info.server_name = w->server_name()->str();

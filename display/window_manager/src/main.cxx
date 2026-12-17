@@ -495,7 +495,11 @@ int main(int argc, char **argv) {
                     }
                   } else if (env->payload_type() ==
                              protocol::ClientMessage::CreateSurface) {
-                    if (const auto *cs = env->payload_as_CreateSurface()) {
+                    if (const auto *cs = env->payload_as_CreateSurface();
+                        cs && raster::client_of_surface(cs->surface_id()) ==
+                                  cid) {
+                      // Ids outside the client's range are rejected by
+                      // RasterEngine; never let them hijack surface_owner.
                       surface_owner[cs->surface_id()] = cid;
                       sess->surfaces.push_back(cs->surface_id());
                       surface_titles[cs->surface_id()] =
@@ -504,7 +508,7 @@ int main(int argc, char **argv) {
                     }
                   }
                 }
-                wm_thread.post_client_packet(std::move(pkt));
+                wm_thread.post_client_packet(std::move(pkt), cid);
                 continue;
               }
               if (st == ipc::TransportStatus::Closed ||
@@ -790,7 +794,13 @@ int main(int argc, char **argv) {
               continue;
             }
 
-            if (rp.destination_surface != 0) {
+            if (rp.destination_client != 0) {
+              // Direct reply (Welcome / ErrorEvent / Pong) to one connection.
+              if (auto cit = clients.find(rp.destination_client);
+                  cit != clients.end()) {
+                (void)cit->second->channel->send(std::move(rp.packet));
+              }
+            } else if (rp.destination_surface != 0) {
               if (auto oit = surface_owner.find(rp.destination_surface);
                   oit != surface_owner.end()) {
                 if (auto cit = clients.find(oit->second);

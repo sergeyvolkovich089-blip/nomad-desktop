@@ -19,7 +19,26 @@ namespace giraffa::raster {
 struct RoutedPacket {
   SurfaceId destination_surface = 0;
   ipc::Packet packet;
+  /// Set for direct replies to a client request that carry no surface
+  /// (Welcome, ErrorEvent, Pong): deliver to this connection only, never broadcast.
+  std::uint64_t destination_client = 0;
 };
+
+/// Identifies one Giraffa IPC connection. 0 = trusted in-process client
+/// (tests, internal tools) that may reference any surface.
+using ClientId = std::uint64_t;
+
+inline constexpr unsigned kClientSurfaceShift = 32;
+
+/// First id of `client`'s surface range: client N owns ids [N << 32, (N + 1) << 32).
+[[nodiscard]] constexpr SurfaceId surface_id_base(ClientId client) noexcept {
+  return static_cast<SurfaceId>(client) << kClientSurfaceShift;
+}
+
+/// Connection that owns `id` (0 for compositor-internal and legacy ids < 2^32).
+[[nodiscard]] constexpr ClientId client_of_surface(SurfaceId id) noexcept {
+  return static_cast<ClientId>(id >> kClientSurfaceShift);
+}
 
 /// A native client's reply to RequestStateSnapshot (Native State Snapshot API).
 struct SubmittedStateSnapshot {
@@ -93,9 +112,13 @@ public:
                             std::vector<ipc::Packet> &out_responses,
                             std::uint64_t now_ns = 0);
 
+  /// `client` identifies the sending connection. For client != 0 every
+  /// referenced surface (and transfer) must belong to that client, otherwise
+  /// the request is rejected with ProtocolErrorCode::InvalidSurface.
   bool handle_client_packet_routed(ipc::Packet &&packet,
                                    std::vector<RoutedPacket> &out_routed,
-                                   std::uint64_t now_ns = 0);
+                                   std::uint64_t now_ns = 0,
+                                   ClientId client = 0);
 
   // ---- Native State Snapshot API (`.giraffa-project`) ----
 
@@ -234,6 +257,10 @@ private:
     SurfaceId target_surface_id = 0;
     std::string object_uri;
   };
+
+  bool handle_client_packet_impl(ipc::Packet &&packet,
+                                 std::vector<RoutedPacket> &out_routed,
+                                 std::uint64_t now_ns, std::uint64_t client);
 
   void serialize_scene_events(const std::vector<SceneEvent> &scene_events,
                               std::vector<RoutedPacket> &out_routed,

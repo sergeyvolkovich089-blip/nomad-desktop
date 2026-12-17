@@ -117,6 +117,9 @@ public:
                        std::vector<ipc::OsHandle> handles = {});
 
 private:
+  /// Moves surface id allocation into the range granted by Welcome.
+  void adopt_surface_id_base(SurfaceId base) noexcept;
+
   void dispatch_envelope(const protocol::ServerEnvelope &env,
                          std::vector<ipc::OsHandle> &handles);
 
