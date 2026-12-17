@@ -20,6 +20,14 @@ include(GiraffaHelpers)
 # Сторонние библиотеки
 add_subdirectory(extern)
 
+# ASan + UBSan для собственного кода (используется tools/ci.sh --full)
+option(GIRAFFA_SANITIZE "Build GiraffaDesktop with AddressSanitizer + UBSan" OFF)
+if(GIRAFFA_SANITIZE AND NOT MSVC)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                        -fno-sanitize-recover=undefined)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 # Модули проекта
 add_subdirectory(shared)
 add_subdirectory(toolkit)
