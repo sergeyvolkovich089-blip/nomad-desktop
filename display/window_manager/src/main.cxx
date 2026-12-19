@@ -967,7 +967,9 @@ int main(int argc, char **argv) {
     }
     // Powerbox: apps ask for a file, Filer (pick mode) answers with the token.
     for (auto &pm : wm_thread.drain_file_pick_messages()) {
-      if (pm.client != 0 && !clients.contains(pm.client)) continue;
+      // The picker answers and quits at once, so its connection is usually
+      // gone by now: the one-time token vouches for the answer.
+      if (!pm.complete && pm.client != 0 && !clients.contains(pm.client)) continue;
       if (pm.complete) {
         dispatch_actions_locked(session.complete_file_pick(pm.token, std::move(pm.uri)));
       } else {
