@@ -38,7 +38,7 @@ vfs::FolderPreviewItem doc(std::string name, std::string accent) {
 }
 
 struct Laid {
-  raster::RectF art, back, tab, front, a, b, count;
+  raster::RectF art, back, tab, front, a, b;
 };
 
 Laid layout(raster::FontEngine &fonts, const vfs::FolderPreview &p,
@@ -53,8 +53,7 @@ Laid layout(raster::FontEngine &fonts, const vfs::FolderPreview &p,
   (void)d.layout();
   return Laid{d.query_element_rect(".folder-art"), d.query_element_rect(".folder-back"),
               d.query_element_rect(".folder-tab"), d.query_element_rect(".folder-front"),
-              d.query_element_rect(a_sel),        d.query_element_rect(b_sel),
-              d.query_element_rect(".folder-count")};
+              d.query_element_rect(a_sel),        d.query_element_rect(b_sel)};
 }
 
 bool inside(const raster::RectF &inner, const raster::RectF &outer) {
@@ -77,9 +76,9 @@ int main() {
   const auto html = filer::folder_art_html(pics);
   CHECK(html.find("file:///pics/a.png") != std::string::npos);
   CHECK(html.find("file:///pics/b.jpg") != std::string::npos);
-  CHECK(html.find(">12<") != std::string::npos);
+  CHECK(html.find("12") == std::string::npos); // no counts
   const auto l = layout(fonts, pics, ".peek-1", ".peek-2");
-  CHECK(l.art.width > 100.0f && l.art.height > 70.0f);
+  CHECK(l.art.width > 80.0f && l.art.height > 55.0f);
   for (const auto &r : {l.back, l.tab, l.front, l.a, l.b}) {
     CHECK(r.width > 0.0f && r.height > 0.0f);
     CHECK(inside(r, l.art));
@@ -89,7 +88,6 @@ int main() {
   CHECK(l.a.y + l.a.height > l.front.y);             // ...and go behind the front
   CHECK(l.b.y + l.b.height > l.front.y);
   CHECK(l.a.x < l.b.x && l.a.x + l.a.width > l.b.x); // layered, not side by side
-  CHECK(inside(l.count, l.front));
 
   // One photo: centred single print.
   vfs::FolderPreview one;
@@ -99,15 +97,11 @@ int main() {
   CHECK(lo.a.width > 0.0f && lo.a.y < lo.front.y);
   CHECK(filer::folder_art_html(one).find("peek-2") == std::string::npos);
 
-  // No pictures: paper sheets tinted by file kind.
+  // No pictures: the plain folder, whatever is inside.
   vfs::FolderPreview docs;
   docs.total_items = 3;
   docs.items = {doc("a.md", "#C2DEC9"), doc("b.cxx", "#ADA8CE")};
-  const auto dh = filer::folder_art_html(docs);
-  CHECK(dh.find("peek") == std::string::npos);
-  CHECK(dh.find("border-top-color:#C2DEC9") != std::string::npos);
-  const auto ld = layout(fonts, docs, ".sheet-1", ".sheet-2");
-  CHECK(ld.a.y < ld.front.y && ld.b.y < ld.front.y);
+  CHECK(filer::folder_art_html(docs) == filer::folder_art_html(vfs::FolderPreview{}));
 
   // Empty folder: just the folder, no count badge.
   vfs::FolderPreview empty;

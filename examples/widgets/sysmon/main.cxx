@@ -158,7 +158,8 @@ const char *load_tone_class(int pct) {
 }
 
 constexpr std::string_view kCss = R"(
-body { padding: 7px 9px; font-size: 11px; }
+/* Right padding keeps the values clear of the overlay scrollbar. */
+body { padding: 7px 14px 7px 9px; font-size: 11px; }
 .root { display: flex; flex-direction: column; gap: 6px; width: 100%; height: 100%; }
 .top { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 4px; }
 .tabs {

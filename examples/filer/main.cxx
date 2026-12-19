@@ -361,6 +361,8 @@ struct FilerState {
   SortMode sort = SortMode::Name;
   FilterMode filter = FilterMode::All;
   bool show_hidden = false;
+  bool view_menu = false;      // sort / hidden / grid-list line is open
+  bool opened_as_apps = false; // offer the way back to the Apps view
   // Powerbox pick mode (--pick=<token>): Filer is the system's file picker.
   std::string pick_token;
   std::string pick_title;
@@ -391,37 +393,50 @@ bool pick_accepts(const FilerState &st, const vfs::DirEntry &e) {
 
 constexpr std::string_view kFilerCss = R"(
 .nav-btn {
-  padding: 2px 7px;
+  padding: 3px 7px;
   border-radius: 4px;
-  background: var(--giraffa-surface-elevated);
-  border: 1px solid var(--giraffa-border);
   color: var(--giraffa-fg);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 12px;
 }
-.nav-btn:hover { background: var(--giraffa-surface-hover); border-color: var(--giraffa-muted); }
-.nav-btn.disabled { opacity: 0.35; }
+.nav-btn:hover { background: var(--giraffa-surface-hover); }
+.nav-btn.disabled { opacity: 0.3; }
 .breadcrumbs {
   display: flex;
   flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--giraffa-surface-low);
-  border: 1px solid var(--giraffa-border);
+  white-space: nowrap;
+  overflow: hidden;
 }
 .crumb {
-  padding: 1px 5px;
+  padding: 2px 5px;
   border-radius: 3px;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 12px;
+  white-space: nowrap;
   color: var(--giraffa-muted);
 }
 .crumb:hover { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
 .crumb.current { color: var(--giraffa-fg); }
-.crumb-sep { font-size: 10px; color: var(--giraffa-muted); opacity: 0.5; }
+.crumb-sep { font-size: 12px; color: var(--giraffa-muted); opacity: 0.5; }
+.view-btn {
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--giraffa-muted);
+}
+.view-btn:hover { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
+.view-btn.active { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
+.view-menu {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 12px 6px 12px;
+  background: var(--giraffa-surface);
+}
+.filer-root-bar { border-bottom: none; }
 .filer-body {
   display: flex;
   flex-direction: row;
@@ -434,16 +449,8 @@ constexpr std::string_view kFilerCss = R"(
   flex-direction: column;
   gap: 10px;
   width: 132px;
+  flex-shrink: 0;
   padding: 10px 8px;
-  background: var(--giraffa-surface-low);
-  border-right: 1px solid var(--giraffa-border);
-}
-.side-title {
-  font-size: 9px;
-  font-weight: 700;
-  color: var(--giraffa-muted);
-  padding: 0 5px;
-  letter-spacing: 0.5px;
 }
 .side-group { display: flex; flex-direction: column; gap: 2px; }
 .side-item {
@@ -454,18 +461,15 @@ constexpr std::string_view kFilerCss = R"(
   gap: 6px;
   padding: 4px 6px;
   border-radius: 4px;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 12px;
   color: var(--giraffa-muted);
 }
 .side-item:hover { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
 .side-item.active {
-  background: var(--giraffa-win-tint);
+  background: var(--giraffa-surface-hover);
   color: var(--giraffa-fg);
-  border-left: 2px solid var(--giraffa-win-primary);
 }
 .side-left { display: flex; flex-direction: row; align-items: center; gap: 6px; }
-.side-cnt { font-size: 9px; color: var(--giraffa-muted); }
 .main-pane {
   display: flex;
   flex-direction: column;
@@ -482,30 +486,30 @@ constexpr std::string_view kFilerCss = R"(
 .obj-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  width: 140px;
-  padding: 7px;
+  align-items: center;
+  gap: 6px;
+  width: 112px;
+  padding: 8px 4px;
 }
-.obj-card.folder-card { border-top: none; }
 .thumb-box {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 58px;
+  height: 62px;
   border-radius: 4px;
   background: var(--giraffa-surface-low);
   overflow: hidden;
 }
-.thumb-img { width: 100%; height: 58px; }
+.thumb-img { width: 100%; height: 62px; }
 .thumb-text {
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
   gap: 2px;
   width: 100%;
-  height: 58px;
+  height: 62px;
   padding: 4px 6px;
   border-radius: 4px;
   background: var(--giraffa-surface-low);
@@ -531,14 +535,14 @@ constexpr std::string_view kFilerCss = R"(
   font-weight: 700;
   color: var(--giraffa-muted);
 }
-.obj-name { font-size: 11.5px; font-weight: 700; color: var(--giraffa-fg); }
-/* Contrast: solid cards with a clear edge; selection reads at a glance. */
-.grid .obj-card {
-  background: var(--giraffa-surface-elevated);
-  border: 1px solid var(--giraffa-border-strong);
+.obj-name { width: 100%; text-align: center; font-size: 12px; white-space: nowrap; overflow: hidden; color: var(--giraffa-fg); }
+/* No cards: space separates the items, a surface only marks hover/selection. */
+.grid .obj-card { background: transparent; border: 1px solid transparent; border-radius: 6px; }
+.grid .obj-card:hover { background: var(--giraffa-surface-hover); }
+.grid .obj-card.g-card-selected {
+  background: var(--giraffa-win-tint);
+  border-color: var(--giraffa-win-primary);
 }
-.grid .obj-card.g-card-selected { border: 2px solid var(--giraffa-win-primary); }
-.grid .g-caption { color: var(--giraffa-fg); opacity: 0.72; }
 .list-wrap { display: flex; flex-direction: column; gap: 2px; width: 100%; }
 .list-head {
   display: flex;
@@ -619,16 +623,12 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
 
   // Compute filter counts & directory totals
   std::size_t cnt_all = all_visible.size(), cnt_dirs = 0, cnt_code = 0,
-              cnt_docs = 0, cnt_imgs = 0, total_files = 0;
-  std::uint64_t total_bytes = 0;
+              cnt_docs = 0, cnt_imgs = 0;
   const vfs::DirEntry *selected_entry = nullptr;
   for (const auto &e : all_visible) {
     const auto fv = classify_entry(e);
     if (e.kind == vfs::EntryKind::Directory) {
       ++cnt_dirs;
-    } else {
-      ++total_files;
-      total_bytes += e.size_bytes;
     }
     if (std::string_view(fv.category) == "code" ||
         std::string_view(fv.category) == "config") ++cnt_code;
@@ -653,7 +653,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       crumbs.emplace_back("/", "/");
     }
   }
-  const std::size_t crumb_skip = (crumbs.size() > 4) ? (crumbs.size() - 4) : 0;
+  const std::size_t crumb_skip = (crumbs.size() > 3) ? (crumbs.size() - 3) : 0;
 
   const char *sort_label =
       st.sort == SortMode::Name ? "Name"
@@ -665,12 +665,12 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
 
   std::ostringstream h;
   h << "<!DOCTYPE html><html><body><div id=\"filer-root\" class=\"g-app\">"
-    << "<div class=\"g-toolbar\">"
+    << "<div class=\"g-toolbar" << (st.view_menu ? " filer-root-bar" : "") << "\">"
     << "<div class=\"g-row\">"
-    << "<div class=\"g-tabs\">"
-    << (st.picking() ? "" : "<div id=\"btn-mode-apps\" class=\"g-tab\">Apps</div>")
-    << "<div id=\"btn-mode-files\" class=\"g-tab active\">Files</div>"
-    << "</div>"
+    << (st.opened_as_apps && !st.picking()
+            ? "<div class=\"g-tabs\"><div id=\"btn-mode-apps\" class=\"g-tab\">Apps</div>"
+              "<div id=\"btn-mode-files\" class=\"g-tab active\">Files</div></div>"
+            : "")
     << "<div class=\"g-row-sm\">"
     << "<div id=\"btn-back\" class=\"nav-btn"
     << (st.back_stack.empty() ? " disabled" : "") << "\">&lt;</div>"
@@ -696,23 +696,27 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
     const bool is_last = (i + 1 == crumbs.size());
     h << "<span id=\"crumb-" << ci << "\" class=\"crumb"
       << (is_last ? " current" : "") << "\">"
-      << escape_html(truncate_utf8(crumbs[i].first, 18)) << "</span>";
+      << escape_html(truncate_utf8(crumbs[i].first, 16)) << "</span>";
   }
   h << "</div></div>"
-    << "<div class=\"g-row-sm view-controls\">"
-    << "<div id=\"btn-sort\" class=\"g-chip\">Sort: " << sort_label << "</div>"
-    << "<div id=\"btn-hidden\" class=\"g-chip"
-    << (st.show_hidden ? " active" : "") << "\">.*</div>"
-    << "<div class=\"g-tabs\">"
-    << "<div id=\"btn-view-grid\" class=\"g-tab"
-    << (st.view == ViewMode::Grid ? " active" : "") << "\">Grid</div>"
-    << "<div id=\"btn-view-list\" class=\"g-tab"
-    << (st.view == ViewMode::List ? " active" : "") << "\">List</div>"
-    << "</div></div></div>";
+    << "<div id=\"btn-view-menu\" class=\"view-btn view-controls"
+    << (st.view_menu ? " active" : "") << "\">View</div></div>";
+  if (st.view_menu) {
+    auto option = [&h](const char *id, const std::string &label, bool active) {
+      h << "<div id=\"" << id << "\" class=\"view-btn" << (active ? " active" : "")
+        << "\">" << label << "</div>";
+    };
+    h << "<div class=\"view-menu view-controls\">";
+    option("btn-view-grid", "Grid", st.view == ViewMode::Grid);
+    option("btn-view-list", "List", st.view == ViewMode::List);
+    option("btn-sort", std::string("Sort by ") + sort_label, false);
+    option("btn-hidden", "Hidden files", st.show_hidden);
+    h << "</div>";
+  }
 
   // Body: sidebar + main pane
   h << "<div class=\"filer-body\"><div class=\"sidebar\">"
-    << "<div class=\"side-group\"><div class=\"side-title\">PLACES</div>";
+    << "<div class=\"side-group\">";
   for (std::size_t pi = 0; pi < places.size(); ++pi) {
     const auto &pl = places[pi];
     const bool active = (pl.path == st.current_dir);
@@ -722,19 +726,26 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       << svg_icon(pl.icon_kind, icol, 13) << "<span>"
       << escape_html(pl.label) << "</span></span></div>";
   }
-  h << "</div><div class=\"side-group\"><div class=\"side-title\">FILTER</div>";
-  auto emit_filter = [&](const char *id, const char *label, FilterMode fm,
-                         std::size_t cnt) {
-    h << "<div id=\"" << id << "\" class=\"side-item"
-      << (st.filter == fm ? " active" : "") << "\"><span>" << label
-      << "</span><span class=\"side-cnt g-mono\">" << cnt << "</span></div>";
-  };
-  emit_filter("flt-all", "All", FilterMode::All, cnt_all);
-  emit_filter("flt-folders", "Folders", FilterMode::Folders, cnt_dirs);
-  emit_filter("flt-code", "Code", FilterMode::Code, cnt_code);
-  emit_filter("flt-docs", "Docs", FilterMode::Docs, cnt_docs);
-  emit_filter("flt-images", "Images", FilterMode::Images, cnt_imgs);
-  h << "</div></div><div class=\"main-pane\">";
+  h << "</div>";
+  // Filters only where there is something to tell apart; empty ones stay out.
+  const int kinds = (cnt_dirs > 0) + (cnt_code > 0) + (cnt_docs > 0) + (cnt_imgs > 0);
+  if (kinds > 1 || st.filter != FilterMode::All) {
+    h << "<div class=\"side-group\">";
+    auto emit_filter = [&](const char *id, const char *label, FilterMode fm,
+                           std::size_t cnt) {
+      if (cnt == 0 && st.filter != fm) return;
+      h << "<div id=\"" << id << "\" class=\"side-item"
+        << (st.filter == fm ? " active" : "") << "\"><span>" << label
+        << "</span></div>";
+    };
+    emit_filter("flt-all", "All", FilterMode::All, cnt_all);
+    emit_filter("flt-folders", "Folders", FilterMode::Folders, cnt_dirs);
+    emit_filter("flt-code", "Code", FilterMode::Code, cnt_code);
+    emit_filter("flt-docs", "Docs", FilterMode::Docs, cnt_docs);
+    emit_filter("flt-images", "Images", FilterMode::Images, cnt_imgs);
+    h << "</div>";
+  }
+  h << "</div><div class=\"main-pane\">";
 
   if (shown_entries.empty()) {
     h << "<div class=\"empty-pane\">"
@@ -771,7 +782,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       h << "<span>" << escape_html(truncate_utf8(e.name, 42)) << "</span></span>"
         << "<span class=\"col-type\">" << escape_html(fv.kind_label) << "</span>"
         << "<span class=\"col-size g-mono\">"
-        << (e.kind == vfs::EntryKind::Directory ? "Folder"
+        << (e.kind == vfs::EntryKind::Directory ? std::string()
                                                 : format_bytes(e.size_bytes))
         << "</span></div>";
     }
@@ -784,11 +795,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       const bool sel = (e.full_path == st.selected_path);
       const bool is_dir = (e.kind == vfs::EntryKind::Directory);
       h << "<div id=\"entry-" << idx << "\" class=\"obj-card g-card-interactive"
-        << (is_dir ? " folder-card" : "")
         << (sel ? " g-card-selected" : "") << "\" "
-        << (!is_dir ? ("style=\"border-top: 2px solid " +
-                       std::string(fv.color) + ";\" ")
-                    : "")
         << "data-obj-type=\"" << escape_html(e.mime_type) << "\" "
         << "data-obj-ref=\"file://" << escape_html(e.full_path) << "\" "
         << "data-obj-label=\"" << escape_html(e.name) << "\" "
@@ -823,11 +830,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       }
 
       h << "<div class=\"obj-name\">"
-        << escape_html(truncate_utf8(e.name, 18)) << "</div>"
-        << "<div class=\"g-row g-between\">"
-        << "<span class=\"g-caption\">" << escape_html(fv.kind_label)
-        << "</span><span class=\"g-caption g-mono\">"
-        << (is_dir ? "" : format_bytes(e.size_bytes)) << "</span></div></div>";
+        << escape_html(truncate_utf8(e.name, 16)) << "</div></div>";
     }
     h << "</div>";
   }
@@ -899,21 +902,17 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
     return h.str();
   }
 
-  // Statusbar
-  h << "<div class=\"g-statusbar\">"
-    << "<div class=\"g-row-sm\">"
-    << "<span class=\"g-caption g-mono\">" << cnt_dirs << " dirs · "
-    << total_files << " files · " << format_bytes(total_bytes) << "</span>";
-  if (!trashed_items.empty()) {
-    h << "<span class=\"g-caption\">|</span>"
-      << "<div id=\"btn-restore\" class=\"g-btn g-btn-sm g-btn-ok\">Restore ("
-      << trashed_items.size() << ", " << policy_name << ")</div>";
+  // Status line: only when there is something to say or to undo.
+  if (!trashed_items.empty() || !st.status_note.empty()) {
+    h << "<div class=\"g-statusbar\"><span class=\"g-caption\">"
+      << escape_html(st.status_note) << "</span>";
+    if (!trashed_items.empty()) {
+      h << "<div id=\"btn-restore\" class=\"g-btn g-btn-sm\">Restore ("
+        << trashed_items.size() << ", " << policy_name << ")</div>";
+    }
+    h << "</div>";
   }
-  h << "</div><span class=\"g-caption\">"
-    << (st.status_note.empty()
-            ? "Drag files to the side panel to pin · Click twice to open"
-            : escape_html(st.status_note))
-    << "</span></div></div></body></html>";
+  h << "</div></body></html>";
   return h.str();
 }
 
@@ -1105,6 +1104,7 @@ int main(int argc, char **argv) {
   state.workspace_root = abs_root;
   state.current_dir = abs_root;
   state.apps_mode = apps_mode && pick_token.empty();
+  state.opened_as_apps = state.apps_mode;
   state.pick_token = pick_token;
   state.pick_title = pick_title.empty() ? (pick_folder ? "Choose a folder" : "Choose a file")
                                         : pick_title;
@@ -1419,6 +1419,9 @@ int main(int argc, char **argv) {
         navigate_to(parent.string());
         reload_and_commit();
       }
+    } else if (tid == "btn-view-menu") {
+      state.view_menu = !state.view_menu;
+      reload_and_commit();
     } else if (tid == "btn-view-grid") {
       state.view = ViewMode::Grid;
       reload_and_commit();

@@ -1,8 +1,8 @@
 #pragma once
 
-// Folder icon for giraffa-filer, in the Windows 7 / GNOME spirit: a back wall
-// with a tab, a couple of the folder's photos peeking out (or paper sheets if
-// there are no pictures), and the front wall with the item count on top.
+// Folder icon for giraffa-filer: two flat shapes, a back wall with a tab and a
+// front wall. A folder with pictures lets one or two of them peek out; nothing
+// else is drawn (no counts, no paper), so a full grid stays quiet.
 
 #include <giraffa/vfs/thumbnail_backend.hxx>
 
