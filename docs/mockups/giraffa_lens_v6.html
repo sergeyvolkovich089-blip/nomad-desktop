@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="ru" data-mat="lens"><head><meta charset="utf-8">
 <title>Giraffa, тема «Линза»</title>
-<meta name="claude:search" content="Интерактивный макет рабочего стола Giraffa в теме «Линза»: матовое стекло панели и шапок окон, плотное содержимое, мягкий свет сверху. Окна можно двигать, вкладки и рабочие столы переключать, а материал менять в Settings. Desktop shell mockup between Material, Aqua and Aero, glass UI theme.">
+<meta name="claude:search" content="Интерактивный макет рабочего стола Giraffa в теме «Линза»: плоское прозрачное стекло, сквозь которое видны только обои. Окна можно двигать, вкладки и рабочие столы переключать, а материал менять в Settings. Desktop shell mockup between Material, Aqua and Aero, glass UI theme.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
 <style>
@@ -110,65 +110,49 @@ footer{background:var(--canvas);padding:36px max(5vw,16px) 48px;font-size:16px;l
 footer>div{max-width:1100px;margin:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px 48px}
 h1{font-size:32px;line-height:1.1;font-weight:500;margin:0}footer p{margin:0 0 12px;max-width:65ch}
 @media(max-width:640px){.win{inset:8px!important;width:auto!important;height:auto!important}#clock span{display:none}#desk.wide{--wide:200px}}
-/* ---- "Линза": толстое матовое стекло, один источник света сверху ---- */
-[data-mat=lens]{--acc:#5fd0c0;--canvas:#1a2029;--hover:#ffffff17;--line:#ffffff1f;--mute:#b9c5d4;--glass:#141b25b0;--edge:#ffffff3d;--lit:#ffffff1c;--low2:#00000038;--g1:#0d2b3c;--g2:#1f6f78;--g3:#e08f5a;--g4:#163a55}
-[data-mat=lens][data-os=light]{--acc:#0b7f8c;--canvas:#fbfcfd;--hover:#0b2a3a14;--line:#0b2a3a24;--mute:#43525f;--glass:#f3f7fabf;--edge:#fff;--lit:#ffffffa8;--low2:#0b2a3a1c;--g1:#8fc3cf;--g2:#cfe6e2;--g3:#f5b98a;--g4:#6fa9c4}
-[data-mat=lens] #desk[data-ws="2"]{--g1:#24204a;--g2:#5a4a9c;--g3:#e07f9a;--g4:#1d2a5c}
-[data-mat=lens] #desk[data-ws="3"]{--g1:#1d3320;--g2:#4f8054;--g3:#e2c25e;--g4:#1f4a48}
+/* ---- "Линза": плоское прозрачное стекло, сквозь него видны только обои ---- */
+[data-mat=lens]{--acc:#7fe0d2;--canvas:#1a2029;--hover:#ffffff1f;--line:#ffffff26;--mute:#dde5ee;--glass:#0f161f70;--sheet:#131a23c7;--pop:#131a23b8;--g1:#0d2b3c;--g2:#1f6f78;--g3:#bd6f40;--g4:#163a55}
+[data-mat=lens][data-os=light]{--acc:#0a6f7c;--canvas:#fbfcfd;--hover:#0b2a3a17;--line:#0b2a3a26;--mute:#33434f;--glass:#ffffff73;--sheet:#ffffffd1;--pop:#ffffffc4;--g1:#8fc3cf;--g2:#cfe6e2;--g3:#f5b98a;--g4:#6fa9c4}
+[data-mat=lens] #desk[data-ws="2"]{--g1:#24204a;--g2:#5a4a9c;--g3:#b25c7a;--g4:#1d2a5c}
+[data-mat=lens] #desk[data-ws="3"]{--g1:#1d3320;--g2:#4f8054;--g3:#9c8038;--g4:#1f4a48}
 [data-mat=lens][data-os=light] #desk[data-ws="2"]{--g1:#b3acdf;--g2:#e2dcf4;--g3:#f3b3c2;--g4:#8f9bd6}
 [data-mat=lens][data-os=light] #desk[data-ws="3"]{--g1:#a9cdaa;--g2:#e0edd2;--g3:#efd88c;--g4:#84b8ac}
-/* обои лежат под всем столом, полоса и панель сделаны из стекла над ними */
 [data-mat=lens] #desk{--wall:radial-gradient(60% 70% at 88% 12%,var(--g3),transparent 70%) fixed,radial-gradient(70% 80% at 12% 100%,var(--g2),transparent 72%) fixed,radial-gradient(50% 60% at 55% 45%,var(--g4),transparent 75%) fixed,linear-gradient(var(--g1),var(--g1));background:var(--wall)}
 [data-mat=lens] #desk:has(#area.plain){--wall:linear-gradient(var(--g1),var(--g1))}
 [data-mat=lens] #area{background:none;border-radius:0}
 [data-mat=lens] #area.plain{background:none!important}
-[data-mat=lens] :is(#top,#side,#pop,#launch>div,.head){background:linear-gradient(var(--lit),transparent 60%),linear-gradient(var(--glass),var(--glass)),var(--wall)}
-/* стекло видит только обои: окна и чужой текст сквозь него не проходят */
-[data-mat=lens] #top{box-shadow:inset 0 1px var(--edge),inset 0 -1px var(--line);position:relative;z-index:21}
-[data-mat=lens] #side{background:linear-gradient(90deg,var(--lit),transparent 22px),linear-gradient(var(--glass),var(--glass)),var(--wall);box-shadow:inset 1px 0 var(--edge)}
-[data-mat=lens] .peek #side{box-shadow:inset 1px 0 var(--edge),-18px 0 40px #0006}
-/* окно: стеклянная шапка, плотное содержимое; высоту показывает только тень */
-[data-mat=lens] .win{background:none;border:0;border-radius:12px;box-shadow:0 0 0 1px #0003,0 4px 10px #0003,0 10px 26px #0004}
-[data-mat=lens] .win.focus{box-shadow:0 0 0 1px #0004,0 6px 14px #0004,0 26px 60px #0007}
+[data-mat=lens] :is(#top,#side,.head){background:linear-gradient(var(--glass),var(--glass)),var(--wall)}
+[data-mat=lens] .body{background:linear-gradient(var(--sheet),var(--sheet)),var(--wall)}
+[data-mat=lens] :is(#pop,#launch>div,.peek #side){background:linear-gradient(var(--pop),var(--pop)),var(--wall)}
+[data-mat=lens] #top{position:relative;z-index:21}
+/* окно: ни рамок, ни бликов; активное выделяет только тень */
+[data-mat=lens] .win{background:none;border:0;border-radius:10px;box-shadow:0 2px 12px #0003}
+[data-mat=lens] .win.focus{box-shadow:0 10px 40px #0006}
 [data-mat=lens] .win.max{border-radius:0;box-shadow:none}
-[data-mat=lens] .head{box-shadow:inset 0 1px var(--edge)}
-[data-mat=lens] .body{background:var(--canvas)}
-/* вкладка продолжает лист содержимого, свет ложится на верхнюю кромку */
-[data-mat=lens] .tab{background:none;margin-top:5px;border-radius:8px 8px 0 0}
+/* активная вкладка того же материала, что лист под ней */
+[data-mat=lens] .tab{background:none;color:var(--ink)}
+[data-mat=lens] .tab:not(.on){opacity:.8}
 [data-mat=lens] .tab:hover{background:var(--hover)}
-[data-mat=lens] .tab.on{background:linear-gradient(color-mix(in srgb,var(--c) 26%,var(--canvas)),var(--canvas) 85%);box-shadow:inset 0 1px var(--edge),0 -1px 3px #0003}
-/* кнопки окна: капли с одним бликом, без полосок */
-[data-mat=lens] .ctl button::before{width:13px;height:13px;background:radial-gradient(90% 60% at 50% 12%,#fff8,transparent 70%),var(--line);box-shadow:inset 0 -1px 2px #0005,0 1px 1px #0003}
-[data-mat=lens] :is(.focus .ctl,#merged .ctl,.ctl:hover) button::before{background:radial-gradient(90% 60% at 50% 12%,#fffb,transparent 70%),var(--c)}
-[data-mat=lens] .ctl button:active::before{box-shadow:inset 0 2px 3px #0007}
-/* нажимаемое слегка выпукло, выбранное лежит в углублении */
-[data-mat=lens] .row{border-radius:8px;margin:0 4px;width:calc(100% - 8px)}
-[data-mat=lens] .row i{width:calc(var(--bar) - 8px)}
-[data-mat=lens] :is(.row.on,#ws button[aria-pressed=true]){background:linear-gradient(var(--lit),transparent),var(--hover);box-shadow:inset 0 1px var(--edge),0 1px 3px #0004}
-[data-mat=lens] .row.on::before{right:-4px;border-radius:2px}
-[data-mat=lens] #ws button{border-radius:8px;scale:.86}
-[data-mat=lens] #ws button[aria-pressed=true]::after{display:none}
-[data-mat=lens] #ws .drop{background:var(--acc)}
-[data-mat=lens] .seg{background:var(--low2);border-radius:9px;padding:3px;box-shadow:inset 0 1px 2px #0004}
-[data-mat=lens] .seg button[aria-pressed=true]{background:linear-gradient(var(--lit),transparent),color-mix(in srgb,var(--acc) 22%,var(--canvas));box-shadow:inset 0 1px var(--edge),0 1px 2px #0005}
-[data-mat=lens] button:active{translate:0 .5px}
-[data-mat=lens] #wid .bar{height:5px;border-radius:3px;background:var(--low2);box-shadow:inset 0 1px 1px #0005}
-[data-mat=lens] #wid .bar i{border-radius:3px;background:linear-gradient(#fff6,transparent 60%),var(--acc)}
-[data-mat=lens] .dot::after{background:radial-gradient(90% 70% at 50% 15%,#fffb,transparent 70%),var(--acc)}
-[data-mat=lens] :is(#pop,#launch>div){border:0;border-radius:14px;box-shadow:inset 0 1px var(--edge),0 0 0 1px #0003,0 24px 60px #0007}
-[data-mat=lens] #launch>div{--glass:#141b25d9}[data-mat=lens][data-os=light] #launch>div{--glass:#f3f7fae6}
+[data-mat=lens] .tab.on{background:linear-gradient(var(--sheet),var(--sheet)),var(--wall)}
+[data-mat=lens] .ctl button::before{background:color-mix(in srgb,var(--ink) 30%,transparent)}
+[data-mat=lens] :is(.focus .ctl,#merged .ctl,.ctl:hover) button::before{background:var(--c)}
+[data-mat=lens] :is(.row.on,#ws button[aria-pressed=true]){background:var(--hover)}
+[data-mat=lens] .seg{background:var(--hover);border-radius:8px;padding:2px}
+[data-mat=lens] .seg button[aria-pressed=true]{background:color-mix(in srgb,var(--acc) 30%,transparent)}
+[data-mat=lens] #wid .bar i{background:var(--ink)}
+[data-mat=lens] :is(#pop,#launch>div){border:0;box-shadow:0 16px 50px #0006}
 [data-mat=lens] footer{background:var(--canvas)}
-@media(prefers-reduced-transparency:reduce){[data-mat=lens]{--glass:var(--canvas)!important}}
+@media(prefers-reduced-transparency:reduce){[data-mat=lens]{--glass:var(--canvas)!important;--sheet:var(--canvas)!important;--pop:var(--canvas)!important}}
 </style></head><body>
 <main id="desk" aria-label="Макет рабочего стола">
 <div id="top"><button class="sq" data-do="launch" aria-label="Apps and search" title="Apps and search (Ctrl K)"><svg viewBox="0 0 20 20"><path d="M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM12 12h5v5h-5z"/></svg></button><div id="merged"></div><div id="clock"><span id="date"></span><b id="time"></b></div><button class="sq" id="toggle" data-do="panel" aria-label="Expand or collapse panel"></button></div>
 <section id="area"><div id="wins"></div><div id="launch" hidden><div><input id="q" placeholder="Search apps, files and actions" aria-label="Search" autocomplete="off"><div id="apps"></div></div></div></section>
 <aside id="side"><div id="ws"></div><div id="list"></div><div id="wid"></div><div id="note"></div><div id="sys"></div></aside>
 <div id="pop" hidden></div><div id="ghost" hidden></div><div id="tip" hidden></div><div id="night"></div><div id="dim"></div></main>
-<footer><div><h1>Стекло вокруг, плотный лист внутри</h1><div>
-<p>От Material здесь порядок слоёв: высоту окна показывает тень, а рамок почти нет. От Aqua остался свет: он падает сверху, кнопки слегка выпуклые и поддаются нажатию. От Aero взято стекло, но только там, где нет текста программ.</p>
-<p>Стекло берёт цвет только от обоев: у каждого рабочего стола свой оттенок, а чужой текст сквозь него не виден. Переключи 1, 2 и 3.</p>
-<p>В Settings (вторая вкладка Filer) материал меняется на прежний плоский, а тема на светлую, чтобы сравнить на том же экране. Содержимое окон условное.</p></div></div></footer>
+<footer><div><h1>Плоское стекло цвета обоев</h1><div>
+<p>От Aero здесь прозрачность, от Material плоские листы и одна тень, от Aqua только чистый цвет кнопок. Бликов, градиентов и выпуклостей нет.</p>
+<p>Сквозь всё видны только обои, а чужой текст никогда. Поэтому чуть прозрачным стало и содержимое окон, и у каждого рабочего стола свой оттенок: переключи 1, 2 и 3.</p>
+<p>В Settings (вторая вкладка Filer) материал меняется на прежний плотный, а тема на светлую. Содержимое окон условное.</p></div></div></footer>
 <script>{
 const $=s=>document.querySelector(s),svg=d=>`<svg viewBox="0 0 20 20" aria-hidden="true">${d}</svg>`,
 esc=s=>s.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
