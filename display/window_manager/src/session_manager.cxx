@@ -67,7 +67,8 @@ SessionManager::SessionManager(config::SessionConfig cfg,
       m_ThemesDir(std::move(themes_dir)),
       m_AvailableThemes(std::move(available_themes)),
       m_NativeLibinput(native_libinput),
-      m_RailCollapsed(m_Config.panel_right_collapsed) {
+      m_RailCollapsed(m_Config.panel_right_collapsed),
+      m_RailCollapsedChoice(m_Config.panel_right_collapsed) {
   for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
     if (!m_Config.boards[i].locked) {
       m_ActiveBoardIndex = i;
@@ -151,7 +152,7 @@ SessionManager::os_service_info(std::string_view service_id) const {
 
 raster::RectF SessionManager::compute_workarea() const noexcept {
   const float rail_w = static_cast<float>(
-      m_RailCollapsed ? m_Config.panel_right_collapsed_width
+      m_RailCollapsed ? m_Config.panel_right_collapsed_width()
                       : m_Config.panel_right_width);
   const float top_h = static_cast<float>(m_Config.panel_top_height);
   return raster::RectF{
@@ -163,7 +164,7 @@ raster::RectF SessionManager::compute_workarea() const noexcept {
 raster::RectF
 SessionManager::compute_morphed_widget_slot(std::size_t index) const noexcept {
   if (m_RailCollapsed) {
-    const float rw = static_cast<float>(m_Config.panel_right_collapsed_width);
+    const float rw = static_cast<float>(m_Config.panel_right_collapsed_width());
     const float rx = static_cast<float>(m_ViewportW) - rw;
     const float slot_w = std::max(18.0f, rw - 8.0f);
     const float slot_h = 28.0f;
@@ -213,7 +214,7 @@ SessionManager::build_shell_model() const {
   m->top_height = static_cast<float>(m_Config.panel_top_height);
   m->rail_collapsed = m_RailCollapsed;
   m->rail_width = static_cast<float>(
-      m_RailCollapsed ? m_Config.panel_right_collapsed_width
+      m_RailCollapsed ? m_Config.panel_right_collapsed_width()
                       : m_Config.panel_right_width);
 
   for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
@@ -621,7 +622,6 @@ SessionManager::handle_shell_click(std::string_view tid,
     return actions;
   }
   if (tid == "btn-desktop-open-filer") {
-    push_notification("Filer", "Started giraffa-filer", "giraffa-filer");
     actions.push_back(SessionActionLaunchApp{"giraffa-filer"});
     return actions;
   }
@@ -629,7 +629,6 @@ SessionManager::handle_shell_click(std::string_view tid,
     if (const auto idx = parse_u64(tid.substr(12));
         idx && *idx < m_DesktopPins.size()) {
       const auto &dp = m_DesktopPins[static_cast<std::size_t>(*idx)];
-      push_notification("Launcher", "Started " + dp.name, dp.app_id);
       actions.push_back(SessionActionLaunchApp{dp.app_id});
     }
     return actions;
@@ -645,6 +644,9 @@ SessionManager::handle_shell_click(std::string_view tid,
 
   if (tid == "btn-toggle-rail") {
     m_RailCollapsed = !m_RailCollapsed;
+    if (m_MaximizedSurface == 0 || !m_Config.auto_collapse_widgets_on_max) {
+      m_RailCollapsedChoice = m_RailCollapsed; // not a peek over a maximized window
+    }
     m_StatusText = m_RailCollapsed ? "Widget rail collapsed to miniatures"
                                    : "Widget rail expanded";
     actions.push_back(SessionActionSetWorkarea{compute_workarea()});
@@ -922,7 +924,6 @@ SessionManager::handle_shell_click(std::string_view tid,
             l.uri, l.is_dir ? "giraffa/fs.dir" : "", l.is_dir});
       } else if (!l.app_id.empty()) {
         m_StatusText = "Launching " + l.app_id + "...";
-        push_notification("Launcher", "Started " + l.app_id, l.app_id);
         actions.push_back(SessionActionLaunchApp{l.app_id});
       }
     }
@@ -948,8 +949,6 @@ SessionManager::handle_shell_click(std::string_view tid,
     const std::string_view app_id = tid.substr(7);
     if (!app_id.empty()) {
       m_StatusText = "Launching " + std::string(app_id) + "...";
-      push_notification("Launcher", "Started " + std::string(app_id),
-                        std::string(app_id));
       actions.push_back(SessionActionLaunchApp{std::string(app_id)});
     }
     return actions;
@@ -2003,7 +2002,6 @@ SessionManager::execute_search_result(const raster::ShellSearchResult &res,
 
   close_search();
   if (res.id.starts_with("app:")) {
-    push_notification("Launcher", "Started " + res.title, res.app_id);
     actions.push_back(SessionActionLaunchApp{res.app_id});
   } else if (res.id.starts_with("widget@")) {
     // "widget@<slot>:<id>": the slot the user picked.

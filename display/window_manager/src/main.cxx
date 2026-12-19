@@ -208,11 +208,19 @@ int main(int argc, char **argv) {
   const auto projects_dir = resolve_project_path(session.config().projects_dir);
   const auto flow_exports_dir = projects_dir.parent_path() / "flow_exports";
   const auto dock_pins_path = projects_dir.parent_path() / "dock_pins.conf";
+  const auto panel_state_path = projects_dir.parent_path() / "panel.conf";
   const auto wallpapers_state_path = projects_dir.parent_path() / "wallpapers.conf";
   const auto launch_memory_path = projects_dir.parent_path() / "launch_memory.conf";
   auto host_vfs = vfs::create_local_fs_vfs();
   host_vfs->mkdir_p(projects_dir.string());
   host_vfs->mkdir_p(flow_exports_dir.string());
+  if (const auto bytes = host_vfs->read_bytes(panel_state_path.string())) {
+    config::ConfigDocument doc;
+    if (doc.parse(std::string(bytes->begin(), bytes->end()))) {
+      session.restore_rail_collapsed(
+          doc.get_bool_or("panel", "collapsed", session.rail_collapsed()));
+    }
+  }
   const auto flow_transformers =
       objects::FlowTransformerRegistry::create_default();
 
@@ -728,7 +736,17 @@ int main(int argc, char **argv) {
   std::mutex save_results_mutex;
   std::vector<std::pair<bool, std::string>> save_results;
 
+  bool saved_rail_collapsed = session.rail_collapsed_choice();
   auto refresh_shell_locked = [&]() {
+    if (session.rail_collapsed_choice() != saved_rail_collapsed) {
+      saved_rail_collapsed = session.rail_collapsed_choice();
+      config::ConfigDocument doc;
+      doc.set_bool("panel", "collapsed", saved_rail_collapsed);
+      const std::string text = doc.serialize();
+      (void)host_vfs->write_bytes(
+          panel_state_path.string(),
+          std::vector<std::uint8_t>(text.begin(), text.end()));
+    }
     shell.publish(session.build_shell_model());
     // Every state change funnels through here: keep Apps windows current.
     if (auto ups = session.take_app_status_updates(); !ups.empty()) {

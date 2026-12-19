@@ -64,7 +64,9 @@ void test_initial_state_and_boards() {
   const auto wa = sm.compute_workarea();
   assert(wa.y == 40.0f);
   assert(wa.width ==
-         static_cast<float>(sm.viewport_width() - sm.config().panel_right_width));
+         static_cast<float>(sm.viewport_width() - sm.config().panel_top_height));
+  assert(sm.rail_collapsed()); // quiet by default; as thick as the top bar
+  assert(sm.build_shell_model()->rail_width == 40.0f);
 
   auto initial_model = sm.build_shell_model();
   assert(initial_model->rail.empty());
@@ -124,7 +126,8 @@ void test_initial_state_and_boards() {
 
 void test_maximize_per_app_colors_and_destroy_cleanup() {
   auto sm = make_test_session();
-  assert(!sm.rail_collapsed());
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  assert(!sm.rail_collapsed() && !sm.rail_collapsed_choice());
 
   // Register a demo editor window with its own app_id
   sm.on_window_created(42, "Notes", "giraffa-demo-editor");
@@ -134,6 +137,10 @@ void test_maximize_per_app_colors_and_destroy_cleanup() {
       wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 42});
   assert(sm.maximized_surface() == 42);
   assert(sm.rail_collapsed()); // auto_collapse_widgets_on_max
+  assert(!sm.rail_collapsed_choice()); // ...is not the user's choice
+  (void)sm.handle_shell_click("btn-toggle-rail"); // opened over the window
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  assert(!sm.rail_collapsed_choice());
   assert(acts.size() == 2);
 
   // MergedHeader must use giraffa-demo-editor's sage palette, not default honey
@@ -187,7 +194,7 @@ void test_morph_widget_rail_modes_and_theme_cycle() {
   bool got_mini = false;
   for (const auto &a : collapse_acts) {
     if (const auto *dk = std::get_if<wm::SessionActionDockWidget>(&a)) {
-      if (dk->surface_id == 7 && dk->visible && dk->slot_rect.width <= 36.0f &&
+      if (dk->surface_id == 7 && dk->visible && dk->slot_rect.width <= 40.0f &&
           dk->slot_rect.height == 28.0f) {
         got_mini_dock = true;
       }
@@ -237,7 +244,7 @@ void test_apply_wm_action_and_malformed_ids() {
     assert(wm::apply_wm_action(a, engine, wm_inst, 9000));
   }
   assert(wm_inst.workarea().width ==
-         static_cast<float>(1600 - sm.config().panel_right_width));
+         static_cast<float>(1600 - sm.config().panel_top_height));
 
   // Maximize + unmaximize via merged header must keep visual_state rect in sync with geometry
   raster::WindowCreateParams wp;

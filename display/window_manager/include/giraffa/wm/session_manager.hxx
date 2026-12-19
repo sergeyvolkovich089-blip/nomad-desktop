@@ -244,6 +244,16 @@ public:
     return m_ActiveBoardIndex;
   }
   [[nodiscard]] bool rail_collapsed() const noexcept { return m_RailCollapsed; }
+  /// What the user last chose with the panel toggle. Automatic changes (a
+  /// maximized window, an arriving widget) do not count; main persists this.
+  [[nodiscard]] bool rail_collapsed_choice() const noexcept {
+    return m_RailCollapsedChoice;
+  }
+  /// Restores the saved choice at startup, before any window exists.
+  void restore_rail_collapsed(bool collapsed) noexcept {
+    m_RailCollapsed = collapsed;
+    m_RailCollapsedChoice = collapsed;
+  }
   [[nodiscard]] raster::SurfaceId maximized_surface() const noexcept {
     return m_MaximizedSurface;
   }
@@ -527,7 +537,8 @@ private:
   std::size_t m_ActiveBoardIndex = 0;
   std::optional<std::size_t> m_RenamingBoardIndex;
   std::string m_RenameBuffer;
-  bool m_RailCollapsed = false;
+  bool m_RailCollapsed = true;
+  bool m_RailCollapsedChoice = true;
   bool m_RailCollapsedBeforeMax = false;
   bool m_OverviewActive = false;
   bool m_TilingActive = false;

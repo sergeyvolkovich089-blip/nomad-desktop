@@ -106,9 +106,13 @@ struct SessionConfig {
   // [panel] — Monolithic mirrored-L (┐) panel
   std::uint32_t panel_top_height = 40;
   std::uint32_t panel_right_width = 236;
-  std::uint32_t panel_right_collapsed_width = 36;
   std::uint32_t panel_inner_corner_radius = 24;
-  bool panel_right_collapsed = false;
+  bool panel_right_collapsed = true;
+  /// The collapsed side panel is exactly as thick as the top bar: the two read
+  /// as one frame, so there is deliberately no separate setting for it.
+  [[nodiscard]] std::uint32_t panel_right_collapsed_width() const noexcept {
+    return panel_top_height;
+  }
   bool merge_maximized_header = true;
   std::string merged_header_align = "left"; // left | center
   bool auto_collapse_widgets_on_max = true;

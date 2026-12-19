@@ -142,14 +142,11 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
       doc.get_int_or("panel", "top_height", 40), 26, 64));
   cfg.panel_right_width = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
       doc.get_int_or("panel", "right_width", 236), 140, 420));
-  cfg.panel_right_collapsed_width =
-      static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-          doc.get_int_or("panel", "right_collapsed_width", 36), 16, 72));
   cfg.panel_inner_corner_radius =
       static_cast<std::uint32_t>(std::clamp<std::int64_t>(
           doc.get_int_or("panel", "inner_corner_radius", 24), 0, 48));
   cfg.panel_right_collapsed =
-      doc.get_bool_or("panel", "right_collapsed", false);
+      doc.get_bool_or("panel", "right_collapsed", true);
   cfg.merge_maximized_header =
       doc.get_bool_or("panel", "merge_maximized_header", true);
   cfg.merged_header_align =
@@ -237,7 +234,6 @@ ConfigDocument SessionConfig::to_document() const {
 
   doc.set_int("panel", "top_height", panel_top_height);
   doc.set_int("panel", "right_width", panel_right_width);
-  doc.set_int("panel", "right_collapsed_width", panel_right_collapsed_width);
   doc.set_int("panel", "inner_corner_radius", panel_inner_corner_radius);
   doc.set_bool("panel", "right_collapsed", panel_right_collapsed);
   doc.set_bool("panel", "merge_maximized_header", merge_maximized_header);

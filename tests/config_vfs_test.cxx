@@ -47,7 +47,7 @@ int main() {
   assert(cfg.theme == "material-dark");
   assert(cfg.panel_top_height == 40);
   assert(cfg.window_header_height == 30);
-  assert(cfg.panel_right_collapsed_width == 36);
+  assert(cfg.panel_right_collapsed_width() == cfg.panel_top_height);
   assert(cfg.panel_inner_corner_radius == 24);
   assert(cfg.panel_widgets.empty());
   assert(cfg.boards.size() >= 3);
