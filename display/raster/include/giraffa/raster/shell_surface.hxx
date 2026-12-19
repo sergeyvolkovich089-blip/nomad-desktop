@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace giraffa::raster {
@@ -55,6 +57,8 @@ struct ShellDockItem {
   std::string app_id;
   bool focused = false;
   bool minimized = false;
+  /// The panel lists only windows of the active workspace.
+  bool on_active_board = true;
 };
 
 struct ShellAppLauncher {
@@ -269,6 +273,8 @@ private:
   std::shared_ptr<objects::PresentationSnapshot> m_Snapshot;
   std::uint64_t m_SnapGen = 0;
   std::string m_Hover;
+  /// Hovered item's label; shown by paint_topmost_overlay().
+  std::optional<std::pair<RectF, std::string>> m_Tooltip;
   std::string m_Pressed;
   int m_LastSliderPct = -1;
 };

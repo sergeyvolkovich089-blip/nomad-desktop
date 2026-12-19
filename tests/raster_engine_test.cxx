@@ -357,11 +357,11 @@ void test_native_shell_surface() {
   shell.paint(dl, raster::RectF{0, 0, 1280, 720});
   CHECK(dl.command_count() > 20);
 
-  auto click_scan = [&](float x0, float x1, const char *want) {
+  auto click_scan = [&](float x0, float x1, const char *want, float y = 17) {
     for (float x = x0; x < x1; x += 4) {
-      shell.on_pointer_move(x, 17, 0);
-      shell.on_pointer_button(0, true, x, 17, 0);
-      for (auto &ev : shell.on_pointer_button(0, false, x, 17, 0)) {
+      shell.on_pointer_move(x, y, 0);
+      shell.on_pointer_button(0, true, x, y, 0);
+      for (auto &ev : shell.on_pointer_button(0, false, x, y, 0)) {
         if (ev.target_id == want) return true;
       }
     }
@@ -369,7 +369,95 @@ void test_native_shell_surface() {
   };
   // Previously clicks on the worker-backed desktop were silently dropped.
   CHECK(click_scan(1000, 1270, "btn-toggle-rail"));
-  CHECK(click_scan(12, 300, "board-work"));
+  CHECK(click_scan(1030, 1270, "board-work", 58));
+
+  // The quiet shell: workspaces and programs live in the panel, the collapsed
+  // panel is as thick as the top bar, and nothing else creeps back.
+  for (const bool collapsed : {true, false}) {
+    auto q = std::make_shared<raster::ShellModel>(*model);
+    q->rail.clear();
+    q->rail_collapsed = collapsed;
+    q->rail_width = collapsed ? q->top_height : 252.0f;
+    q->has_theme_picker = q->has_wallpaper_picker = true;
+    q->launchers = {{"pinned", "Pinned"}, {"away", "Away"}};
+    q->dock = {{7, "Here", "here", true, false, true},
+               {8, "Away", "away", false, false, false}};
+    for (int i = 0; i < 40; ++i) {
+      q->notifications.push_back({static_cast<std::uint64_t>(i + 1), "N", "b", "10:00", ""});
+    }
+    raster::ShellSurfaceContent sh(fonts);
+    sh.set_viewport(1280, 720, 1.0f);
+    sh.set_model(q);
+    raster::DisplayList d;
+    sh.paint(d, raster::RectF{0, 0, 1280, 720});
+    const float rail_x = 1280.0f - q->rail_width;
+    bool boards = false, here = false, away = false, pinned = false;
+    for (const auto &h : sh.hits()) {
+      CHECK(h.rect.x >= 0 && h.rect.x + h.rect.width <= 1280.0f);
+      CHECK(h.rect.y >= 0 && h.rect.y + h.rect.height <= 720.0f);
+      if (h.rect.y < q->top_height) {
+        CHECK(h.id == "btn-toggle-rail" || h.id == "btn-apps-menu" ||
+              h.id == "btn-global-search");
+      } else {
+        CHECK(h.rect.x >= rail_x); // the empty desktop has no controls
+      }
+      boards = boards || h.id == "board-work";
+      here = here || h.id == "dock-win-7";
+      away = away || h.id == "dock-win-8"; // the pin leads to its window
+      pinned = pinned || h.id == "launch-pinned";
+    }
+    CHECK(boards && here && away && pinned);
+    // No two controls overlap, whatever the number of notifications.
+    const auto hs = sh.hits();
+    for (std::size_t i = 0; i < hs.size(); ++i) {
+      for (std::size_t j = i + 1; j < hs.size(); ++j) {
+        const auto &a = hs[i].rect, &b = hs[j].rect;
+        const bool apart = a.x + a.width <= b.x + 0.01f || b.x + b.width <= a.x + 0.01f ||
+                           a.y + a.height <= b.y + 0.01f || b.y + b.height <= a.y + 0.01f;
+        if (!apart) std::cerr << "overlap: " << hs[i].id << " / " << hs[j].id << "\n";
+        CHECK(apart);
+      }
+    }
+  }
+
+  // A tooltip is painted with the overlay, so no window can cover it.
+  {
+    raster::ShellSurfaceContent sh(fonts);
+    sh.set_viewport(1280, 720, 1.0f);
+    sh.set_model(model);
+    raster::DisplayList base, idle, over;
+    sh.paint(base, raster::RectF{0, 0, 1280, 720});
+    sh.paint_topmost_overlay(idle);
+    CHECK(idle.command_count() == 0);
+    sh.on_pointer_move(1260, 20, 0);
+    sh.paint(base, raster::RectF{0, 0, 1280, 720});
+    sh.paint_topmost_overlay(over);
+    CHECK(count_commands<raster::CmdDrawText>(over) == 1);
+  }
+
+  // More programs than fit: the list ends in "+N" instead of running over.
+  {
+    auto q = std::make_shared<raster::ShellModel>(*model);
+    q->rail.clear();
+    q->rail_collapsed = true;
+    q->rail_width = q->top_height;
+    for (std::uint64_t i = 0; i < 40; ++i) {
+      q->dock.push_back({100 + i, "W", "w", false, false, true});
+    }
+    raster::ShellSurfaceContent sh(fonts);
+    sh.set_viewport(1280, 720, 1.0f);
+    sh.set_model(q);
+    raster::DisplayList d;
+    sh.paint(d, raster::RectF{0, 0, 1280, 720});
+    float focus_y = 0, last = 0;
+    bool more = false;
+    for (const auto &h : sh.hits()) {
+      if (h.id == "qs-focus") focus_y = h.rect.y;
+      if (h.id.starts_with("dock-win-")) last = std::max(last, h.rect.y + h.rect.height);
+      more = more || h.id == "btn-overview";
+    }
+    CHECK(more && last > 0 && last <= focus_y);
+  }
 
 
   // App-published items: a tray chip and a Quick Settings tile get hit regions.
@@ -389,12 +477,9 @@ void test_native_shell_surface() {
       if (h.id == "ext-item:1") { tray = true; tray_r = h.rect; CHECK(h.aria_label == "Build: 12/12 OK"); }
       if (h.id == "ext-item:2") qs1 = true;
       if (h.id == "ext-item:3") qs2 = true;
-      if (h.id == "tray-notifications") clock_r = h.rect;
+      if (h.id == "btn-toggle-rail") clock_r = h.rect;
     }
     CHECK(tray && qs1 && qs2);
-    bool settings_btn = false;
-    for (const auto &h : sh2.hits()) settings_btn = settings_btn || h.id == "btn-open-settings";
-    CHECK(settings_btn);
     CHECK(tray_r.y < 40.0f && tray_r.x + tray_r.width <= clock_r.x); // left of built-ins
   }
 

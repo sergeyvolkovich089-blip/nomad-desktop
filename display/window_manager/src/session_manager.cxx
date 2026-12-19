@@ -15,10 +15,6 @@
 namespace giraffa::wm {
 namespace {
 
-constexpr float kMorphedLiveBodyHeight = 124.0f;
-constexpr float kMorphedCardHeaderHeight = 30.0f;
-constexpr float kMorphedCardHeight =
-    kMorphedCardHeaderHeight + kMorphedLiveBodyHeight + 2.0f;
 
 std::string current_hhmm() {
   const auto now = std::chrono::system_clock::now();
@@ -163,31 +159,42 @@ raster::RectF SessionManager::compute_workarea() const noexcept {
 
 raster::RectF
 SessionManager::compute_morphed_widget_slot(std::size_t index) const noexcept {
+  // Slots belong to the open panel; a collapsed panel hides its widgets
+  // (append_redock_actions) without resizing them.
+  const raster::RectF card = expanded_rail_layout().widget_rect(index);
+  return raster::RectF{card.x + 1.0f,
+                       card.y + raster::RailLayout::kWidgetHeaderH,
+                       std::max(32.0f, card.width - 2.0f),
+                       raster::RailLayout::kWidgetBodyH};
+}
+
+raster::RailLayout SessionManager::expanded_rail_layout() const noexcept {
+  const float w = static_cast<float>(m_Config.panel_right_width);
+  return raster::RailLayout{static_cast<float>(m_ViewportW) - w,
+                            static_cast<float>(m_Config.panel_top_height),
+                            w,
+                            static_cast<float>(m_ViewportH),
+                            false,
+                            m_Config.boards.size(),
+                            m_MorphedWidgets.size()};
+}
+
+raster::RailLayout SessionManager::rail_layout() const noexcept {
+  raster::RailLayout g = expanded_rail_layout();
   if (m_RailCollapsed) {
-    const float rw = static_cast<float>(m_Config.panel_right_collapsed_width());
-    const float rx = static_cast<float>(m_ViewportW) - rw;
-    const float slot_w = std::max(18.0f, rw - 8.0f);
-    const float slot_h = 28.0f;
-    const float slot_y = static_cast<float>(m_Config.panel_top_height) + 8.0f +
-                         static_cast<float>(index) * (slot_h + 6.0f);
-    return raster::RectF{rx + (rw - slot_w) * 0.5f, slot_y, slot_w, slot_h};
+    g.collapsed = true;
+    g.width = static_cast<float>(m_Config.panel_right_collapsed_width());
+    g.x = static_cast<float>(m_ViewportW) - g.width;
   }
-  const float rail_w = static_cast<float>(m_Config.panel_right_width);
-  const float rail_x = static_cast<float>(m_ViewportW) - rail_w;
-  const float card_x = rail_x + 10.0f;
-  const float card_w = std::max(44.0f, rail_w - 20.0f);
-  const float card_y = static_cast<float>(m_Config.panel_top_height) + 10.0f +
-                       static_cast<float>(index) * (kMorphedCardHeight + 10.0f);
-  return raster::RectF{card_x + 1.0f, card_y + kMorphedCardHeaderHeight,
-                       std::max(32.0f, card_w - 2.0f), kMorphedLiveBodyHeight};
+  return g;
 }
 
 void SessionManager::append_redock_actions(
     std::vector<SessionAction> &actions) const {
   for (std::size_t i = 0; i < m_MorphedWidgets.size(); ++i) {
-    // Live HTML widget surfaces remain visible in both Full-size and Miniature modes.
-    actions.push_back(SessionActionDockWidget{
-        m_MorphedWidgets[i].first, compute_morphed_widget_slot(i), true});
+    actions.push_back(SessionActionDockWidget{m_MorphedWidgets[i].first,
+                                              compute_morphed_widget_slot(i),
+                                              rail_layout().widget_visible(i)});
   }
 }
 
@@ -257,7 +264,8 @@ SessionManager::build_shell_model() const {
   for (const auto &w : m_Windows) {
     if (!w.is_widget) {
       m->dock.push_back(
-          ShellDockItem{w.id, w.title, w.app_id, w.focused, w.minimized});
+          ShellDockItem{w.id, w.title, w.app_id, w.focused, w.minimized,
+                        w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)});
     }
   }
 
@@ -275,7 +283,7 @@ SessionManager::build_shell_model() const {
     rc.is_native_widget = (win != nullptr && win->is_widget);
     rc.title = title.empty() ? "Win #" + std::to_string(sid) : title;
     rc.mini_tag = title.empty() ? "W" : title.substr(0, 2);
-    rc.live_body_height = kMorphedLiveBodyHeight;
+    rc.live_body_height = RailLayout::kWidgetBodyH;
     m->rail.push_back(std::move(rc));
   }
 
@@ -643,6 +651,10 @@ SessionManager::handle_shell_click(std::string_view tid,
   }
 
   if (tid == "btn-toggle-rail") {
+    if (m_RenamingBoardIndex.has_value()) { // the edit field is about to hide
+      auto committed = commit_rename_workspace();
+      actions.insert(actions.end(), committed.begin(), committed.end());
+    }
     m_RailCollapsed = !m_RailCollapsed;
     if (m_MaximizedSurface == 0 || !m_Config.auto_collapse_widgets_on_max) {
       m_RailCollapsedChoice = m_RailCollapsed; // not a peek over a maximized window
@@ -899,11 +911,17 @@ SessionManager::handle_shell_click(std::string_view tid,
     if (const auto sid = parse_u64(tid.substr(9))) {
       for (auto &w : m_Windows) {
         if (w.id == *sid) {
-          if (w.focused && !w.minimized) {
+          const bool here =
+              w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex);
+          if (here && w.focused && !w.minimized) {
             return handle_shell_hook(
                 ShellHookEvent{ShellHookKind::Minimize, *sid});
           }
           w.minimized = false;
+          if (!here && static_cast<std::size_t>(w.workspace) <
+                           m_Config.boards.size()) {
+            m_ActiveBoardIndex = static_cast<std::size_t>(w.workspace);
+          }
         }
       }
       for (auto &w : m_Windows) {
@@ -960,7 +978,9 @@ SessionManager::handle_shell_click(std::string_view tid,
       if (m_Config.boards[i].id == key) {
         if (i == m_ActiveBoardIndex && !m_Config.boards[i].locked) {
           // Clicking the already-active workspace enters inline rename mode.
-          if (!m_RenamingBoardIndex.has_value() || *m_RenamingBoardIndex != i) {
+          // The edit field needs the open panel.
+          if (!m_RailCollapsed &&
+              (!m_RenamingBoardIndex.has_value() || *m_RenamingBoardIndex != i)) {
             begin_rename_workspace(i);
           }
           return actions;
@@ -1182,7 +1202,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
       actions.push_back(SessionActionSetWorkarea{compute_workarea()});
       append_redock_actions(actions);
     }
-    m_StatusText = "Minimized window to dock";
+    m_StatusText = "Minimized window to panel";
     actions.push_back(SessionActionMinimizeWindow{sid});
     return actions;
   }
@@ -2174,7 +2194,7 @@ bool SessionManager::pin_launcher(raster::ShellAppLauncher item,
   } else {
     m_Launchers.push_back(std::move(item));
   }
-  m_StatusText = "Pinned to dock: " + label;
+  m_StatusText = "Pinned to panel: " + label;
   return true;
 }
 
@@ -2186,7 +2206,7 @@ bool SessionManager::unpin_launcher(std::size_t index) {
                                 ? m_Launchers[index].app_id
                                 : m_Launchers[index].name;
   m_Launchers.erase(m_Launchers.begin() + static_cast<std::ptrdiff_t>(index));
-  m_StatusText = "Unpinned from dock: " + label;
+  m_StatusText = "Unpinned from panel: " + label;
   return true;
 }
 
@@ -2212,22 +2232,25 @@ bool SessionManager::move_launcher(std::size_t from, std::size_t to) {
   m_Launchers.erase(m_Launchers.begin() + static_cast<std::ptrdiff_t>(from));
   m_Launchers.insert(m_Launchers.begin() + static_cast<std::ptrdiff_t>(dst),
                      std::move(item));
-  m_StatusText = "Reordered dock icon";
+  m_StatusText = "Reordered panel item";
   return true;
 }
 
-std::size_t
-SessionManager::compute_dock_insert_index(float local_x) const noexcept {
-  // Matches ShellSurfaceContent::dock() layout:
-  // 10px left pad + Apps button (~60px) + 6px gap + 10px divider = ~86px start.
-  constexpr float kLaunchersStartX = 86.0f;
-  constexpr float kSlotStride = 36.0f; // 30px icon + 6px gap
-  if (local_x <= kLaunchersStartX + kSlotStride * 0.5f) {
-    return 0;
+std::size_t SessionManager::compute_pin_insert_index(float local_y) const {
+  const auto model = build_shell_model();
+  const auto rows = raster::rail_rows(*model);
+  const auto g = rail_layout();
+  std::size_t index = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const raster::RectF r = g.row_rect(i);
+    if (local_y < r.y + r.height * 0.5f) {
+      break;
+    }
+    if (rows[i].pin) {
+      index = *rows[i].pin + 1;
+    }
   }
-  const float rel = local_x - kLaunchersStartX;
-  const auto idx = static_cast<std::size_t>(rel / kSlotStride + 0.5f);
-  return std::min(idx, m_Launchers.size());
+  return std::min(index, m_Launchers.size());
 }
 
 std::vector<SessionAction>
@@ -2302,14 +2325,14 @@ SessionManager::pin_widget_at(raster::SurfaceId sid, float x, float y) {
 
 std::size_t
 SessionManager::compute_rail_insert_index(float local_y) const noexcept {
-  const float start_y = static_cast<float>(m_Config.panel_top_height) + 10.0f;
-  constexpr float kStride = kMorphedCardHeight + 10.0f;
-  if (local_y <= start_y) {
-    return 0;
+  const auto g = expanded_rail_layout();
+  for (std::size_t i = 0; i + 1 < m_MorphedWidgets.size(); ++i) {
+    const raster::RectF r = g.widget_rect(i);
+    if (local_y < r.y + r.height) {
+      return i;
+    }
   }
-  const auto idx = static_cast<std::size_t>((local_y - start_y) / kStride);
-  return m_MorphedWidgets.empty() ? 0
-                                  : std::min(idx, m_MorphedWidgets.size() - 1);
+  return m_MorphedWidgets.empty() ? 0 : m_MorphedWidgets.size() - 1;
 }
 
 bool SessionManager::apply_shell_item(const raster::ShellItemUpdate &update) {

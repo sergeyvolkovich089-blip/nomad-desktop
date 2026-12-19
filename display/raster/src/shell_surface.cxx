@@ -1,3 +1,4 @@
+#include <giraffa/raster/rail_layout.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 
 #include <giraffa/input/events.hxx>
@@ -307,34 +308,6 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
-  void icon_volume(RectF r, Color col, int pct, bool muted) {
-    const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
-    c.fill_rect(RectF{cx - 5.5f, cy - 2.2f, 3.0f, 4.4f}, Radii{0.8f, 0, 0, 0.8f}, col);
-    line(cx - 2.8f, cy - 2.2f, cx + 0.5f, cy - 4.8f, 1.5f, col);
-    line(cx - 2.8f, cy + 2.2f, cx + 0.5f, cy + 4.8f, 1.5f, col);
-    line(cx + 0.5f, cy - 4.8f, cx + 0.5f, cy + 4.8f, 1.5f, col);
-    if (muted || pct == 0) {
-      line(cx + 2.4f, cy - 2.4f, cx + 5.6f, cy + 2.4f, 1.4f, st.close_bg);
-      line(cx + 2.4f, cy + 2.4f, cx + 5.6f, cy - 2.4f, 1.4f, st.close_bg);
-    } else {
-      line(cx + 2.8f, cy - 2.2f, cx + 3.6f, cy, 1.3f, col);
-      line(cx + 3.6f, cy, cx + 2.8f, cy + 2.2f, 1.3f, col);
-      if (pct >= 50) {
-        line(cx + 4.8f, cy - 3.8f, cx + 5.8f, cy, 1.3f, col);
-        line(cx + 5.8f, cy, cx + 4.8f, cy + 3.8f, 1.3f, col);
-      }
-    }
-  }
-
-  void icon_battery(float x, float cy, int pct, Color col) {
-    const RectF body{x, cy - 4.5f, 15.0f, 9.0f};
-    c.draw_borders(body, uniform_border(1.2f, col, Radii{2.0f, 2.0f, 2.0f, 2.0f}));
-    c.fill_rect(RectF{x + 15.5f, cy - 2.0f, 1.8f, 4.0f}, Radii{0, 1, 1, 0}, col);
-    const float fill_w = std::clamp(static_cast<float>(pct) / 100.0f, 0.08f, 1.0f) * 11.0f;
-    const Color fill_c = pct <= 20 ? st.close_bg : (pct >= 80 ? ok_col() : col);
-    c.fill_rect(RectF{x + 2.0f, cy - 2.5f, fill_w, 5.0f}, Radii{1, 1, 1, 1}, fill_c);
-  }
-
   void icon_bell(RectF r, Color col, std::size_t unread, bool focus_mode) {
     const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
     Borders b;
@@ -351,26 +324,6 @@ struct ShellSurfaceContent::Painter {
       c.fill_rect(RectF{cx + 2.0f, cy - 5.8f, 5.5f, 5.5f},
                   Radii{2.8f, 2.8f, 2.8f, 2.8f}, st.accent);
     }
-  }
-
-  void icon_overview(RectF r, Color col) {
-    const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
-    c.draw_borders(RectF{cx - 5.5f, cy - 4.5f, 5.0f, 4.0f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
-    c.draw_borders(RectF{cx + 0.8f, cy - 4.5f, 4.8f, 4.0f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
-    c.draw_borders(RectF{cx - 5.5f, cy + 0.8f, 11.1f, 3.8f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
-  }
-
-  void icon_tiling(RectF r, Color col) {
-    const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
-    c.draw_borders(RectF{cx - 5.5f, cy - 4.5f, 5.2f, 9.0f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
-    c.draw_borders(RectF{cx + 0.9f, cy - 4.5f, 4.6f, 4.0f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
-    c.draw_borders(RectF{cx + 0.9f, cy + 0.5f, 4.6f, 4.0f},
-                   uniform_border(1.2f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
   }
 
   void icon_sync(float cx, float cy, Color col) {
@@ -442,16 +395,6 @@ struct ShellSurfaceContent::Painter {
     c.fill_rect(RectF{x + sz + gap, y0 + sz + gap, sz, sz}, r, col);
   }
 
-  void icon_wallpaper(RectF r, Color col) {
-    const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
-    c.draw_borders(RectF{cx - 6.0f, cy - 4.5f, 12.0f, 9.0f},
-                   uniform_border(1.2f, col, Radii{2.0f, 2.0f, 2.0f, 2.0f}));
-    line(cx - 4.0f, cy + 2.5f, cx - 1.0f, cy - 1.0f, 1.3f, col);
-    line(cx - 1.0f, cy - 1.0f, cx + 1.5f, cy + 1.5f, 1.3f, col);
-    line(cx + 0.5f, cy + 0.5f, cx + 2.5f, cy - 1.2f, 1.3f, col);
-    line(cx + 2.5f, cy - 1.2f, cx + 4.5f, cy + 2.5f, 1.3f, col);
-  }
-
   void icon_chevron(RectF r, bool right, Color col) {
     const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
     const float s = right ? 1.0f : -1.0f;
@@ -471,14 +414,6 @@ struct ShellSurfaceContent::Painter {
                    uniform_border(1.3f, col, Radii{1.2f, 1.2f, 1.2f, 1.2f}));
     line(cx - 2.5f, cy - 1.5f, cx + 2.5f, cy - 1.5f, 1.1f, col);
     line(cx - 2.5f, cy + 1.5f, cx + 1.5f, cy + 1.5f, 1.1f, col);
-  }
-
-  void icon_theme_swatch(RectF r, Color col, Color acc) {
-    const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
-    c.fill_rect(RectF{cx - 5.5f, cy - 3.5f, 7.0f, 7.0f}, Radii{3.5f, 3.5f, 3.5f, 3.5f}, acc);
-    c.fill_rect(RectF{cx - 1.5f, cy - 3.5f, 7.0f, 7.0f}, Radii{3.5f, 3.5f, 3.5f, 3.5f}, st.card_bg);
-    c.draw_borders(RectF{cx - 1.5f, cy - 3.5f, 7.0f, 7.0f},
-                   uniform_border(1.2f, col, Radii{3.5f, 3.5f, 3.5f, 3.5f}));
   }
 
   void paint_gloss_overlay(RectF r, Radii rad, float strength = 1.0f) {
@@ -561,10 +496,18 @@ struct ShellSurfaceContent::Painter {
     const auto &[anchor, tip] = *active_tooltip;
     const float tw = text_width(tip, 10.5f, 700) + 14.0f;
     const float th = 21.0f;
-    const float tx = std::clamp(anchor.x + (anchor.width - tw) * 0.5f, 6.0f,
-                                std::max(6.0f, W - tw - 6.0f));
-    const float ty = (anchor.y > 48.0f) ? (anchor.y - th - 5.0f)
-                                        : (anchor.y + anchor.height + 5.0f);
+    float tx = std::clamp(anchor.x + (anchor.width - tw) * 0.5f, 6.0f,
+                          std::max(6.0f, W - tw - 6.0f));
+    float ty = (anchor.y > 48.0f) ? (anchor.y - th - 5.0f)
+                                  : (anchor.y + anchor.height + 5.0f);
+    if (anchor.y >= m.top_height && anchor.x >= W - m.rail_width) {
+      // Panel items: beside the panel, level with the item.
+      tx = std::max(6.0f, W - m.rail_width - tw - 6.0f);
+      ty = anchor.y + (anchor.height - th) * 0.5f;
+    } else if (ty >= m.top_height) {
+      // Never straddle the panel edge.
+      tx = std::max(6.0f, std::min(tx, W - m.rail_width - tw - 6.0f));
+    }
     const RectF tr{tx, ty, tw, th};
     const Radii trad{4.0f, 4.0f, 4.0f, 4.0f};
     c.draw_box_shadow(BoxShadow{tr, trad, 0, 2, 8, 0, Color{0, 0, 0, 90}, false});
@@ -575,25 +518,43 @@ struct ShellSurfaceContent::Painter {
 
   // ---- Top Bar ------------------------------------------------------------
 
-  void top_bar(float W) {
-    const float cy = m.top_height * 0.5f;
-    paint_gloss_overlay(RectF{0.0f, 0.0f, W, m.top_height}, {}, 0.85f);
+  /// A frameless button of the top bar or panel: only hover, press and an
+  /// active state give it a surface.
+  void bar_button(RectF r, const std::string &id, std::string aria,
+                  bool active = false) {
+    const float a = is_down(id) ? 0.16f : (is_hover(id) ? 0.08f : 0.0f);
+    if (a > 0.0f) {
+      c.fill_rect(RectF{r.x + 3.0f, r.y + 3.0f, r.width - 6.0f, r.height - 6.0f},
+                  Radii{6, 6, 6, 6}, with_alpha(st.fg, a));
+    }
+    add_hit(r, id, std::move(aria), active, true);
+  }
 
-    // 1) Right-aligned System Tray & Side-Panel Arrow
-    float rx = W - 10.0f;
+  void top_bar(float W) {
+    const float bar = m.top_height;
+    const float cy = bar * 0.5f;
+    paint_gloss_overlay(RectF{0.0f, 0.0f, W, bar}, {}, 0.85f);
+
+    // Right: the corner both bars share toggles the panel. A dot stands for
+    // unread notifications while the panel is too narrow to show them.
+    float rx = W - bar;
     {
-      const float w = 26.0f;
-      rx -= w;
-      const std::string lbl =
-          m.rail_collapsed ? "Open side panel" : "Close side panel";
-      const RectF r =
-          chip(rx, cy, w, 24.0f, "btn-toggle-rail", "", st.card_bg, st.fg, true,
-               700, lbl, !m.rail_collapsed, true);
-      icon_chevron(r, !m.rail_collapsed, !m.rail_collapsed ? st.accent : st.fg);
-      rx -= 8.0f;
+      const RectF r{rx, 0.0f, bar, bar};
+      const bool unread = m.rail_collapsed && !m.quick.focus_mode &&
+                          !m.notifications.empty();
+      std::string aria = m.rail_collapsed ? "Open side panel" : "Close side panel";
+      if (unread) {
+        aria += ", " + std::to_string(m.notifications.size()) + " unread";
+      }
+      bar_button(r, "btn-toggle-rail", std::move(aria), !m.rail_collapsed);
+      icon_chevron(r, !m.rail_collapsed, st.fg);
+      if (unread) {
+        c.fill_rect(RectF{r.x + bar - 14.0f, 8.0f, 6.0f, 6.0f},
+                    Radii{3, 3, 3, 3}, st.accent);
+      }
     }
 
-    // Clock with date
+    // Date and time
     {
       const auto now = std::chrono::system_clock::now();
       const std::time_t tt = std::chrono::system_clock::to_time_t(now);
@@ -603,206 +564,47 @@ struct ShellSurfaceContent::Painter {
       std::strftime(date_buf, sizeof(date_buf), "%a %d %b", &local_tm);
       std::snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d",
                     local_tm.tm_hour, local_tm.tm_min);
-      const float tw_time = text_width(clock_buf, 12.0f, 700);
-      const float tw_date = text_width(date_buf, 11.0f, 600);
-      const float pill_w = tw_date + tw_time + 22.0f;
-      rx -= pill_w;
-      const RectF cr{rx, cy - 12.0f, pill_w, 24.0f};
-      c.fill_rect(cr, Radii{5, 5, 5, 5}, st.surface_low_bg);
-      c.draw_borders(cr, uniform_border(1.0f, st.border, Radii{5, 5, 5, 5}));
-      text(cr.x + 8.0f, cy, date_buf, 11.0f, st.muted_fg, 600);
-      text(cr.x + 14.0f + tw_date, cy, clock_buf, 12.0f, st.fg, 700);
-      rx -= 6.0f;
+      rx -= text_width(clock_buf, 12.0f, 700) + 8.0f;
+      text(rx, cy, clock_buf, 12.0f, st.fg, 700);
+      rx -= text_width(date_buf, 12.0f, 400) + 8.0f;
+      text(rx, cy, date_buf, 12.0f, st.muted_fg, 400);
+      rx -= 10.0f;
     }
-
-    // System tray: notifications. Device status (battery, sound, network)
-    // comes from providers publishing tray items, not from placeholders.
-    {
-      const std::size_t n_unread = m.notifications.size();
-      const std::string bell_lbl =
-          n_unread == 0 ? "Notifications: Empty"
-                        : ("Notifications (" + std::to_string(n_unread) + ")");
-      rx -= 26.0f;
-      const RectF br = chip(rx, cy, 26.0f, 24.0f, "tray-notifications", "",
-                            st.card_bg, st.fg, true, 700, bell_lbl,
-                            n_unread > 0 && !m.quick.focus_mode, true);
-      icon_bell(br, n_unread > 0 ? st.fg : st.muted_fg, n_unread,
-                m.quick.focus_mode);
-      rx -= 5.0f;
-    }
-    rx -= 2.0f;
 
     // App-published tray items (PublishShellItem), capped so they never
-    // push the workspace header off the bar.
+    // push the window header off the bar.
     {
       constexpr std::size_t kMaxTrayItems = 4;
       constexpr float kMaxValueW = 90.0f;
       std::size_t shown = 0;
       for (const auto &it : m.tray_items) {
         if (shown++ >= kMaxTrayItems) break;
-        const std::string val = fit(it.value, 10.5f, kMaxValueW, 700);
-        const float w = 26.0f + (val.empty() ? 0.0f : text_width(val, 10.5f, 700) + 6.0f);
+        const std::string val = fit(it.value, 11.0f, kMaxValueW, 400);
+        const float w =
+            30.0f + (val.empty() ? 0.0f : text_width(val, 11.0f, 400) + 6.0f);
         rx -= w;
-        const std::string aria =
-            it.value.empty() ? it.label : (it.label + ": " + it.value);
-        const RectF r = chip(rx, cy, w, 24.0f, it.hit_id, "", st.card_bg, st.fg,
-                             true, 700, aria, it.active, true);
-        icon_named(RectF{r.x + 3.0f, r.y + 2.0f, 20.0f, 20.0f}, it.icon, it.label,
-                   it.active ? st.accent : st.fg, it.active);
-        if (!val.empty()) {
-          text(r.x + 24.0f, cy, val, 10.5f, st.muted_fg, 700);
-        }
-        rx -= 5.0f;
+        const RectF r{rx, 0.0f, w, bar};
+        bar_button(r, it.hit_id,
+                   it.value.empty() ? it.label : (it.label + ": " + it.value),
+                   it.active);
+        icon_named(RectF{r.x + 5.0f, cy - 10.0f, 20.0f, 20.0f}, it.icon,
+                   it.label, it.active ? st.accent : st.muted_fg, it.active);
+        if (!val.empty()) text(r.x + 28.0f, cy, val, 11.0f, st.muted_fg, 400);
       }
     }
 
-    if (m.has_wallpaper_picker) {
-      rx -= 25.0f;
-      const RectF r =
-          chip(rx, cy, 25.0f, 24.0f, "btn-cycle-wallpaper", "", st.card_bg,
-               st.fg, true, 700, "Cycle wallpaper", !m.wallpaper_uri.empty(),
-               true);
-      icon_wallpaper(r, m.wallpaper_uri.empty() ? st.muted_fg : st.fg);
-      rx -= 5.0f;
-    }
+    // Left: Apps and search, then the maximized window's own header.
     {
-      rx -= 25.0f;
-      const RectF r = chip(rx, cy, 25.0f, 24.0f, "btn-open-settings", "", st.card_bg,
-                           st.fg, true, 700, "Settings", false, true);
-      icon_settings(r, st.fg);
-      rx -= 5.0f;
+      const RectF ar{0.0f, 0.0f, bar, bar};
+      bar_button(ar, "btn-apps-menu", "Apps");
+      icon_apps_grid(ar.x + (bar - 11.0f) * 0.5f, cy, st.fg);
+      const RectF sr{bar, 0.0f, bar, bar};
+      bar_button(sr, "btn-global-search", "Search (Ctrl+K)", m.search_open);
+      icon_search(sr.x + bar * 0.5f, cy, m.search_open ? st.accent : st.fg);
     }
-    if (m.has_theme_picker) {
-      rx -= 25.0f;
-      const RectF r =
-          chip(rx, cy, 25.0f, 24.0f, "btn-cycle-theme", "", st.card_bg, st.fg,
-               true, 700, "Switch theme (" + m.theme_name + ")", false, true);
-      icon_theme_swatch(r, st.muted_fg, st.accent);
-      rx -= 7.0f;
-    }
-
-    // 2) Left-aligned Merged Header + Named Workspaces with Window Counters
-    float x = 10.0f;
-    if (m.merged.active && m.merged.align_left) {
-      const float mh_w = merged_header(x, std::max(0.0f, rx - x - 12.0f), cy);
-      if (mh_w > 0.0f) {
-        x += mh_w + 8.0f;
-        if (x + 12.0f < rx) {
-          c.fill_rect(RectF{x, cy - 9.0f, 1.0f, 18.0f}, {}, st.border);
-          x += 10.0f;
-        }
-      }
-    }
-
-    bool seen_locked = false, sep = false;
-    for (const auto &b : m.boards) {
-      if (b.locked) seen_locked = true;
-      else if (seen_locked && !sep) {
-        c.fill_rect(RectF{x + 3, cy - 8, 1, 16}, {}, st.border);
-        x += 10.0f;
-        sep = true;
-      }
-      const std::string display_label =
-          b.editing ? (b.edit_text + "|") : b.name;
-      const std::string cnt_str = std::to_string(b.window_count);
-      const float cnt_w = b.editing ? 0.0f : (text_width(cnt_str, 9.5f, 700) + 10.0f);
-      const float label_w = std::max(
-          b.editing ? 48.0f : 16.0f, text_width(display_label, 11.5f, 700));
-      const float dot_slot = b.locked ? 13.0f : 11.0f;
-      const float w = label_w + 18.0f + dot_slot + (cnt_w > 0.0f ? cnt_w + 5.0f : 0.0f);
-      if (x + w + 4.0f > rx) break;
-
-      const RectF r{x, cy - 13.0f, w, 26.0f};
-      const std::string id = "board-" + b.id;
-      const Radii rad{5.0f, 5.0f, 5.0f, 5.0f};
-      Color bg = b.active ? st.card_bg : Color{0, 0, 0, 0};
-      if (b.editing) bg = mix(st.card_bg, b.accent, 0.16f);
-      else if (!b.active && is_hover(id)) bg = with_alpha(st.card_bg, 0.68f);
-      if (!bg.is_transparent()) c.fill_rect(r, rad, bg);
-      if (b.editing) {
-        c.draw_borders(r, uniform_border(1.2f, b.accent, rad));
-      } else if (b.active || b.locked) {
-        c.draw_borders(r, uniform_border(1.0f, b.active ? with_alpha(b.accent, 0.55f) : st.border, rad));
-      }
-      if (b.active && !b.editing) {
-        c.fill_rect(RectF{r.x + 8.0f, r.y + r.height - 2.2f, r.width - 16.0f, 2.2f},
-                    Radii{1.0f, 1.0f, 0.0f, 0.0f}, b.accent);
-      }
-      float tx = r.x + 9.0f;
-      if (b.locked) {
-        icon_lock(tx, cy, b.active ? st.fg : st.muted_fg);
-        tx += 13.0f;
-      } else {
-        c.fill_rect(RectF{tx, cy - 3.0f, 6.0f, 6.0f}, Radii{3, 3, 3, 3},
-                    b.active ? b.accent : with_alpha(b.accent, 0.72f));
-        tx += 11.0f;
-      }
-      text(tx, cy, display_label, 11.5f, b.active ? st.fg : st.muted_fg, 700);
-      tx += label_w + 5.0f;
-      if (cnt_w > 0.0f) {
-        const RectF cr{tx, cy - 7.5f, cnt_w, 15.0f};
-        const Color cbg = (b.window_count > 0 && b.active)
-                              ? with_alpha(b.accent, 0.22f)
-                              : st.surface_low_bg;
-        c.fill_rect(cr, Radii{7.5f, 7.5f, 7.5f, 7.5f}, cbg);
-        text_centered(cr, cnt_str, 9.5f,
-                      b.window_count > 0 ? st.fg : st.muted_fg, 700);
-      }
-      add_hit(r, id,
-              b.name + " (" + cnt_str + (b.window_count == 1 ? " window)" : " windows)"),
-              b.active);
-      x += w + 5.0f;
-    }
-
-    if (x + 26.0f <= rx) {
-      chip(x, cy, 24.0f, 24.0f, "btn-add-board", "+", st.card_bg, st.muted_fg,
-           true, 700, "New workspace", false, true);
-      x += 29.0f;
-    }
-    if (x + 26.0f <= rx) {
-      const RectF or_r =
-          chip(x, cy, 25.0f, 24.0f, "btn-overview", "", st.card_bg, st.fg, true,
-               700, "Workspace Overview (Super+O)", m.overview_active, true);
-      icon_overview(or_r, m.overview_active ? st.accent : st.muted_fg);
-      x += 30.0f;
-    }
-    if (x + 26.0f <= rx) {
-      const RectF tr_r =
-          chip(x, cy, 25.0f, 24.0f, "btn-tiling", "", st.card_bg, st.fg, true,
-               700, "Tiling Layout (Super+T)", m.tiling_active, true);
-      icon_tiling(tr_r, m.tiling_active ? st.accent : st.muted_fg);
-      x += 30.0f;
-    }
-
-    // 3) Center: Global Search & Launcher Trigger (Ctrl+K)
-    const float left_end = x + 6.0f;
-    const float avail = std::max(0.0f, rx - left_end - 6.0f);
-    if (m.merged.active && !m.merged.align_left) {
-      (void)merged_header(left_end, avail, cy);
-    } else if (avail >= 128.0f) {
-      const float sw = std::clamp(avail - 8.0f, 128.0f, 286.0f);
-      const float sx = left_end + (avail - sw) * 0.5f;
-      const RectF sr{sx, cy - 13.0f, sw, 26.0f};
-      const std::string sid = "btn-global-search";
-      const Radii srad{6.0f, 6.0f, 6.0f, 6.0f};
-      Color sbg = m.search_open ? st.card_bg : st.surface_low_bg;
-      if (is_hover(sid)) sbg = mix(sbg, st.fg, 0.07f);
-      c.fill_rect(sr, srad, sbg);
-      c.draw_borders(sr, uniform_border(1.0f,
-                                        m.search_open ? st.accent : st.border,
-                                        srad));
-      icon_search(sr.x + 13.0f, cy, m.search_open ? st.accent : st.muted_fg);
-      const float kbd_w = text_width("Ctrl K", 9.5f, 700) + 12.0f;
-      const std::string prompt =
-          m.search_query.empty() ? "Search apps, actions…" : m.search_query;
-      text(sr.x + 25.0f, cy, prompt, 11.0f,
-           m.search_query.empty() ? st.muted_fg : st.fg,
-           m.search_query.empty() ? 500 : 700,
-           std::max(24.0f, sr.width - 36.0f - kbd_w));
-      if (sr.width >= 150.0f) {
-        kbd_pill(sr.x + sr.width - kbd_w - 4.0f, cy, "Ctrl K");
-      }
-      add_hit(sr, sid, "Global Search and Launcher (Ctrl+K)", m.search_open);
+    if (m.merged.active) {
+      const float x = 2.0f * bar + 4.0f;
+      (void)merged_header(x, std::max(0.0f, rx - x - 12.0f), cy);
     }
   }
 
@@ -938,16 +740,8 @@ struct ShellSurfaceContent::Painter {
 
   void desktop_filer_sync_widget(RectF r) {
     card_frame(r, st.border);
-    c.fill_rect(RectF{r.x, r.y, 3.0f, r.height}, Radii{6, 0, 0, 6}, ok_col());
-
     icon_folder_mini(RectF{r.x + 12.0f, r.y + 11.0f, 16.0f, 16.0f}, st.accent);
     text(r.x + 32.0f, r.y + 19.0f, "Filer Sync", 12.0f, st.fg, 700, r.width - 105.0f);
-
-    const RectF status_dot{r.x + r.width - 68.0f, r.y + 12.0f, 56.0f, 16.0f};
-    c.fill_rect(status_dot, Radii{8, 8, 8, 8}, with_alpha(ok_col(), 0.16f));
-    c.draw_borders(status_dot, uniform_border(1.0f, with_alpha(ok_col(), 0.65f),
-                                              Radii{8, 8, 8, 8}));
-    text_centered(status_dot, "READY", 8.5f, ok_col(), 700);
 
     text(r.x + 14.0f, r.y + 40.0f, m.filer_sync.folder_label, 11.5f, st.fg, 700,
          r.width - 28.0f);
@@ -995,7 +789,7 @@ struct ShellSurfaceContent::Painter {
 
     // Built-in widget providers, in the order the session placed them.
     for (const auto &wid : m.desktop_widgets) {
-      if (wid == "shell.filer-sync" && wy + 104.0f < s.y + s.height - 64.0f) {
+      if (wid == "shell.filer-sync" && wy + 104.0f < s.y + s.height - 16.0f) {
         desktop_filer_sync_widget(RectF{wx, wy, w_card, 100.0f});
         wy += 112.0f;
       }
@@ -1003,7 +797,7 @@ struct ShellSurfaceContent::Painter {
 
     // Pinned desktop app/widget shortcuts
     for (std::size_t i = 0; i < m.desktop_pins.size(); ++i) {
-      if (wy + 46.0f > s.y + s.height - 64.0f) break;
+      if (wy + 46.0f > s.y + s.height - 16.0f) break;
       const auto &dp = m.desktop_pins[i];
       const RectF pr{wx, wy, w_card, 42.0f};
       const std::string pid = "desktop-pin-" + std::to_string(i);
@@ -1012,8 +806,7 @@ struct ShellSurfaceContent::Painter {
       if (is_hover(pid)) bg = mix(bg, st.fg, 0.08f);
       c.draw_box_shadow(BoxShadow{pr, Radii{6, 6, 6, 6}, 0, 1, 5, 0, Color{0, 0, 0, 38}, false});
       c.fill_rect(pr, Radii{6, 6, 6, 6}, bg);
-      c.draw_borders(pr, uniform_border(1.0f, dp.running ? with_alpha(ok_col(), 0.65f) : st.border,
-                                        Radii{6, 6, 6, 6}));
+      c.draw_borders(pr, uniform_border(1.0f, st.border, Radii{6, 6, 6, 6}));
       add_hit(RectF{pr.x, pr.y, pr.width - 26.0f, pr.height}, pid,
               "Launch " + dp.name, dp.running);
 
@@ -1023,9 +816,7 @@ struct ShellSurfaceContent::Painter {
                      Radii{3, 3, 3, 3}, 1.0f);
         tx += 25.0f;
       }
-      text(tx, pr.y + 16.0f, dp.name, 11.5f, st.fg, 700, pr.width - 68.0f);
-      text(tx, pr.y + 30.0f, dp.running ? "Running" : "On desktop", 9.5f,
-           dp.running ? ok_col() : st.muted_fg, 600);
+      text(tx, pr.y + 21.0f, dp.name, 12.0f, st.fg, 500, pr.width - 68.0f);
 
       const RectF ur{pr.x + pr.width - 24.0f, pr.y + 11.0f, 18.0f, 20.0f};
       if (is_hover(uid)) c.fill_rect(ur, Radii{3, 3, 3, 3}, st.close_bg);
@@ -1035,228 +826,7 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
-  // ---- Floating Taskbar (Apps + Icons with Running Dots) ------------------
-
-  void dock(RectF s) {
-    if (m.merged.active) {
-      return;
-    }
-    struct DockEntry {
-      std::string id;
-      std::string label;
-      std::string aria;
-      std::string drag_ref;
-      std::string app_id;
-      ImageId icon_cid = 0;
-      float width = 34.0f;
-      bool is_pin = false;
-      std::size_t pin_index = 0;
-      bool is_file_pin = false;
-      bool is_dir = false;
-      bool running = false;
-      bool focused = false;
-      bool minimized = false;
-    };
-    constexpr std::uint32_t kIconPx = 18;
-
-    std::vector<bool> dock_claimed(m.dock.size(), false);
-    std::vector<DockEntry> entries;
-
-    for (std::size_t li = 0; li < m.launchers.size(); ++li) {
-      const auto &l = m.launchers[li];
-      DockEntry e;
-      e.is_pin = true;
-      e.pin_index = li;
-      e.is_dir = l.is_dir;
-      e.is_file_pin = !l.uri.empty();
-      e.app_id = l.app_id;
-      e.drag_ref = l.uri.empty() ? ("app://" + l.app_id) : l.uri;
-      e.aria = l.name.empty() ? l.app_id : l.name;
-      e.icon_cid = load_app_icon(l.app_id, kIconPx, true);
-
-      // Match running window(s) for this pinned app so it shows a running dot
-      if (!e.is_file_pin && !l.app_id.empty()) {
-        for (std::size_t di = 0; di < m.dock.size(); ++di) {
-          if (m.dock[di].app_id == l.app_id) {
-            dock_claimed[di] = true;
-            if (!e.running || m.dock[di].focused) {
-              e.id = "dock-win-" + std::to_string(m.dock[di].surface_id);
-              e.focused = m.dock[di].focused;
-              e.minimized = m.dock[di].minimized;
-            }
-            e.running = true;
-          }
-        }
-      }
-      if (e.id.empty()) {
-        e.id = l.uri.empty() ? ("launch-" + l.app_id)
-                             : ("launch-pin-" + std::to_string(li));
-      }
-      if (e.running) {
-        e.aria += e.focused ? " (Active)" : (e.minimized ? " (Minimized)" : " (Running)");
-      }
-      if (e.icon_cid != 0 || e.is_file_pin) {
-        e.width = 34.0f;
-      } else {
-        e.label = fit(e.aria, 11.0f, 76.0f, 700);
-        e.width = text_width(e.label, 11.0f, 700) + 18.0f;
-      }
-      entries.push_back(std::move(e));
-    }
-
-    // Append running windows whose app is not pinned
-    for (std::size_t di = 0; di < m.dock.size(); ++di) {
-      if (dock_claimed[di]) continue;
-      const auto &d = m.dock[di];
-      DockEntry e;
-      e.id = "dock-win-" + std::to_string(d.surface_id);
-      e.app_id = d.app_id;
-      e.running = true;
-      e.focused = d.focused;
-      e.minimized = d.minimized;
-      e.icon_cid = load_app_icon(d.app_id, kIconPx, true);
-      const std::string raw =
-          d.title.empty() ? ("Window #" + std::to_string(d.surface_id)) : d.title;
-      e.aria = raw + (d.focused ? " (Active)" : " (Running)");
-      if (e.icon_cid != 0) {
-        e.label = fit(raw, 11.0f, 112.0f, 700);
-        e.width = 28.0f + text_width(e.label, 11.0f, 700) + 12.0f;
-      } else {
-        e.label = fit(raw, 11.0f, 128.0f, 700);
-        e.width = text_width(e.label, 11.0f, 700) + 18.0f;
-      }
-      entries.push_back(std::move(e));
-    }
-
-    const float apps_btn_w = text_width("Apps", 11.0f, 700) + 34.0f;
-    float total_w = 18.0f + apps_btn_w;
-    if (!entries.empty()) {
-      total_w += 12.0f;
-      for (const auto &e : entries) {
-        total_w += e.width + 6.0f;
-      }
-    }
-
-    const float h = 44.0f;
-    const float pill_w = std::min(total_w, std::max(120.0f, s.width - 24.0f));
-    const float pill_x = s.x + (s.width - pill_w) * 0.5f;
-    const float pill_y = s.y + s.height - h - 8.0f;
-    const RectF r{pill_x, pill_y, pill_w, h};
-    const Radii dock_r{11.0f, 11.0f, 11.0f, 11.0f};
-
-    c.draw_box_shadow(
-        BoxShadow{r, dock_r, 0, 6, 18, 0, Color{0, 0, 0, 110}, false});
-    c.fill_rect(r, dock_r, with_alpha(st.shell_bg, 0.96f));
-    paint_gloss_overlay(r, dock_r, 0.7f);
-    c.draw_borders(r, uniform_border(1.0f, st.border, dock_r));
-
-    if (snap != nullptr) {
-      objects::PresentationHitEntry de;
-      de.element_id = "dock-drop";
-      de.bounds = objects::BoxF{r.x - 24.0f, r.y - 4.0f, r.width + 48.0f, h + 8.0f};
-      de.accepted_drop_types = {"giraffa/dock-pin", "giraffa/app",
-                                "giraffa/widget", "giraffa/fs.dir",
-                                "giraffa/fs.file", "giraffa/project.snapshot",
-                                "text/*", "image/*", "application/*"};
-      snap->entries.push_back(std::move(de));
-    }
-
-    float x = r.x + 9.0f;
-    const float cy = r.y + h * 0.5f - 1.0f;
-    {
-      const std::string apps_id = "btn-apps-menu";
-      const RectF ar{x, cy - 14.0f, apps_btn_w, 28.0f};
-      Color fill = st.card_bg;
-      if (is_down(apps_id)) fill = mix(fill, st.fg, 0.16f);
-      else if (is_hover(apps_id)) fill = mix(fill, st.fg, 0.08f);
-      const Radii rad{7.0f, 7.0f, 7.0f, 7.0f};
-      c.fill_rect(ar, rad, fill);
-      c.draw_borders(ar, uniform_border(1.0f, st.border, rad));
-      icon_apps_grid(ar.x + 10.0f, cy, st.accent);
-      text(ar.x + 25.0f, cy, "Apps", 11.0f, st.fg, 700);
-      add_hit(ar, apps_id, "Open Apps", false, true);
-      x += apps_btn_w + 6.0f;
-    }
-
-    if (!entries.empty()) {
-      c.fill_rect(RectF{x + 2.0f, cy - 10.0f, 1.0f, 20.0f}, {}, st.border);
-      x += 9.0f;
-    }
-
-    for (const auto &e : entries) {
-      if (x + e.width > r.x + r.width - 6.0f) break;
-      const RectF cr{x, cy - 14.0f, e.width, 28.0f};
-      Color fill = e.focused ? mix(st.card_bg, st.accent, 0.14f)
-                             : (e.running ? st.card_bg : st.surface_low_bg);
-      if (is_down(e.id)) fill = mix(fill, st.fg, 0.18f);
-      else if (is_hover(e.id)) fill = mix(fill, st.fg, 0.10f);
-      const Color bcol =
-          e.focused ? with_alpha(st.accent, 0.75f) : st.border;
-      const Radii rad{7.0f, 7.0f, 7.0f, 7.0f};
-      c.fill_rect(cr, rad, fill);
-      c.draw_borders(cr, uniform_border(1.0f, bcol, rad));
-
-      if ((e.icon_cid != 0 || e.is_file_pin) && e.label.empty()) {
-        const RectF ir{cr.x + (cr.width - 18.0f) * 0.5f, cy - 9.0f, 18.0f, 18.0f};
-        if (e.icon_cid != 0) {
-          c.draw_image(e.icon_cid, ir, Radii{3, 3, 3, 3},
-                       e.minimized ? 0.58f : 1.0f);
-        } else if (e.is_dir) {
-          icon_folder_mini(ir, st.accent);
-        } else {
-          icon_file_mini(ir, st.fg);
-        }
-      } else if (e.icon_cid != 0) {
-        const RectF ir{cr.x + 7.0f, cy - 9.0f, 18.0f, 18.0f};
-        c.draw_image(e.icon_cid, ir, Radii{3, 3, 3, 3},
-                     e.minimized ? 0.58f : 1.0f);
-        text(cr.x + 29.0f, cy, e.label, 11.0f,
-             e.minimized ? st.muted_fg : st.fg, 700, cr.width - 35.0f);
-      } else {
-        text_centered(cr, e.label, 11.0f, e.minimized ? st.muted_fg : st.fg, 700);
-      }
-
-      // Running indicator dot underneath icon
-      if (e.running) {
-        const float dot_w = e.focused ? 12.0f : 5.0f;
-        const float dot_h = 3.5f;
-        const Color dot_c =
-            e.focused ? st.accent : (e.minimized ? st.muted_fg : ok_col());
-        c.fill_rect(RectF{cr.x + (cr.width - dot_w) * 0.5f, cr.y + cr.height + 2.0f,
-                          dot_w, dot_h},
-                    Radii{2.0f, 2.0f, 2.0f, 2.0f}, dot_c);
-      }
-
-      add_hit(cr, e.id, e.aria, e.focused, true);
-
-      if (e.is_pin && snap != nullptr) {
-        objects::PresentationHitEntry pe;
-        pe.element_id = "dock-pin-" + std::to_string(e.pin_index);
-        pe.bounds = objects::BoxF{cr.x, cr.y, cr.width, cr.height};
-        objects::LivePresentation lp;
-        lp.object_type = "giraffa/dock-pin";
-        lp.object_uri = e.drag_ref;
-        lp.label = e.aria;
-        pe.presentation = std::move(lp);
-        snap->entries.push_back(std::move(pe));
-      }
-      x += e.width + 6.0f;
-    }
-  }
-
-  // ---- Side Panel (Quick Settings, Sliders, Notifications, Clock) ---------
-
-  void mini_pill(float cx, float y, const RailCard &rc) {
-    const RectF r{cx - 12.0f, y, 24.0f, 26.0f};
-    const std::string id =
-        rc.kind == RailCardKind::Morphed ? rc.id : "mini-" + rc.id;
-    Color bg = st.card_bg;
-    if (is_hover(id)) bg = mix(bg, st.fg, 0.10f);
-    c.fill_rect(r, Radii{4, 4, 4, 4}, bg);
-    c.draw_borders(r, uniform_border(1.0f, st.border, Radii{4, 4, 4, 4}));
-    text_centered(r, rc.mini_tag, 10.0f, st.accent, 700);
-    add_hit(r, id, rc.title);
-  }
+  // ---- Side Panel (Workspaces, Programs, Widgets, Notifications) ----------
 
   void rail_card(RectF r, const RailCard &rc) {
     if (rc.kind == RailCardKind::Morphed) {
@@ -1407,9 +977,7 @@ struct ShellSurfaceContent::Painter {
     Color bg = active ? mix(st.card_bg, st.accent, 0.20f) : st.card_bg;
     if (is_down(id)) bg = mix(bg, st.fg, 0.16f);
     else if (is_hover(id)) bg = mix(bg, st.fg, 0.08f);
-    const Color bcol = active ? with_alpha(st.accent, 0.80f) : st.border;
     c.fill_rect(r, rad, bg);
-    c.draw_borders(r, uniform_border(1.0f, bcol, rad));
 
     const RectF ir{r.x + 8.0f, r.y + (r.height - 20.0f) * 0.5f, 20.0f, 20.0f};
     const Color icol = active ? st.accent : st.muted_fg;
@@ -1425,236 +993,309 @@ struct ShellSurfaceContent::Painter {
     add_hit(r, id, std::string(title) + ": " + std::string(state_lbl), active);
   }
 
-  void slider_row(float x, float cy, float w, const std::string &slider_id,
-                  int pct, bool muted, bool is_volume) {
-    const RectF icon_r{x, cy - 11.0f, 22.0f, 22.0f};
-    if (is_volume) {
-      if (is_hover("btn-mute-volume")) {
-        c.fill_rect(icon_r, Radii{4, 4, 4, 4}, with_alpha(st.fg, 0.08f));
-      }
-      icon_volume(icon_r, muted ? st.muted_fg : st.fg, pct, muted);
-      add_hit(icon_r, "btn-mute-volume",
-              muted ? "Unmute audio" : "Mute audio", muted);
+  void board_button(const RailLayout &g, std::size_t i, int number) {
+    const ShellBoard &b = m.boards[i];
+    const RectF r = g.board_rect(i);
+    const std::string id = "board-" + b.id;
+    bar_button(r, id,
+               b.name + " (" + std::to_string(b.window_count) +
+                   (b.window_count == 1 ? " window)" : " windows)"),
+               b.active);
+    // Occupied workspaces read brighter than empty ones; no counters.
+    const Color col = b.active || b.window_count > 0
+                          ? st.fg
+                          : with_alpha(st.muted_fg, 0.6f);
+    if (b.locked) {
+      icon_lock(r.x + (r.width - 8.0f) * 0.5f, r.y + r.height * 0.5f, col);
     } else {
-      icon_sun(icon_r, st.fg);
+      text_centered(r, std::to_string(number), 13.0f, col, b.active ? 700 : 400);
+    }
+    if (b.active) {
+      const RectF mark =
+          g.collapsed
+              ? RectF{r.x + r.width - 2.0f, r.y + 9.0f, 2.0f, r.height - 18.0f}
+              : RectF{r.x + 11.0f, r.y + r.height - 4.0f, r.width - 22.0f, 2.0f};
+      c.fill_rect(mark, {}, st.accent);
+    }
+  }
+
+  void program_row(RectF r, const RailRow &row, float bar) {
+    const ShellAppLauncher *pin = row.pin ? &m.launchers[*row.pin] : nullptr;
+    const ShellDockItem *win = row.window ? &m.dock[*row.window] : nullptr;
+    const std::string app_id = win ? win->app_id : pin->app_id;
+    std::string name = win ? win->title : pin->name;
+    if (name.empty()) {
+      name = !app_id.empty() ? app_id
+                             : (win ? "Window #" + std::to_string(win->surface_id)
+                                    : pin->uri);
     }
 
-    const std::string val_str =
-        (is_volume && muted) ? "Mute" : (std::to_string(pct) + "%");
-    const float val_w = 34.0f;
-    const float track_x = x + 26.0f;
-    const float track_w = std::max(40.0f, w - 26.0f - val_w);
-    const RectF track{track_x, cy - 3.0f, track_w, 6.0f};
-    const Radii tr_rad{3.0f, 3.0f, 3.0f, 3.0f};
-    c.fill_rect(track, tr_rad, st.surface_low_bg);
-    c.draw_borders(track, uniform_border(1.0f, st.border, tr_rad));
+    std::string id;
+    std::string state;
+    if (win) {
+      id = "dock-win-" + std::to_string(win->surface_id);
+      state = win->focused ? " (Active)"
+                           : (win->minimized ? " (Minimized)" : " (Running)");
+    } else if (!pin->uri.empty()) {
+      id = "launch-pin-" + std::to_string(*row.pin);
+    } else {
+      // Running only on another workspace: go there instead of starting again.
+      for (const auto &d : m.dock) {
+        if (d.app_id == pin->app_id) {
+          id = "dock-win-" + std::to_string(d.surface_id);
+          state = " (On another workspace)";
+          break;
+        }
+      }
+      if (id.empty()) id = "launch-" + pin->app_id;
+    }
 
+    const bool focused = win && win->focused;
+    const bool dim = win == nullptr || win->minimized;
+    const float a =
+        is_down(id) ? 0.16f : (focused ? 0.09f : (is_hover(id) ? 0.06f : 0.0f));
+    if (a > 0.0f) c.fill_rect(r, {}, with_alpha(st.fg, a));
+    if (focused) {
+      c.fill_rect(RectF{r.x + r.width - 2.0f, r.y + 8.0f, 2.0f, r.height - 16.0f},
+                  {}, st.accent);
+    }
+
+    const float cy = r.y + r.height * 0.5f;
+    const RectF ir{r.x + (bar - 18.0f) * 0.5f, cy - 9.0f, 18.0f, 18.0f};
+    const Color icol = dim ? with_alpha(st.muted_fg, 0.7f) : st.fg;
+    if (const ImageId ic = load_app_icon(app_id, 18, true); ic != 0) {
+      c.draw_image(ic, ir, Radii{3, 3, 3, 3}, dim ? 0.5f : 1.0f);
+    } else if (pin != nullptr && pin->is_dir) {
+      icon_folder_mini(ir, icol);
+    } else if (pin != nullptr && !pin->uri.empty()) {
+      icon_file_mini(ir, icol);
+    } else {
+      icon_named(ir, "", name, icol, false);
+    }
+    if (!m.rail_collapsed) {
+      text(r.x + bar, cy, name, 12.5f, dim ? st.muted_fg : st.fg,
+           focused ? 500 : 400, r.width - bar - 12.0f);
+    }
+    add_hit(r, id, name + state, focused, m.rail_collapsed);
+
+    if (pin != nullptr && snap != nullptr) {
+      objects::PresentationHitEntry pe;
+      pe.element_id = "dock-pin-" + std::to_string(*row.pin);
+      pe.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+      objects::LivePresentation lp;
+      lp.object_type = "giraffa/dock-pin";
+      lp.object_uri = pin->uri.empty() ? ("app://" + pin->app_id) : pin->uri;
+      lp.label = name;
+      pe.presentation = std::move(lp);
+      snap->entries.push_back(std::move(pe));
+    }
+  }
+
+  void notification(RectF r, const ShellNotification &n) {
+    text(r.x + 2.0f, r.y + 13.0f, n.title, 12.0f, st.fg, 500, r.width - 26.0f);
+    const std::string body =
+        n.body.empty() ? n.time_label : (n.time_label + "  " + n.body);
+    text(r.x + 2.0f, r.y + 30.0f, body, 11.0f, st.muted_fg, 400, r.width - 4.0f);
+    const std::string id = "dismiss-notif-" + std::to_string(n.id);
+    const RectF d{r.x + r.width - 20.0f, r.y + 3.0f, 20.0f, 20.0f};
+    icon_close(d, is_hover(id) ? st.fg : st.muted_fg);
+    add_hit(d, id, "Dismiss notification");
+  }
+
+  /// Focus, Night Light, and (expanded) brightness and the widget catalog.
+  void system_row(const RailLayout &g) {
+    const float bar = g.top;
+    const float y = g.system_top();
+    const RectF fr{g.x, y, bar, bar};
+    const RectF nr = g.collapsed ? RectF{g.x, y + bar, bar, bar}
+                                 : RectF{g.x + bar, y, bar, bar};
+    auto icon_box = [](RectF b) {
+      return RectF{b.x + (b.width - 20.0f) * 0.5f,
+                   b.y + (b.height - 20.0f) * 0.5f, 20.0f, 20.0f};
+    };
+    bar_button(fr, "qs-focus", m.quick.focus_mode ? "Focus: On" : "Focus: Off",
+               m.quick.focus_mode);
+    icon_moon(icon_box(fr), m.quick.focus_mode ? st.accent : st.muted_fg);
+    bar_button(nr, "qs-night-light",
+               m.quick.night_light ? "Night Light: On" : "Night Light: Off",
+               m.quick.night_light);
+    icon_sun(icon_box(nr), m.quick.night_light ? st.accent : st.muted_fg);
+    if (g.collapsed) return;
+
+    float right = g.x + g.width - 12.0f;
+    if (!m.widget_catalog.empty()) {
+      const RectF wr{g.x + g.width - bar, y, bar, bar};
+      bar_button(wr, "btn-toggle-widget-picker", "Add widget",
+                 m.widget_picker_open);
+      text_centered(wr, "+", 15.0f,
+                    m.widget_picker_open ? st.accent : st.muted_fg, 400);
+      right = wr.x - 4.0f;
+    }
+    const float x0 = g.x + 2.0f * bar + 8.0f;
+    const float w = std::max(24.0f, right - x0);
+    const float cy = y + bar * 0.5f;
     const float frac =
-        (is_volume && muted) ? 0.0f : std::clamp(pct / 100.0f, 0.0f, 1.0f);
-    if (frac > 0.01f) {
-      c.fill_rect(RectF{track.x, track.y, track.width * frac, track.height},
-                  tr_rad, st.accent);
-    }
-    const float knob_x = track.x + track.width * frac;
-    const RectF knob{knob_x - 5.5f, cy - 5.5f, 11.0f, 11.0f};
-    c.fill_rect(knob, Radii{5.5f, 5.5f, 5.5f, 5.5f}, st.fg);
-    c.draw_borders(knob, uniform_border(1.2f, st.shell_bg,
-                                        Radii{5.5f, 5.5f, 5.5f, 5.5f}));
-
-    add_hit(RectF{track.x - 4.0f, cy - 11.0f, track.width + 8.0f, 22.0f},
-            slider_id,
-            (is_volume ? "Volume slider (" : "Brightness slider (") + val_str + ")");
-    text(track.x + track.width + 6.0f, cy, val_str, 10.0f, st.muted_fg, 700);
+        std::clamp(static_cast<float>(m.quick.brightness_percent) / 100.0f, 0.0f, 1.0f);
+    const Radii tr{1.5f, 1.5f, 1.5f, 1.5f};
+    c.fill_rect(RectF{x0, cy - 1.5f, w, 3.0f}, tr, st.border);
+    c.fill_rect(RectF{x0, cy - 1.5f, w * frac, 3.0f}, tr, st.accent);
+    c.fill_rect(RectF{x0 + w * frac - 5.0f, cy - 5.0f, 10.0f, 10.0f},
+                Radii{5, 5, 5, 5}, st.fg);
+    add_hit(RectF{x0, cy - 11.0f, w, 22.0f}, "slider-brightness",
+            "Brightness: " + std::to_string(m.quick.brightness_percent) + "%");
   }
 
   void rail(RectF r) {
-    if (m.rail_collapsed) {
-      float y = r.y + 8.0f;
-      for (const auto &rc : m.rail) {
-        if (rc.kind == RailCardKind::Morphed) {
-          const float sw = std::max(18.0f, r.width - 8.0f);
-          const RectF slot{r.x + (r.width - sw) * 0.5f, y, sw, 28.0f};
-          c.fill_rect(slot, Radii{4, 4, 4, 4}, st.surface_low_bg);
-          c.draw_borders(slot, uniform_border(1.0f, st.border, Radii{4, 4, 4, 4}));
-          y += 34.0f;
-        } else {
-          mini_pill(r.x + r.width * 0.5f, y, rc);
-          y += 32.0f;
-        }
+    std::size_t n_widgets = 0;
+    for (const auto &rc : m.rail) {
+      if (rc.kind == RailCardKind::Morphed) ++n_widgets;
+    }
+    const RailLayout g{r.x,     m.top_height,       r.width,         r.y + r.height,
+                       m.rail_collapsed, m.boards.size(), n_widgets};
+
+    // 1) Workspaces. Renaming takes over the line.
+    const ShellBoard *editing = nullptr;
+    for (const auto &b : m.boards) {
+      if (b.editing && !g.collapsed) editing = &b;
+    }
+    if (editing != nullptr) {
+      const RectF er{g.x + 6.0f, g.top + 4.0f, g.width - 12.0f, 28.0f};
+      const Radii rad{6, 6, 6, 6};
+      c.fill_rect(er, rad, st.surface_low_bg);
+      c.draw_borders(er, uniform_border(1.0f, st.accent, rad));
+      text(er.x + 8.0f, er.y + 14.0f, editing->edit_text + "|", 12.5f, st.fg, 400,
+           er.width - 16.0f);
+      add_hit(er, "board-" + editing->id, "Rename " + editing->name, true);
+    } else {
+      int number = 0;
+      for (std::size_t i = 0; i < m.boards.size(); ++i) {
+        if (!m.boards[i].locked) ++number;
+        board_button(g, i, number);
       }
-      // Mini clock indicator at bottom of collapsed rail
-      const auto now = std::chrono::system_clock::now();
-      const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-      std::tm tm{};
-      localtime_r(&tt, &tm);
-      char hh[8], mm[8];
-      std::snprintf(hh, sizeof(hh), "%02d", tm.tm_hour);
-      std::snprintf(mm, sizeof(mm), "%02d", tm.tm_min);
-      const RectF cr{r.x + 4.0f, r.y + r.height - 38.0f, r.width - 8.0f, 30.0f};
-      c.fill_rect(cr, Radii{4, 4, 4, 4}, st.card_bg);
-      c.draw_borders(cr, uniform_border(1.0f, st.border, Radii{4, 4, 4, 4}));
-      text_centered(RectF{cr.x, cr.y + 2.0f, cr.width, 13.0f}, hh, 9.5f, st.fg, 700);
-      text_centered(RectF{cr.x, cr.y + 15.0f, cr.width, 13.0f}, mm, 9.5f, st.muted_fg, 700);
-      return;
+      if (!g.collapsed) {
+        const RectF add{g.x + g.width - g.top, g.top, g.top, RailLayout::kBoardH};
+        bar_button(add, "btn-add-board", "New workspace");
+        text_centered(add, "+", 15.0f, st.muted_fg, 400);
+      }
     }
 
-    const float pad_x = r.x + 10.0f;
-    const float inner_w = r.width - 20.0f;
-    const float footer_reserve = m.widget_catalog.empty() ? 0.0f : 36.0f;
-
+    // 2) Programs
+    const auto rows = rail_rows(m);
+    const std::size_t cap = g.row_capacity();
+    const bool overflow = rows.size() > cap;
+    const std::size_t shown = overflow ? cap - 1 : rows.size();
+    const float list_bottom = g.row_rect(overflow ? cap : shown).y;
     if (snap != nullptr) {
-      objects::PresentationHitEntry re;
-      re.element_id = "rail-drop";
-      re.bounds = objects::BoxF{r.x, r.y, r.width,
-                                std::max(40.0f, r.height - footer_reserve)};
-      re.accepted_drop_types = {"giraffa/widget", "giraffa/app",
-                                "giraffa/rail-widget"};
-      snap->entries.push_back(std::move(re));
+      if (!g.collapsed) {
+        objects::PresentationHitEntry re;
+        re.element_id = "rail-drop";
+        re.bounds = objects::BoxF{r.x, g.list_top(), r.width,
+                                  std::max(40.0f, g.system_top() - g.list_top())};
+        re.accepted_drop_types = {"giraffa/widget", "giraffa/app",
+                                  "giraffa/rail-widget"};
+        snap->entries.push_back(std::move(re));
+      }
+      objects::PresentationHitEntry de;
+      de.element_id = "dock-drop";
+      const float drop_bottom =
+          g.collapsed ? g.system_top()
+                      : std::min(g.content_bottom(),
+                                 list_bottom + RailLayout::kRowStride);
+      de.bounds = objects::BoxF{r.x, g.list_top(), r.width,
+                                std::max(RailLayout::kRowStride,
+                                         drop_bottom - g.list_top())};
+      de.accepted_drop_types = {"giraffa/dock-pin", "giraffa/app",
+                                "giraffa/widget", "giraffa/fs.dir",
+                                "giraffa/fs.file", "giraffa/project.snapshot",
+                                "text/*", "image/*", "application/*"};
+      snap->entries.push_back(std::move(de));
+    }
+    for (std::size_t i = 0; i < shown; ++i) {
+      program_row(g.row_rect(i), rows[i], g.top);
+    }
+    if (overflow) {
+      const RectF more = g.row_rect(shown);
+      bar_button(more, "btn-overview", "Show all windows");
+      text_centered(more, "+" + std::to_string(rows.size() - shown), 12.0f,
+                    st.muted_fg, 400);
     }
 
-    float y = r.y + 10.0f;
+    system_row(g);
+    if (g.collapsed) return;
 
-    // 1) Morphed live client surfaces first (preserves exact slot coords)
+    // 3) Live widgets, anchored to the bottom (RailLayout)
+    std::size_t wi = 0;
     for (const auto &rc : m.rail) {
       if (rc.kind != RailCardKind::Morphed) continue;
-      const float h = card_height(rc);
-      if (y + h > r.y + r.height - footer_reserve) break;
-      rail_card(RectF{pad_x, y, inner_w, h}, rc);
-      y += h + 10.0f;
+      if (g.widget_visible(wi)) rail_card(g.widget_rect(wi), rc);
+      ++wi;
     }
 
-    // 2) Quick Settings: the shell's own working toggles (Focus hides the
-    //    notification badge, Night Light / brightness are screen overlays),
-    //    then tiles published by apps and system providers.
-    const float tile_gap = 6.0f;
-    const float tile_w = (inner_w - tile_gap) * 0.5f;
-    const float tile_h = 44.0f;
-    if (y + tile_h < r.y + r.height - footer_reserve) {
-      quick_tile(RectF{pad_x, y, tile_w, tile_h}, "qs-focus", "Focus",
-                 m.quick.focus_mode ? "Do Not Disturb" : "Off",
-                 m.quick.focus_mode, 2);
-      quick_tile(RectF{pad_x + tile_w + tile_gap, y, tile_w, tile_h},
-                 "qs-night-light", "Night Light",
-                 m.quick.night_light ? "Warm" : "Off",
-                 m.quick.night_light, 3);
-      y += tile_h + tile_gap;
-      // App-published tiles, two per row, while they fit above the footer.
-      constexpr std::size_t kMaxQuickItems = 4;
-      for (std::size_t i = 0; i < m.quick_items.size() && i < kMaxQuickItems; i += 2) {
-        if (y + tile_h >= r.y + r.height - footer_reserve) break;
-        for (std::size_t k = i; k < i + 2 && k < m.quick_items.size(); ++k) {
-          const auto &it = m.quick_items[k];
-          const float tx = pad_x + (k == i ? 0.0f : tile_w + tile_gap);
-          quick_tile(RectF{tx, y, tile_w, tile_h}, it.hit_id, it.label,
-                     it.value.empty() ? (it.active ? "On" : "Off") : it.value,
-                     it.active, -1, it.icon);
+    // 4) Sections stack upwards into whatever space the list leaves free.
+    const float pad_x = g.x + RailLayout::kPad;
+    const float inner_w = g.width - 2.0f * RailLayout::kPad;
+    float y = g.content_bottom();
+    auto take = [&](float h) {
+      if (y - h < list_bottom) return false;
+      y -= h;
+      return true;
+    };
+
+    if (m.widget_picker_open && !m.widget_catalog.empty() &&
+        take(30.0f * static_cast<float>(m.widget_catalog.size()) + 8.0f)) {
+      float iy = y;
+      for (const auto &wc : m.widget_catalog) {
+        const RectF ir{pad_x, iy, inner_w, 28.0f};
+        if (!wc.added) {
+          bar_button(ir, "add-widget-" + wc.app_id, "Add " + wc.name);
         }
-        y += tile_h + tile_gap;
+        text(ir.x + 10.0f, ir.y + 14.0f, wc.name, 12.0f,
+             wc.added ? with_alpha(st.muted_fg, 0.6f) : st.fg, 400,
+             ir.width - 20.0f);
+        iy += 30.0f;
       }
-      y += 10.0f - tile_gap;
     }
 
-    // 3) Brightness (software dimming overlay)
-    if (y + 40.0f < r.y + r.height - footer_reserve) {
-      const RectF sc{pad_x, y, inner_w, 36.0f};
-      card_frame(sc, st.border);
-      slider_row(sc.x + 8.0f, sc.y + 18.0f, sc.width - 16.0f,
-                 "slider-brightness", m.quick.brightness_percent, false, false);
-      y += 46.0f;
+    const std::size_t n_quick = std::min<std::size_t>(m.quick_items.size(), 4);
+    const float tile_w = (inner_w - 6.0f) * 0.5f;
+    for (std::size_t line = (n_quick + 1) / 2; line-- > 0;) {
+      if (!take(50.0f)) break;
+      for (std::size_t k = 2 * line; k < std::min(n_quick, 2 * line + 2); ++k) {
+        const auto &it = m.quick_items[k];
+        quick_tile(RectF{pad_x + (k % 2 == 0 ? 0.0f : tile_w + 6.0f), y, tile_w, 44.0f},
+                   it.hit_id, it.label,
+                   it.value.empty() ? (it.active ? "On" : "Off") : it.value,
+                   it.active, -1, it.icon);
+      }
     }
 
-    // 4) Optional configured shelf/transformer cards
     for (const auto &rc : m.rail) {
       if (rc.kind == RailCardKind::Morphed) continue;
       const float h = card_height(rc);
-      if (y + h > r.y + r.height - footer_reserve) break;
+      if (!take(h + 10.0f)) break;
       rail_card(RectF{pad_x, y, inner_w, h}, rc);
-      y += h + 10.0f;
     }
 
-    // 5) Notification Center with "Clear all"
-    const float max_notif_bottom = r.y + r.height - footer_reserve - 6.0f;
-    if (y + 48.0f <= max_notif_bottom) {
-      text(pad_x + 2.0f, y + 8.0f, "NOTIFICATIONS", 9.5f, st.muted_fg, 700);
-      if (!m.notifications.empty()) {
-        const float cw = text_width("Clear all", 10.0f, 700) + 14.0f;
-        chip(pad_x + inner_w - cw, y + 8.0f, cw, 19.0f,
-             "btn-clear-notifications", "Clear all", st.surface_low_bg, st.fg,
-             true, 700, "Clear all notifications");
+    constexpr float kNotifH = 44.0f;
+    const bool clear = m.notifications.size() > 1;
+    const float room = y - list_bottom - (clear ? 24.0f : 0.0f);
+    const std::size_t n_notif =
+        std::min(m.notifications.size(),
+                 static_cast<std::size_t>(std::max(0.0f, room / kNotifH)));
+    if (n_notif > 0) {
+      y -= static_cast<float>(n_notif) * kNotifH;
+      for (std::size_t i = 0; i < n_notif; ++i) {
+        notification(RectF{pad_x, y + static_cast<float>(i) * kNotifH, inner_w, kNotifH},
+                     m.notifications[i]);
       }
-      y += 22.0f;
-
-      if (m.notifications.empty()) {
-        const RectF empty_r{pad_x, y, inner_w, 44.0f};
-        c.fill_rect(empty_r, Radii{6, 6, 6, 6},
-                    with_alpha(st.surface_low_bg, 0.8f));
-        c.draw_borders(empty_r,
-                       uniform_border(1.0f, st.border, Radii{6, 6, 6, 6}));
-        text_centered(empty_r, "No new notifications", 10.5f, st.muted_fg, 500);
-        y += 50.0f;
-      } else {
-        for (const auto &n : m.notifications) {
-          const float nh = 48.0f;
-          if (y + nh > max_notif_bottom) break;
-          const RectF nr{pad_x, y, inner_w, nh};
-          card_frame(nr, st.border);
-          c.fill_rect(RectF{nr.x, nr.y, 2.5f, nr.height}, Radii{6, 0, 0, 6},
-                      st.accent);
-          float tx = nr.x + 10.0f;
-          if (const ImageId ic = load_app_icon(n.app_id, 14); ic != 0) {
-            c.draw_image(ic, RectF{tx, nr.y + 9.0f, 14.0f, 14.0f},
-                         Radii{2, 2, 2, 2}, 1.0f);
-            tx += 18.0f;
-          }
-          text(tx, nr.y + 15.0f, n.title, 10.5f, st.fg, 700,
-               nr.width - (tx - nr.x) - 54.0f);
-          text(nr.x + nr.width - 50.0f, nr.y + 15.0f, n.time_label, 9.0f,
-               st.muted_fg, 600);
-          text(nr.x + 10.0f, nr.y + 33.0f, n.body, 10.5f, st.muted_fg, 500,
-               nr.width - 28.0f);
-
-          const std::string did = "dismiss-notif-" + std::to_string(n.id);
-          const RectF dr{nr.x + nr.width - 20.0f, nr.y + 6.0f, 16.0f, 16.0f};
-          if (is_hover(did)) c.fill_rect(dr, Radii{3, 3, 3, 3}, st.close_bg);
-          icon_close(dr, is_hover(did) ? st.close_fg : st.muted_fg);
-          add_hit(dr, did, "Dismiss notification");
-          y += nh + 6.0f;
-        }
+      if (clear) {
+        const float cw = text_width("Clear all", 11.0f, 400) + 12.0f;
+        const RectF cr{pad_x + inner_w - cw, y - 22.0f, cw, 20.0f};
+        text_centered(cr, "Clear all", 11.0f,
+                      is_hover("btn-clear-notifications") ? st.fg : st.muted_fg);
+        add_hit(cr, "btn-clear-notifications", "Clear all notifications");
       }
     }
-
-    // 6) Bottom Clock Widget & Optional + Widget Picker
-    float bottom_y = r.y + r.height - 10.0f;
-    if (!m.widget_catalog.empty()) {
-      const float btn_cy = bottom_y - 13.0f;
-      if (m.widget_picker_open) {
-        const float ph =
-            36.0f + 32.0f * static_cast<float>(m.widget_catalog.size());
-        const RectF pr{pad_x, std::max(r.y + 10.0f, btn_cy - 18.0f - ph),
-                       inner_w, ph};
-        card_frame(pr, st.accent);
-        text(pr.x + 10.0f, pr.y + 18.0f, "Add Widget", 12.0f, st.fg, 700);
-        float iy = pr.y + 34.0f;
-        for (const auto &wc : m.widget_catalog) {
-          if (wc.added) {
-            chip(pr.x + 10.0f, iy + 12.0f, pr.width - 20.0f, 26.0f, "",
-                 "✓ " + wc.name, st.surface_low_bg, st.muted_fg, false, 600);
-          } else {
-            const std::string wid = "add-widget-" + wc.app_id;
-            chip(pr.x + 10.0f, iy + 12.0f, pr.width - 20.0f, 26.0f, wid,
-                 "+ " + wc.name, st.surface_low_bg, st.fg, true, 700,
-                 "Add " + wc.name);
-          }
-          iy += 30.0f;
-        }
-      }
-      chip(pad_x, btn_cy, inner_w, 26.0f, "btn-toggle-widget-picker",
-           m.widget_picker_open ? "Close Picker" : "+ Widget",
-           m.widget_picker_open ? st.accent : st.card_bg,
-           m.widget_picker_open ? on_accent() : st.fg, true, 700,
-           "Toggle widget catalog", m.widget_picker_open);
-    }
-
   }
 
   // ---- Topmost Global Search & Launcher Overlay (Ctrl+K) ------------------
@@ -1914,11 +1555,10 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   canvas.clip_rect(stage, stage_r);
   p.stage_body(stage);
   canvas.restore();
-  p.dock(stage);
 
   p.top_bar(m_W);
   p.rail(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height});
-  p.paint_pending_tooltip(m_W);
+  m_Tooltip = std::move(p.active_tooltip); // painted above the windows
 
   canvas.restore();
   m_Hits = m_BaseHits;
@@ -1955,6 +1595,13 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
                    0.0f, 0.85f) *
         0.58f;
     canvas.fill_rect(screen, {}, with_alpha(Color{0, 0, 0, 255}, dim));
+  }
+
+  if (m_Tooltip.has_value() && !m.search_open) {
+    std::vector<Hit> unused;
+    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
+              nullptr, m_Hover, m_Pressed, {}, m_Tooltip};
+    p.paint_pending_tooltip(m_W);
   }
 
   if (m.search_open) {

@@ -911,7 +911,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
   }
   h << "</div><span class=\"g-caption\">"
     << (st.status_note.empty()
-            ? "Drag files to dock to pin · Click twice to open"
+            ? "Drag files to the side panel to pin · Click twice to open"
             : escape_html(st.status_note))
     << "</span></div></div></body></html>";
   return h.str();

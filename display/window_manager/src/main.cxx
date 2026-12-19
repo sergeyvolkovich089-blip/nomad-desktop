@@ -688,7 +688,7 @@ int main(int argc, char **argv) {
                      "giraffa/project.snapshot", "text/*", "application/*"},
                     false, 0},
                 objects::ObjectAction{
-                    "sys.pin-dock", "Pin to Dock", {}, {},
+                    "sys.pin-dock", "Pin to Panel", {}, {},
                     {"giraffa/app", "giraffa/widget", "giraffa/fs.file",
                      "giraffa/fs.dir", "text/*", "image/*"},
                     false, 0},
@@ -703,6 +703,10 @@ int main(int argc, char **argv) {
         auto shell_surface = std::make_shared<raster::ShellSurfaceContent>(
             engine.fonts(), &engine.scene().shared_resources());
         shell.attach(shell_surface);
+        // Search, Night Light, brightness and tooltips go above the windows.
+        wm.set_topmost_overlay([shell_surface](raster::ICanvas2D &canvas) {
+          shell_surface->paint_topmost_overlay(canvas);
+        });
         engine.register_native_surface(
             kDesktopSurfaceId,
             raster::RectF{0.0f, 0.0f,
@@ -1368,7 +1372,7 @@ int main(int argc, char **argv) {
 
                     if (tgt_id == "dock-drop" && !dropped_uri.empty()) {
                       const std::size_t insert_idx =
-                          session.compute_dock_insert_index(drop_x);
+                          session.compute_pin_insert_index(drop_y);
                       bool changed = false;
                       if (obj_type == "giraffa/dock-pin") {
                         if (const auto from =

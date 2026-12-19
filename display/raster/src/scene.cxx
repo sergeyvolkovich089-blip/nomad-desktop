@@ -1362,15 +1362,15 @@ void CompositorScene::update_drag(float x, float y) {
       target_label = target->presentation->label;
     } else if (target->element_id == "dock-drop") {
       target_label = (m_ActiveDrag->object.object_type == "giraffa/dock-pin")
-                         ? "Reorder Dock"
-                         : "Pin to Dock";
+                         ? "Reorder"
+                         : "Pin to Panel";
     } else if (target->element_id == "rail-drop") {
       target_label = (m_ActiveDrag->object.object_type == "giraffa/rail-widget")
                          ? "Reorder Widget"
                          : "Widget Rail";
     } else if (target->element_id == "stage-wallpaper") {
       if (m_ActiveDrag->object.object_type == "giraffa/dock-pin") {
-        target_label = "Unpin from Dock";
+        target_label = "Unpin";
       } else if (m_ActiveDrag->object.object_type == "giraffa/rail-widget") {
         target_label = "Pin to Desktop";
       } else {

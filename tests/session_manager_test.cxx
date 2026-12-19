@@ -78,6 +78,11 @@ void test_initial_state_and_boards() {
   assert(std::holds_alternative<wm::SessionActionSwitchBoard>(acts[0]));
   assert(sm.active_board_index() == 1);
 
+  // The collapsed panel has no room for the edit field: no renaming there.
+  (void)sm.handle_shell_click("board-ws2");
+  assert(!sm.is_renaming_workspace());
+  (void)sm.handle_shell_click("btn-toggle-rail");
+
   // Clicking the already-active workspace starts inline renaming
   auto rename_start = sm.handle_shell_click("board-ws2");
   assert(rename_start.empty());
@@ -187,15 +192,16 @@ void test_morph_widget_rail_modes_and_theme_cycle() {
          model->rail[0].kind == raster::RailCardKind::Morphed &&
          model->rail[0].live_body_height > 0.0f);
 
-  // Collapse rail -> keeps live HTML surface visible in compact miniature slot & notifies Mini mode
+  // Collapse rail -> hides the live surface without resizing it & notifies Mini mode
   auto collapse_acts = sm.handle_shell_click("btn-toggle-rail");
   assert(sm.rail_collapsed());
   bool got_mini_dock = false;
   bool got_mini = false;
   for (const auto &a : collapse_acts) {
     if (const auto *dk = std::get_if<wm::SessionActionDockWidget>(&a)) {
-      if (dk->surface_id == 7 && dk->visible && dk->slot_rect.width <= 40.0f &&
-          dk->slot_rect.height == 28.0f) {
+      if (dk->surface_id == 7 && !dk->visible &&
+          dk->slot_rect.width == slot0.width &&
+          dk->slot_rect.height == slot0.height) {
         got_mini_dock = true;
       }
     }
@@ -497,6 +503,53 @@ void test_dock_pinning_reordering_and_widget_drag() {
   assert(pin_act != nullptr && pin_act->surface_id == 102);
   assert(pin_act->board_rect.x >= 12.0f && pin_act->board_rect.y >= 52.0f);
   assert(sm.build_shell_model()->rail.size() == 1);
+}
+
+void test_panel_programs_follow_the_workspace() {
+  auto sm = make_test_session();
+  sm.set_launchers({raster::ShellAppLauncher{"giraffa-filer", "Filer"},
+                    raster::ShellAppLauncher{"giraffa-build", "Build"}});
+  (void)sm.on_window_created(10, "Filer", "giraffa-filer");
+  (void)sm.on_window_created(11, "Notes", "giraffa-demo-editor");
+
+  // Pins keep their place; windows of unpinned apps follow.
+  auto m = sm.build_shell_model();
+  auto rows = raster::rail_rows(*m);
+  CHECK_W(rows.size() == 3);
+  CHECK_W(rows[0].pin == 0u && rows[0].window == 0u);
+  CHECK_W(rows[1].pin == 1u && !rows[1].window);
+  CHECK_W(!rows[2].pin && rows[2].window == 1u);
+
+  // A drop lands at the pin position under the pointer.
+  const auto g = sm.rail_layout();
+  CHECK_W(sm.compute_pin_insert_index(g.row_rect(0).y) == 0);
+  CHECK_W(sm.compute_pin_insert_index(g.row_rect(1).y) == 1);
+  CHECK_W(sm.compute_pin_insert_index(g.row_rect(6).y) == 2);
+
+  // On another workspace only the pins remain.
+  (void)sm.handle_shell_click("board-ws2");
+  m = sm.build_shell_model();
+  rows = raster::rail_rows(*m);
+  CHECK_W(rows.size() == 2 && !rows[0].window && !rows[1].window);
+
+  // Clicking a window that lives elsewhere goes to its workspace, even when it
+  // was the focused one there (it must not minimize).
+  const auto acts = sm.handle_shell_click("dock-win-11");
+  CHECK_W(acts.size() == 1 &&
+          std::holds_alternative<wm::SessionActionFocusWindow>(acts[0]));
+  CHECK_W(sm.active_board_index() == 0);
+
+  // Widgets hang off the bottom edge and give way to the program list.
+  (void)sm.on_window_created(20, "Clock", "giraffa-widget-clock", true);
+  (void)sm.on_window_created(21, "Sysmon", "giraffa-widget-sysmon", true);
+  const auto e = sm.rail_layout();
+  CHECK_W(!e.collapsed && e.widgets == 2);
+  CHECK_W(e.widget_rect(1).y + e.widget_rect(1).height <= e.system_top());
+  CHECK_W(e.widget_rect(0).y + e.widget_rect(0).height <= e.widget_rect(1).y);
+  auto low = e;
+  low.bottom = 480.0f;
+  CHECK_W(!low.widget_visible(0) && low.widget_visible(1));
+  CHECK_W(low.row_capacity() >= raster::RailLayout::kMinRows);
 }
 
 void test_pluggable_wallpaper_backend_and_config() {
@@ -1233,6 +1286,7 @@ int main() {
   test_apply_wm_action_and_malformed_ids();
   test_system_board_actions_and_flow_transformers();
   test_dock_pinning_reordering_and_widget_drag();
+  test_panel_programs_follow_the_workspace();
   test_pluggable_wallpaper_backend_and_config();
   test_left_buttons_and_pluggable_tab_grouping();
   test_action_registry_downscaler_and_datatypes();

@@ -5,6 +5,7 @@
 #include <giraffa/input/events.hxx>
 #include <giraffa/protocol/common_generated.h>
 #include <giraffa/raster/canvas.hxx>
+#include <giraffa/raster/rail_layout.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 #include <giraffa/raster/window_theme.hxx>
 #include <giraffa/vfs/launch_memory.hxx>
@@ -348,8 +349,8 @@ public:
   launchers() const noexcept {
     return m_Launchers;
   }
-  /// Pins (or moves, if already pinned) a launcher onto the bottom dock.
-  /// Returns true if the dock launcher list changed.
+  /// Pins (or moves, if already pinned) a launcher in the side panel.
+  /// Returns true if the launcher list changed.
   bool pin_launcher(raster::ShellAppLauncher item,
                     std::optional<std::size_t> insert_index = std::nullopt);
   bool unpin_launcher(std::size_t index);
@@ -357,8 +358,8 @@ public:
   bool move_launcher(std::size_t from, std::size_t to);
   [[nodiscard]] std::optional<std::size_t>
   find_launcher_by_ref(std::string_view ref) const noexcept;
-  [[nodiscard]] std::size_t
-  compute_dock_insert_index(float local_x) const noexcept;
+  /// Pin position for a drop at `local_y` (desktop surface coordinates).
+  [[nodiscard]] std::size_t compute_pin_insert_index(float local_y) const;
 
   /// Reorders a docked morphed/native widget inside the right `┐`-panel rail.
   std::vector<SessionAction> reorder_morphed_widget(raster::SurfaceId sid,
@@ -368,6 +369,11 @@ public:
                                            float y);
   [[nodiscard]] std::size_t
   compute_rail_insert_index(float local_y) const noexcept;
+
+  /// Geometry of the panel as it is now (`expanded_rail_layout`: as it would
+  /// be when open, which is where widget slots live).
+  [[nodiscard]] raster::RailLayout rail_layout() const noexcept;
+  [[nodiscard]] raster::RailLayout expanded_rail_layout() const noexcept;
   void set_widget_catalog(std::vector<raster::ShellWidgetCatalogItem> catalog) {
     m_WidgetCatalog = std::move(catalog);
   }
