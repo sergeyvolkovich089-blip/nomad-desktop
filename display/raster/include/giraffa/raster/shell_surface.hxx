@@ -6,6 +6,7 @@
 #include <giraffa/raster/resource_store.hxx>
 #include <giraffa/raster/surface_content.hxx>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,8 +27,13 @@ struct ShellStyle {
   Color min_bg, min_fg, max_bg, max_fg, close_bg, close_fg;
   float inner_radius = 24.0f;
   float header_height = 30.0f;
-  bool aqua_buttons = false;
+  bool aqua_buttons = false; // coloured dots at the window's corner
+  bool flat_dots = false;    // ... without the shine
   bool glossy_chrome = false;
+  /// Themes with a [glass] section (see Glass).
+  bool glass = false;
+  Color glass_shell, glass_sheet, glass_pop;
+  std::array<Color, 4> wall{};
 
   [[nodiscard]] static ShellStyle from_tokens(const config::ThemeTokens &t);
 };

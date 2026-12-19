@@ -264,7 +264,7 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
   } else {
     const float th = static_cast<float>(theme.titlebar_height);
     m_Titlebar = RectF{bw, bw, m_W - 2 * bw, th};
-    const bool aqua = (theme.tokens.buttons_style == "aqua");
+    const bool aqua = (theme.tokens.buttons_style != "flat");
     const float btn_w = aqua ? 21.0f : (th + 4.0f);
     const float btn_pad = aqua ? 7.0f : 0.0f;
     const float cy = bw + th * 0.5f;
@@ -423,7 +423,7 @@ std::string WindowChrome::widget_text(std::string_view widget_id) const {
   return {};
 }
 
-void WindowChrome::paint(ICanvas2D &c) const {
+void WindowChrome::paint(ICanvas2D &c, std::optional<RectF> screen) const {
   const auto &tk = m_Theme.tokens;
   const ShellStyle st = ShellStyle::from_tokens(tk);
   const config::AppHeaderColors &ac = m_State.color_override.has_value()
@@ -448,7 +448,21 @@ void WindowChrome::paint(ICanvas2D &c) const {
         frame, rr(R), 0, focus ? 6.0f : 3.0f, focus ? 20.0f : 10.0f, 0,
         Color{0, 0, 0, static_cast<std::uint8_t>(focus ? 92 : 48)}, false});
   }
-  c.fill_rect(frame, rr(R), st.card_bg);
+  const Glass *glass = m_SharedResources != nullptr && st.glass &&
+                               m_SharedResources->glass().active()
+                           ? &m_SharedResources->glass()
+                           : nullptr;
+  if (glass != nullptr) {
+    // Header and sheet side by side, not one over the other.
+    const bool side = m_Theme.layout == ChromeLayoutKind::SideBar;
+    const float edge = side ? m_Titlebar.x + m_Titlebar.width : m_Titlebar.y + m_Titlebar.height;
+    const RectF head = side ? RectF{0, 0, edge, m_H} : RectF{0, 0, m_W, edge};
+    const RectF sheet = side ? RectF{edge, 0, m_W - edge, m_H} : RectF{0, edge, m_W, m_H - edge};
+    glass->pane(c, head, side ? Radii{R, 0, 0, R} : Radii{R, R, 0, 0}, GlassTint::Shell, screen);
+    glass->pane(c, sheet, side ? Radii{0, R, R, 0} : Radii{0, 0, R, R}, GlassTint::Sheet, screen);
+  } else {
+    c.fill_rect(frame, rr(R), st.card_bg);
+  }
 
   auto draw_line = [&](float x0, float y0, float x1, float y1, float w, Color col) {
     const float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
@@ -474,7 +488,7 @@ void WindowChrome::paint(ICanvas2D &c) const {
 
   const bool btns_left =
       (m_Theme.buttons_position == WindowButtonsPosition::Left);
-  const bool aqua_btns = (tk.buttons_style == "aqua");
+  const bool aqua_btns = st.aqua_buttons;
   auto buttons = [&](float y, float h, bool sidebar_mode) {
     if (aqua_btns) {
       const bool any_hov = (m_HoverId == "wm-btn-close" ||
@@ -488,6 +502,10 @@ void WindowChrome::paint(ICanvas2D &c) const {
         const float rad = d * 0.5f;
         const RectF gr{r.x + (r.width - d) * 0.5f, r.y + (r.height - d) * 0.5f, d, d};
         Color col = (focus || any_hov) ? base : Color{0xC4, 0xCB, 0xD4, 255};
+        if (st.flat_dots) {
+          if (!focus && !any_hov) col = alpha(st.fg, 0.3f);
+          c.fill_rect(gr, rr(rad), down ? mix(col, Color{0, 0, 0, 255}, 0.22f) : col);
+        }
         if (down) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
         else if (hov) col = mix(col, Color{255, 255, 255, 255}, 0.10f);
         LinearGradient g;
@@ -497,10 +515,12 @@ void WindowChrome::paint(ICanvas2D &c) const {
             {0.48f, col},
             {1.00f, mix(col, Color{255, 255, 255, 255}, 0.24f)},
         };
-        c.fill_linear_gradient(gr, rr(rad), g);
-        c.draw_borders(gr, uniform_border(1.0f, mix(col, Color{0, 0, 0, 255}, 0.28f), rr(rad)));
-        c.fill_rect(RectF{gr.x + 2.5f, gr.y + 1.4f, d - 5.0f, 3.6f}, rr(1.8f),
-                    alpha(Color{255, 255, 255, 255}, 0.70f));
+        if (!st.flat_dots) {
+          c.fill_linear_gradient(gr, rr(rad), g);
+          c.draw_borders(gr, uniform_border(1.0f, mix(col, Color{0, 0, 0, 255}, 0.28f), rr(rad)));
+          c.fill_rect(RectF{gr.x + 2.5f, gr.y + 1.4f, d - 5.0f, 3.6f}, rr(1.8f),
+                      alpha(Color{255, 255, 255, 255}, 0.70f));
+        }
         if (any_hov) {
           const float cx = gr.x + rad, cy = gr.y + rad, gd = 2.6f;
           if (kind == 0) { // close
@@ -638,7 +658,7 @@ void WindowChrome::paint(ICanvas2D &c) const {
   if (m_Theme.layout == ChromeLayoutKind::SideBar) {
     c.save();
     c.clip_rect(frame, rr(R));
-    c.fill_rect(m_Titlebar, {}, bar_bg);
+    if (glass == nullptr) c.fill_rect(m_Titlebar, {}, bar_bg);
     c.fill_rect(RectF{m_Titlebar.x, m_Titlebar.y, 3.0f, m_Titlebar.height}, {},
                 show_accent ? tab_accent : alpha(tab_accent, 0.35f));
     c.fill_rect(RectF{m_Titlebar.x + m_Titlebar.width - 1.0f, m_Titlebar.y,
@@ -656,7 +676,7 @@ void WindowChrome::paint(ICanvas2D &c) const {
     c.clip_rect(m_Titlebar, Radii{top_r, top_r, 0, 0});
 
     // Calm neutral titlebar across the full width (+ optional Aqua glossy gradient).
-    c.fill_rect(m_Titlebar, Radii{top_r, top_r, 0, 0}, bar_bg);
+    if (glass == nullptr) c.fill_rect(m_Titlebar, Radii{top_r, top_r, 0, 0}, bar_bg);
     auto paint_gloss = [&](RectF r, Radii rad, float strength) {
       if (!tk.glossy_chrome || r.empty()) return;
       LinearGradient g;
@@ -685,7 +705,11 @@ void WindowChrome::paint(ICanvas2D &c) const {
       const bool corner = !btns_left && i == 0;
       const Radii rad = corner ? Radii{top_r, 0, 0, 0} : Radii{};
       const RectF r{tb.rect.x, m_Titlebar.y, tb.rect.width, th};
-      if (is_active) {
+      if (glass != nullptr) {
+        // The active tab is of the same glass as the sheet it opens on.
+        if (is_active) glass->pane(c, r, rad, GlassTint::Sheet, screen);
+        else if (is_hov) c.fill_rect(r, rad, alpha(st.fg, 0.12f));
+      } else if (is_active) {
         c.fill_rect(r, rad, st.card_bg);
         c.fill_rect(RectF{r.x, r.y, r.width, 2.0f}, {},
                     show_accent ? t_acc : alpha(t_acc, 0.4f));
@@ -724,7 +748,7 @@ void WindowChrome::paint(ICanvas2D &c) const {
                RectF{m_Titlebar.x, y, act.x - m_Titlebar.x, 1.0f},
                RectF{act.x + act.width, y, end - act.x - act.width, 1.0f}};
          }()) {
-      if (!part.empty()) c.fill_rect(part, {}, st.border);
+      if (!part.empty() && glass == nullptr) c.fill_rect(part, {}, st.border);
     }
     c.restore();
   }
@@ -736,6 +760,7 @@ void WindowChrome::paint_border(ICanvas2D &c) const {
   }
   const auto &tk = m_Theme.tokens;
   const ShellStyle st = ShellStyle::from_tokens(tk);
+  if (st.glass) return; // the shadow alone sets the window off
   const float R = m_Theme.frame_radius;
   const RectF frame{0, 0, m_W, m_H};
   if (m_State.focused) {

@@ -2,6 +2,7 @@
 
 #include <giraffa/protocol/document_mode_generated.h>
 #include <giraffa/raster/canvas.hxx>
+#include <giraffa/raster/glass.hxx>
 
 #include <cstdint>
 #include <functional>
@@ -66,6 +67,10 @@ public:
   /// at most once per URI on the calling (WM / raster) thread.
   void set_uri_loader(UriLoader loader);
 
+  /// The wallpaper as glass shows it; the shell keeps it up to date.
+  [[nodiscard]] Glass &glass() noexcept { return m_Glass; }
+  [[nodiscard]] const Glass &glass() const noexcept { return m_Glass; }
+
   /// Resolves a relative `uri` against `base_uri`.
   [[nodiscard]] static std::string resolve_uri(std::string_view uri,
                                                std::string_view base_uri);
@@ -82,6 +87,7 @@ private:
     std::string last_svg_css;
   };
 
+  Glass m_Glass;
   UriLoader m_UriLoader;
   std::unordered_map<std::string, bool> m_LoaderMisses;
   std::unordered_map<std::string, std::string> m_Stylesheets;

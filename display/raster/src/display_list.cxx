@@ -47,7 +47,12 @@ void DisplayList::replay_commands(ICanvas2D &target) const {
           } else if constexpr (std::is_same_v<T, CmdDrawText>) {
             target.draw_text(c.params);
           } else if constexpr (std::is_same_v<T, CmdDrawImage>) {
-            target.draw_image(c.image_id, c.dst_rect, c.clip_radius, c.opacity);
+            if (c.image_rect.empty()) {
+              target.draw_image(c.image_id, c.dst_rect, c.clip_radius, c.opacity);
+            } else {
+              target.draw_image_region(c.image_id, c.image_rect, c.dst_rect,
+                                       c.clip_radius);
+            }
           } else if constexpr (std::is_same_v<T, CmdDrawScrollbar>) {
             target.draw_scrollbar(c.track_rect, c.thumb_rect, c.track_color,
                                   c.thumb_color, c.thin);
@@ -120,7 +125,12 @@ void DisplayList::draw_text(const TextDrawParams &params) {
 
 void DisplayList::draw_image(ImageId image_id, RectF dst_rect,
                              Radii clip_radius, float opacity) {
-  m_Commands.emplace_back(CmdDrawImage{image_id, dst_rect, clip_radius, opacity});
+  m_Commands.emplace_back(CmdDrawImage{image_id, dst_rect, clip_radius, opacity, {}});
+}
+
+void DisplayList::draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
+                                    Radii radii) {
+  m_Commands.emplace_back(CmdDrawImage{image_id, dst, radii, 1.0f, image_rect});
 }
 
 void DisplayList::upload_image(ImageId image_id, const ImageBitmap &bitmap) {

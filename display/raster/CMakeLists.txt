@@ -5,6 +5,7 @@ giraffa_add_module(raster
         src/font_engine.cxx
         src/resource_store.cxx
         src/image_decoder.cxx
+        src/glass.cxx
         src/document_surface.cxx
         src/surface_content.cxx
         src/window_theme.cxx

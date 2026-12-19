@@ -1482,7 +1482,8 @@ void CompositorScene::cancel_active_grab() noexcept {
 // Compositing
 // ============================================================================
 
-void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas) {
+void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas,
+                                   std::optional<RectF> screen) {
   auto *w = find_window(id);
   if (w == nullptr || w->geometry.empty()) {
     return;
@@ -1493,8 +1494,17 @@ void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas) {
   canvas.concat_transform(
       Transform2D{1.0f, 0.0f, 0.0f, 1.0f, w->geometry.x, w->geometry.y});
 
+  const Glass &glass = m_SharedResources.glass();
+  if (glass.active()) {
+    RectF s = screen.value_or(glass.screen());
+    s.x -= w->geometry.x;
+    s.y -= w->geometry.y;
+    screen = s;
+  }
   if (w->chrome) {
-    w->chrome->paint(canvas);
+    w->chrome->paint(canvas, screen);
+  } else if (glass.active() && w->content && w->content->kind() == ContentKind::Document) {
+    glass.pane(canvas, w->content_rect_local(), {}, GlassTint::Sheet, screen);
   }
 
   if (w->content) {
@@ -1560,11 +1570,14 @@ void CompositorScene::paint_context_menu(ICanvas2D &canvas,
   const RectF mr{mx, my, kMenuW, menu_h};
   const Radii rad{7.0f, 7.0f, 7.0f, 7.0f};
   canvas.draw_box_shadow(BoxShadow{mr, rad, 0, 6, 18, 0, Color{0, 0, 0, 110}, false});
-  canvas.fill_rect(mr, rad, st.card_bg);
+  const Glass &glass = m_SharedResources.glass();
+  fill_surface(canvas, glass, mr, rad, GlassTint::Pop, st.card_bg);
 
   // Header showing object label + type
-  canvas.fill_rect(RectF{mx, my, kMenuW, kHdrH}, Radii{7.0f, 7.0f, 0, 0},
-                   st.surface_low_bg);
+  if (!glass.active()) {
+    canvas.fill_rect(RectF{mx, my, kMenuW, kHdrH}, Radii{7.0f, 7.0f, 0, 0},
+                     st.surface_low_bg);
+  }
   canvas.fill_rect(RectF{mx, my + kHdrH - 1.0f, kMenuW, 1.0f}, {}, st.border);
   std::string hdr = m_ContextMenu.object.label.empty()
                         ? m_ContextMenu.object.object_type
@@ -1593,7 +1606,7 @@ void CompositorScene::paint_context_menu(ICanvas2D &canvas,
     }
     TextDrawParams tp;
     tp.font_size = 11.5f;
-    tp.color = hov ? Color{255, 255, 255, 255}
+    tp.color = hov ? (glass.active() ? st.shell_bg : Color{255, 255, 255, 255})
                    : (it.action.destructive ? st.close_bg : st.fg);
     tp.text = it.action.label;
     tp.bounds = RectF{ir.x + 8.0f, ir.y + 4.0f, ir.width - 16.0f, 18.0f};

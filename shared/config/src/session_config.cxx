@@ -63,10 +63,19 @@ ThemeTokens ThemeTokens::from_document(const ConfigDocument &doc) {
   t.window_radius = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
       doc.get_int_or("metrics", "window_radius", 12), 0, 24));
   t.buttons_style = doc.get_string_or("style", "buttons_style", "flat");
-  if (t.buttons_style != "flat" && t.buttons_style != "aqua") {
+  if (t.buttons_style != "flat" && t.buttons_style != "aqua" &&
+      t.buttons_style != "dots") {
     t.buttons_style = "flat";
   }
   t.glossy_chrome = doc.get_bool_or("style", "glossy_chrome", false);
+
+  t.glass_shell = doc.get_string_or("glass", "shell", "");
+  t.glass_sheet = doc.get_string_or("glass", "sheet", t.glass_shell);
+  t.glass_pop = doc.get_string_or("glass", "pop", t.glass_sheet);
+  for (std::size_t i = 0; i < t.glass_wall.size(); ++i) {
+    t.glass_wall[i] =
+        doc.get_string_or("glass", "wall" + std::to_string(i + 1), t.canvas_bg);
+  }
 
   t.default_app_colors = parse_app_colors(doc, "app.default", {});
   for (const auto &sec : doc.sections()) {

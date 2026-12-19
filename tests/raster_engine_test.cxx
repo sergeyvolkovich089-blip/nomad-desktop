@@ -655,11 +655,112 @@ void test_native_shell_surface() {
 
 } // namespace
 
+raster::Color blend(raster::Color back, raster::Color top) {
+  auto m = [&](std::uint8_t b, std::uint8_t t) {
+    return static_cast<std::uint8_t>(b + (t - b) * (top.a / 255.0f));
+  };
+  return {m(back.r, top.r), m(back.g, top.g), m(back.b, top.b), 255};
+}
+
+void test_glass_themes() {
+  std::cout << "Glass themes: readable on any wallpaper, opaque themes untouched...\n";
+  const std::string themes = std::string(GIRAFFA_PROJECT_ROOT) + "/themes";
+  auto flat = [](raster::Color c) {
+    raster::ImageBitmap b;
+    b.width = 64;
+    b.height = 36;
+    for (int i = 0; i < 64 * 36; ++i) b.rgba.insert(b.rgba.end(), {c.r, c.g, c.b, 255});
+    return b;
+  };
+  raster::ImageBitmap mixed = flat({250, 250, 250, 255});
+  for (std::size_t i = 0; i < mixed.rgba.size() / 2; ++i) {
+    if (i % 4 != 3) mixed.rgba[i] = 8; // upper half nearly black
+  }
+  const raster::ImageBitmap walls[] = {flat({20, 26, 38, 255}), flat({245, 240, 230, 255}),
+                                       flat({200, 30, 40, 255}), mixed};
+
+  for (const auto &name : config::ThemePack::list_available_themes(themes)) {
+    config::ThemePack pack;
+    CHECK(config::ThemePack::load(themes, name, pack));
+    const auto st = raster::ShellStyle::from_tokens(pack.tokens);
+    CHECK(st.glass == name.starts_with("lens-"));
+    raster::Glass glass;
+    auto readable = [&] {
+      const auto &b = glass.backdrop();
+      for (std::size_t i = 0; i + 3 < b.rgba.size(); i += 4) {
+        const raster::Color px{b.rgba[i], b.rgba[i + 1], b.rgba[i + 2], 255};
+        for (const auto t : {raster::GlassTint::Shell, raster::GlassTint::Sheet,
+                             raster::GlassTint::Pop}) {
+          const auto bg = blend(px, glass.tint(t));
+          if (raster::contrast_ratio(st.fg, bg) < 4.5f ||
+              raster::contrast_ratio(st.muted_fg, bg) < 4.5f) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    glass.prepare(st, 1280, 720, nullptr, 0, {});
+    CHECK(glass.active() == st.glass);
+    if (st.glass) {
+      CHECK(readable());
+      const auto made = glass.backdrop().generation;
+      glass.prepare(st, 1280, 720, nullptr, 0, {});
+      CHECK(glass.backdrop().generation == made); // not made anew every frame
+      raster::ImageId id = 7;
+      for (const auto &w : walls) {
+        glass.prepare(st, 1280, 720, &w, ++id, raster::RectF{0, 0, 1280, 720});
+        CHECK(readable());
+      }
+    }
+
+    // The whole desk: shell, a window, its document.
+    raster::CompositorScene scene;
+    CHECK(scene.fonts().register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+    scene.fonts().set_default_family("Roboto");
+    scene.set_window_theme(raster::WindowTheme::from_theme_pack(pack));
+    auto shell = std::make_shared<raster::ShellSurfaceContent>(scene.fonts(),
+                                                              &scene.shared_resources());
+    auto model = std::make_shared<raster::ShellModel>();
+    model->style = st;
+    model->rail_collapsed = true;
+    model->rail_width = model->top_height;
+    shell->set_viewport(1280, 720, 1.0f);
+    shell->set_model(model);
+    auto doc = std::make_shared<raster::DocumentSurfaceContent>(scene.fonts(),
+                                                               &scene.shared_resources());
+    raster::WindowCreateParams wp;
+    wp.id = 1;
+    wp.title = "Doc";
+    wp.app_id = "x";
+    wp.geometry = raster::RectF{100, 120, 400, 300};
+    CHECK(scene.create_window(wp, doc) != nullptr);
+    doc->document().load_document("<div class=\"g-app\">Text</div>");
+    raster::DisplayList dl;
+    shell->paint(dl, raster::RectF{0, 0, 1280, 720});
+    const std::size_t shell_end = dl.command_count();
+    scene.paint_window(1, dl);
+    int cuts = 0;
+    for (std::size_t i = 0; i < dl.commands().size(); ++i) {
+      const auto *img = std::get_if<raster::CmdDrawImage>(&dl.commands()[i]);
+      if (img == nullptr || img->image_rect.empty()) continue;
+      ++cuts;
+      if (i < shell_end) continue;
+      // In place: the cut lines up with the wallpaper of the whole screen.
+      CHECK(img->image_rect.x == -100.0f && img->image_rect.y == -120.0f);
+      CHECK(img->image_rect.width == 1280.0f && img->image_rect.height == 720.0f);
+    }
+    CHECK(st.glass ? cuts >= 4 : cuts == 0);
+  }
+  std::cout << "   [PASS]\n";
+}
+
 int main() {
   test_font_engine_harfbuzz();
   test_document_surface_html_css_svg();
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
+  test_glass_themes();
   std::cout << "All rasterizer tests passed.\n";
   return 0;
 }

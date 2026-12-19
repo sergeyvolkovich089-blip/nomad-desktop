@@ -435,6 +435,20 @@ void NanoVGCanvas::draw_image(ImageId image_id, RectF dst_rect,
   nvgFill(m_Ctx);
 }
 
+void NanoVGCanvas::draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
+                                     Radii radii) {
+  const auto it = m_Images.find(image_id);
+  if (m_Ctx == nullptr || dst.empty() || image_rect.empty() || it == m_Images.end() ||
+      it->second.nvg_handle == 0) {
+    return;
+  }
+  nvgBeginPath(m_Ctx);
+  add_rounded_rect_path(dst, radii);
+  nvgFillPaint(m_Ctx, nvgImagePattern(m_Ctx, image_rect.x, image_rect.y, image_rect.width,
+                                      image_rect.height, 0.0f, it->second.nvg_handle, 1.0f));
+  nvgFill(m_Ctx);
+}
+
 void NanoVGCanvas::draw_scrollbar(RectF track_rect, RectF thumb_rect,
                                   Color track_color, Color thumb_color,
                                   bool thin) {

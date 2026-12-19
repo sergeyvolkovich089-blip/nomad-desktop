@@ -192,6 +192,16 @@ public:
   virtual void draw_image(ImageId image_id, RectF dst_rect,
                           Radii clip_radius = {}, float opacity = 1.0f) = 0;
 
+  /// Draws the part of an image that falls into `dst`, the whole image being
+  /// laid over `image_rect`.
+  virtual void draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
+                                 Radii radii = {}) {
+    save();
+    clip_rect(dst, radii);
+    draw_image(image_id, image_rect);
+    restore();
+  }
+
   /// Uploads or updates an RGBA8888 image backing `image_id` in the backend.
   virtual void upload_image(ImageId image_id, const ImageBitmap &bitmap) = 0;
   virtual void release_image(ImageId image_id) = 0;

@@ -126,6 +126,13 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
   const Color danger_text = is_dark ? Color{0xE5, 0x8B, 0x90, 255}
                                     : Color{0x9E, 0x2A, 0x30, 255};
 
+  // Glass: the window's sheet is painted below the document, which only lays
+  // faint layers of its ink on it.
+  const bool glass = !tk.glass_shell.empty();
+  auto layer = [&](Color solid, Color ink, float a) {
+    return glass ? to_rgba(ink, a) : to_hex(solid);
+  };
+
   const int r_win = static_cast<int>(tk.window_radius);
   const int r_card = std::max(2, r_win - 1);
   const int r_ctrl = std::max(2, r_win - 2);
@@ -135,13 +142,13 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
   app_tok << ":root {\n"
           << "  --giraffa-shell: " << to_hex(shell) << ";\n"
           << "  --giraffa-bg: " << to_hex(canvas) << ";\n"
-          << "  --giraffa-surface-low: " << to_hex(surface_low) << ";\n"
-          << "  --giraffa-surface: " << to_hex(surface) << ";\n"
-          << "  --giraffa-surface-elevated: " << to_hex(elevated) << ";\n"
-          << "  --giraffa-surface-hover: " << to_hex(surface_hover) << ";\n"
-          << "  --giraffa-surface-active: " << to_hex(surface_active) << ";\n"
-          << "  --giraffa-border: " << to_hex(border) << ";\n"
-          << "  --giraffa-border-strong: " << to_hex(border_strong) << ";\n"
+          << "  --giraffa-surface-low: " << layer(surface_low, fg, 0.04f) << ";\n"
+          << "  --giraffa-surface: " << layer(surface, fg, 0.0f) << ";\n"
+          << "  --giraffa-surface-elevated: " << layer(elevated, fg, 0.06f) << ";\n"
+          << "  --giraffa-surface-hover: " << layer(surface_hover, fg, 0.12f) << ";\n"
+          << "  --giraffa-surface-active: " << layer(surface_active, fg, 0.18f) << ";\n"
+          << "  --giraffa-border: " << layer(border, fg, 0.15f) << ";\n"
+          << "  --giraffa-border-strong: " << layer(border_strong, fg, 0.30f) << ";\n"
           << "  --giraffa-fg: " << to_hex(fg) << ";\n"
           << "  --giraffa-muted: " << to_hex(muted) << ";\n"
           << "  --giraffa-accent: " << to_hex(accent) << ";\n"
@@ -150,7 +157,7 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
           << "  --giraffa-on-win-primary: " << to_hex(win_primary_fg) << ";\n"
           << "  --giraffa-win-secondary: " << to_hex(win_secondary) << ";\n"
           << "  --giraffa-on-win-secondary: " << to_hex(win_secondary_fg) << ";\n"
-          << "  --giraffa-win-tint: " << to_hex(win_tint) << ";\n"
+          << "  --giraffa-win-tint: " << layer(win_tint, fg, 0.12f) << ";\n"
           << "  --giraffa-win-accent-text: " << to_hex(win_accent_text) << ";\n"
           << "  --giraffa-ok-bg: " << to_hex(ok_bg) << ";\n"
           << "  --giraffa-ok-fg: " << to_hex(contrast_fg(ok_bg)) << ";\n"

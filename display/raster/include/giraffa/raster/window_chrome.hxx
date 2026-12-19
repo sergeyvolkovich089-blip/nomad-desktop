@@ -37,7 +37,8 @@ public:
                         std::span<const objects::LiveWidget> widgets,
                         std::uint32_t width, std::uint32_t height);
 
-  void paint(ICanvas2D &canvas) const;
+  /// `screen` is the whole screen in frame coordinates, for glass themes.
+  void paint(ICanvas2D &canvas, std::optional<RectF> screen = std::nullopt) const;
   /// Paints the crisp 1px outer frame outline on top of client content.
   void paint_border(ICanvas2D &canvas) const;
 

@@ -110,7 +110,15 @@ ShellStyle ShellStyle::from_tokens(const config::ThemeTokens &t) {
   s.close_fg = parse_hex_color(t.btn_close_fg, {0xFF, 0xF8, 0xF8, 255});
   s.inner_radius = static_cast<float>(t.inner_corner_radius);
   s.header_height = static_cast<float>(t.default_header_height);
-  s.aqua_buttons = (t.buttons_style == "aqua");
+  s.flat_dots = (t.buttons_style == "dots");
+  s.aqua_buttons = s.flat_dots || t.buttons_style == "aqua";
+  s.glass = !t.glass_shell.empty();
+  s.glass_shell = parse_hex_color(t.glass_shell, s.shell_bg);
+  s.glass_sheet = parse_hex_color(t.glass_sheet, s.card_bg);
+  s.glass_pop = parse_hex_color(t.glass_pop, s.card_bg);
+  for (std::size_t i = 0; i < s.wall.size(); ++i) {
+    s.wall[i] = parse_hex_color(t.glass_wall[i], s.canvas_bg);
+  }
   s.glossy_chrome = t.glossy_chrome;
   return s;
 }
@@ -130,6 +138,19 @@ struct ShellSurfaceContent::Painter {
   std::map<int, FontId> font_cache;
   std::optional<std::pair<RectF, std::string>> active_tooltip;
   std::optional<std::size_t> drop_board = std::nullopt;
+
+  bool glassy() const noexcept {
+    return st.glass && resources != nullptr && resources->glass().active();
+  }
+  /// Glass, or the plain colour of an opaque theme.
+  void surface(RectF r, Radii rad, GlassTint tint, Color solid) {
+    if (glassy()) resources->glass().pane(c, r, rad, tint);
+    else c.fill_rect(r, rad, solid);
+  }
+  /// Background of something that lies on the shell's own surface.
+  Color tile_bg(Color solid) const noexcept {
+    return glassy() ? with_alpha(st.fg, 0.08f) : solid;
+  }
 
   Color on_accent() const noexcept { return contrast_ink(st.accent); }
 
@@ -283,8 +304,8 @@ struct ShellSurfaceContent::Painter {
     const float cx = r.x + r.width * 0.5f, cy = r.y + r.height * 0.5f;
     c.draw_borders(RectF{cx - 4.5f, cy - 4.5f, 9.0f, 9.0f},
                    uniform_border(1.5f, col, Radii{4.5f, 4.5f, 4.5f, 4.5f}));
-    c.fill_rect(RectF{cx - 1.0f, cy - 5.0f, 5.5f, 5.5f}, Radii{2.8f, 2.8f, 2.8f, 2.8f},
-                st.card_bg);
+    surface(RectF{cx - 1.0f, cy - 5.0f, 5.5f, 5.5f}, Radii{2.8f, 2.8f, 2.8f, 2.8f},
+            GlassTint::Shell, st.card_bg);
   }
 
   void icon_sun(RectF r, Color col) {
@@ -434,6 +455,11 @@ struct ShellSurfaceContent::Painter {
     const float d = 11.5f;
     const float rad = d * 0.5f;
     const RectF gr{r.x + (r.width - d) * 0.5f, r.y + (r.height - d) * 0.5f, d, d};
+    if (st.flat_dots) {
+      c.fill_rect(gr, Radii{rad, rad, rad, rad},
+                  is_pressed ? mix(base, Color{0, 0, 0, 255}, 0.22f) : base);
+      return;
+    }
     Color col = (active || hovered) ? base : Color{0xC4, 0xCB, 0xD4, 255};
     if (is_pressed) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
     else if (hovered) col = mix(col, Color{255, 255, 255, 255}, 0.10f);
@@ -479,7 +505,7 @@ struct ShellSurfaceContent::Painter {
   void card_frame(RectF r, Color border_col) {
     const Radii rad{6.0f, 6.0f, 6.0f, 6.0f};
     c.draw_box_shadow(BoxShadow{r, rad, 0, 1, 5, 0, Color{0, 0, 0, 38}, false});
-    c.fill_rect(r, rad, st.card_bg);
+    surface(r, rad, GlassTint::Pop, st.card_bg);
     c.draw_borders(r, uniform_border(1.0f, border_col, rad));
   }
 
@@ -503,7 +529,7 @@ struct ShellSurfaceContent::Painter {
     const RectF tr{tx, ty, tw, th};
     const Radii trad{4.0f, 4.0f, 4.0f, 4.0f};
     c.draw_box_shadow(BoxShadow{tr, trad, 0, 2, 8, 0, Color{0, 0, 0, 90}, false});
-    c.fill_rect(tr, trad, st.shell_bg);
+    surface(tr, trad, GlassTint::Pop, st.shell_bg);
     c.draw_borders(tr, uniform_border(1.0f, st.border, trad));
     text_centered(tr, tip, 10.5f, st.fg, 700);
   }
@@ -656,8 +682,10 @@ struct ShellSurfaceContent::Painter {
       const RectF r{tx, y, widths[i], h};
       const std::string id = "merged-tab-" + std::to_string(t.surface_id);
       if (t.active) {
-        c.fill_rect(r, {}, st.card_bg);
-        c.fill_rect(RectF{r.x, r.y, r.width, 2.0f}, {}, t.color);
+        surface(r, {}, GlassTint::Sheet, st.card_bg);
+        if (!glassy()) c.fill_rect(RectF{r.x, r.y, r.width, 2.0f}, {}, t.color);
+      } else if (glassy()) {
+        if (is_hover(id)) c.fill_rect(r, {}, with_alpha(st.fg, 0.12f));
       } else {
         c.fill_rect(r, {}, mix(st.shell_bg, t.color, is_hover(id) ? 0.26f : 0.14f));
       }
@@ -834,10 +862,11 @@ struct ShellSurfaceContent::Painter {
       const RectF pr{wx, wy, w_card, 42.0f};
       const std::string pid = "desktop-pin-" + std::to_string(i);
       const std::string uid = "unpin-desktop-" + std::to_string(i);
-      Color bg = st.card_bg;
-      if (is_hover(pid)) bg = mix(bg, st.fg, 0.08f);
+      const bool lit = is_hover(pid);
       c.draw_box_shadow(BoxShadow{pr, Radii{6, 6, 6, 6}, 0, 1, 5, 0, Color{0, 0, 0, 38}, false});
-      c.fill_rect(pr, Radii{6, 6, 6, 6}, bg);
+      surface(pr, Radii{6, 6, 6, 6}, GlassTint::Pop,
+              lit ? mix(st.card_bg, st.fg, 0.08f) : st.card_bg);
+      if (lit && glassy()) c.fill_rect(pr, Radii{6, 6, 6, 6}, with_alpha(st.fg, 0.08f));
       c.draw_borders(pr, uniform_border(1.0f, st.border, Radii{6, 6, 6, 6}));
       add_hit(RectF{pr.x, pr.y, pr.width - 26.0f, pr.height}, pid,
               "Launch " + dp.name, dp.running);
@@ -866,12 +895,12 @@ struct ShellSurfaceContent::Painter {
       const float hdr_h = 30.0f;
       c.draw_box_shadow(
           BoxShadow{r, card_r, 0, 1, 4, 0, Color{0, 0, 0, 32}, false});
-      c.fill_rect(r, card_r, st.card_bg);
+      c.fill_rect(r, card_r, tile_bg(st.card_bg));
 
       const Color accent_bar =
           rc.header_bg.is_transparent() ? st.accent : rc.header_bg;
       const RectF hdr{r.x, r.y, r.width, hdr_h};
-      c.fill_rect(hdr, Radii{6, 6, 0, 0}, st.surface_low_bg);
+      if (!glassy()) c.fill_rect(hdr, Radii{6, 6, 0, 0}, st.surface_low_bg);
       c.fill_rect(RectF{r.x, r.y, 3.0f, hdr_h}, Radii{6, 0, 0, 0}, accent_bar);
       c.fill_rect(RectF{r.x, r.y + hdr_h - 1.0f, r.width, 1.0f}, {}, st.border);
 
@@ -1006,7 +1035,8 @@ struct ShellSurfaceContent::Painter {
                   std::string_view state_lbl, bool active, int icon_kind,
                   std::string_view icon_name = {}) {
     const Radii rad{6.0f, 6.0f, 6.0f, 6.0f};
-    Color bg = active ? mix(st.card_bg, st.accent, 0.20f) : st.card_bg;
+    Color bg = tile_bg(st.card_bg);
+    if (active) bg = glassy() ? with_alpha(st.accent, 0.22f) : mix(bg, st.accent, 0.20f);
     if (is_down(id)) bg = mix(bg, st.fg, 0.16f);
     else if (is_hover(id)) bg = mix(bg, st.fg, 0.08f);
     c.fill_rect(r, rad, bg);
@@ -1027,7 +1057,8 @@ struct ShellSurfaceContent::Painter {
 
   /// "Look here": a small dot, cut out of whatever it overlaps.
   void attention_dot(float cx, float cy) {
-    c.fill_rect(RectF{cx - 5.0f, cy - 5.0f, 10.0f, 10.0f}, Radii{5, 5, 5, 5}, st.shell_bg);
+    surface(RectF{cx - 5.0f, cy - 5.0f, 10.0f, 10.0f}, Radii{5, 5, 5, 5},
+            GlassTint::Shell, st.shell_bg);
     c.fill_rect(RectF{cx - 3.5f, cy - 3.5f, 7.0f, 7.0f},
                 Radii{3.5f, 3.5f, 3.5f, 3.5f}, st.accent);
   }
@@ -1257,7 +1288,7 @@ struct ShellSurfaceContent::Painter {
     if (editing != nullptr) {
       const RectF er{g.x + 6.0f, g.top + 4.0f, g.width - 12.0f, 28.0f};
       const Radii rad{6, 6, 6, 6};
-      c.fill_rect(er, rad, st.surface_low_bg);
+      c.fill_rect(er, rad, tile_bg(st.surface_low_bg));
       c.draw_borders(er, uniform_border(1.0f, st.accent, rad));
       text(er.x + 8.0f, er.y + 14.0f, editing->edit_text + "|", 12.5f, st.fg, 400,
            er.width - 16.0f);
@@ -1407,7 +1438,7 @@ struct ShellSurfaceContent::Painter {
     const RectF box{x0, g.top, RailLayout::kPeekW - g.width, H - g.top};
     const Radii rad{10.0f, 0.0f, 0.0f, 0.0f};
     c.draw_box_shadow(BoxShadow{box, rad, -6, 0, 24, 0, Color{0, 0, 0, 90}, false});
-    c.fill_rect(box, rad, st.shell_bg);
+    surface(box, rad, GlassTint::Pop, st.shell_bg);
 
     auto label = [&](float y, float h, const std::string &id, const std::string &name,
                      Color col, bool strong, bool lit = false) {
@@ -1457,7 +1488,8 @@ struct ShellSurfaceContent::Painter {
   void window_drop_boards(float W, float H) {
     const RailLayout g{W - m.rail_width, m.top_height,    m.rail_width, H,
                        m.rail_collapsed, m.boards.size(), 0};
-    c.fill_rect(RectF{g.x, g.top, g.width, g.list_top() - g.top}, {}, st.shell_bg);
+    surface(RectF{g.x, g.top, g.width, g.list_top() - g.top}, {}, GlassTint::Shell,
+            st.shell_bg);
     int number = 0;
     for (std::size_t i = 0; i < m.boards.size(); ++i) {
       if (!m.boards[i].locked) ++number;
@@ -1477,8 +1509,8 @@ struct ShellSurfaceContent::Painter {
     const Radii rad{8, 8, 8, 8};
     add_hit(RectF{0.0f, 0.0f, W, H}, "menu-scrim", "Close menu");
     c.draw_box_shadow(BoxShadow{box, rad, 0, 8, 24, 0, Color{0, 0, 0, 110}, false});
-    c.fill_rect(box, rad, st.card_bg);
-    c.draw_borders(box, uniform_border(1.0f, st.border, rad));
+    surface(box, rad, GlassTint::Pop, st.card_bg);
+    if (!glassy()) c.draw_borders(box, uniform_border(1.0f, st.border, rad));
     float iy = box.y + 5.0f;
     for (const auto &[id, label] : items) {
       const RectF r{box.x + 5.0f, iy, box.width - 10.0f, 32.0f};
@@ -1509,8 +1541,8 @@ struct ShellSurfaceContent::Painter {
                     kHead + body + 20.0f};
     const Radii rad{10.0f, 10.0f, 10.0f, 10.0f};
     c.draw_box_shadow(BoxShadow{box, rad, 0, 14, 38, 0, Color{0, 0, 0, 120}, false});
-    c.fill_rect(box, rad, st.shell_bg);
-    c.draw_borders(box, uniform_border(1.0f, st.border, rad));
+    surface(box, rad, GlassTint::Pop, st.shell_bg);
+    if (!glassy()) c.draw_borders(box, uniform_border(1.0f, st.border, rad));
     add_hit(box, "search-modal-card", "Launcher");
 
     const float icy = box.y + 26.0f;
@@ -1716,55 +1748,65 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   canvas.clip_rect(dst);
   canvas.concat_transform(Transform2D{1, 0, 0, 1, dst.x, dst.y});
 
-  // 1) Monolithic `┐` shell frame
-  canvas.fill_rect(RectF{0, 0, m_W, m_H}, {}, m.style.shell_bg);
-
-  // 2) Carved desktop stage with smooth concave inner corner
-  const RectF stage{0, m.top_height, m_W - rail_w, m_H - m.top_height};
-  const float R = m.style.inner_radius;
-  const Radii stage_r{0, R, 0, 0};
-  canvas.fill_rect(stage, stage_r, m.style.canvas_bg);
-
-  // 2a) Optional desktop wallpaper
+  // 1) Wallpaper. A glass theme has it under everything; otherwise it fills
+  //    the stage. It is laid out for the closed panel, so it stands still (and
+  //    is not scaled anew) while the panel moves.
+  const bool glassy = m.style.glass && m_SharedResources != nullptr;
+  const RectF full{0, 0, m_W, m_H};
+  const RectF area = glassy ? full : RectF{0, m.top_height, m_W - shut_w, m_H - m.top_height};
+  const ImageBitmap *wallpaper = nullptr;
+  ImageId wallpaper_id = 0;
+  RectF img_dst = area;
   if (!m.wallpaper_uri.empty() && m_SharedResources != nullptr) {
-    if (const ImageId img_id = m_SharedResources->resolve_image(m.wallpaper_uri);
-        img_id != 0) {
-      const auto sw = static_cast<std::uint32_t>(
-          std::max(1.0f, std::round(stage.width)));
-      const auto sh = static_cast<std::uint32_t>(
-          std::max(1.0f, std::round(stage.height)));
-      if (const ImageBitmap *bmp =
-              m_SharedResources->acquire_bitmap(img_id, sw, sh);
-          bmp != nullptr && bmp->valid()) {
-        const ImageId cid = img_id | kSharedImageBit;
-        canvas.upload_image(cid, *bmp);
-        RectF img_dst = stage;
-        const float iw = static_cast<float>(bmp->width);
-        const float ih = static_cast<float>(bmp->height);
-        if (m.wallpaper_fit == "contain" && iw > 0.0f && ih > 0.0f) {
-          const float scale = std::min(stage.width / iw, stage.height / ih);
-          const float dw = iw * scale;
-          const float dh = ih * scale;
-          img_dst = RectF{stage.x + (stage.width - dw) * 0.5f,
-                          stage.y + (stage.height - dh) * 0.5f, dw, dh};
-        } else if (m.wallpaper_fit != "stretch" && iw > 0.0f && ih > 0.0f) {
-          const float scale = std::max(stage.width / iw, stage.height / ih);
-          const float dw = iw * scale;
-          const float dh = ih * scale;
-          img_dst = RectF{stage.x + (stage.width - dw) * 0.5f,
-                          stage.y + (stage.height - dh) * 0.5f, dw, dh};
-        }
-        canvas.save();
-        canvas.clip_rect(stage, stage_r);
-        canvas.draw_image(cid, img_dst, Radii{}, 1.0f);
-        canvas.restore();
-        if (R > 0.0f) {
-          const float cr =
-              std::min({R, stage.width * 0.5f, stage.height * 0.5f});
-          canvas.fill_inverted_corner(
-              RectF{stage.x + stage.width - cr, stage.y, cr, cr},
-              Corner::TopRight, m.style.shell_bg);
-        }
+    wallpaper_id = m_SharedResources->resolve_image(m.wallpaper_uri);
+    if (wallpaper_id != 0) {
+      wallpaper = m_SharedResources->acquire_bitmap(
+          wallpaper_id, static_cast<std::uint32_t>(std::max(1.0f, std::round(area.width))),
+          static_cast<std::uint32_t>(std::max(1.0f, std::round(area.height))));
+    }
+    if (wallpaper != nullptr && !wallpaper->valid()) wallpaper = nullptr;
+    if (wallpaper != nullptr && m.wallpaper_fit != "stretch") {
+      const float iw = static_cast<float>(wallpaper->width);
+      const float ih = static_cast<float>(wallpaper->height);
+      const float kx = area.width / iw, ky = area.height / ih;
+      const float scale = m.wallpaper_fit == "contain" ? std::min(kx, ky) : std::max(kx, ky);
+      img_dst = RectF{area.x + (area.width - iw * scale) * 0.5f,
+                      area.y + (area.height - ih * scale) * 0.5f, iw * scale, ih * scale};
+    }
+  }
+  if (m_SharedResources != nullptr) {
+    m_SharedResources->glass().prepare(m.style, m_W, m_H, wallpaper, wallpaper_id, img_dst);
+    m_SharedResources->glass().upload(canvas);
+  }
+  auto paint_wallpaper = [&] {
+    const ImageId cid = wallpaper_id | kSharedImageBit;
+    canvas.upload_image(cid, *wallpaper);
+    canvas.draw_image(cid, img_dst, Radii{}, 1.0f);
+  };
+
+  // 2) The stage, and the `┐` of bar and panel around it
+  const RectF stage{0, m.top_height, m_W - rail_w, m_H - m.top_height};
+  const float R = glassy ? 0.0f : m.style.inner_radius;
+  const Radii stage_r{0, R, 0, 0};
+  if (glassy) {
+    canvas.fill_rect(full, {}, m.style.canvas_bg);
+    if (wallpaper != nullptr) paint_wallpaper();
+    else m_SharedResources->glass().paint_gradient(canvas);
+    p.surface(RectF{0, 0, m_W, m.top_height}, {}, GlassTint::Shell, m.style.shell_bg);
+    p.surface(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height}, {},
+              GlassTint::Shell, m.style.shell_bg);
+  } else {
+    canvas.fill_rect(full, {}, m.style.shell_bg);
+    canvas.fill_rect(stage, stage_r, m.style.canvas_bg);
+    if (wallpaper != nullptr) {
+      canvas.save();
+      canvas.clip_rect(stage, stage_r);
+      paint_wallpaper();
+      canvas.restore();
+      if (R > 0.0f) {
+        const float cr = std::min({R, stage.width * 0.5f, stage.height * 0.5f});
+        canvas.fill_inverted_corner(RectF{stage.x + stage.width - cr, stage.y, cr, cr},
+                                    Corner::TopRight, m.style.shell_bg);
       }
     }
   }
@@ -1781,7 +1823,7 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
 
   canvas.save();
   canvas.clip_rect(stage);
-  {
+  if (!glassy) {
     const RectF sr{stage.x - 1.0f, stage.y, stage.width + 1.0f,
                    stage.height + 1.0f};
     canvas.draw_borders(sr, uniform_border(1.0f, m.style.border, stage_r));

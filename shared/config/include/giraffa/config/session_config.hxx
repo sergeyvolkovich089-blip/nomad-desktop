@@ -2,6 +2,7 @@
 
 #include <giraffa/config/config_document.hxx>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -51,8 +52,13 @@ struct ThemeTokens {
   std::uint32_t default_header_height = 30;
   std::uint32_t window_radius = 12;
   /// Optional data-driven chrome style tokens (`[style]` section in theme.conf).
-  std::string buttons_style = "flat"; // flat | aqua
+  std::string buttons_style = "flat"; // flat | aqua | dots
   bool glossy_chrome = false;
+  /// Optional `[glass]` section: tints (#RRGGBBAA) through which the wallpaper
+  /// shows, and the gradient that stands in for a missing wallpaper. The plain
+  /// colors above stay the fallback. Without it the theme is opaque.
+  std::string glass_shell, glass_sheet, glass_pop;
+  std::array<std::string, 4> glass_wall;
 
   AppHeaderColors default_app_colors;
   std::unordered_map<std::string, AppHeaderColors> app_colors;

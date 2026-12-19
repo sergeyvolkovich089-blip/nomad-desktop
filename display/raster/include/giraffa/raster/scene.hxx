@@ -366,7 +366,10 @@ public:
   }
 
   // ---- Compositing ----
-  void paint_window(SurfaceId id, ICanvas2D &canvas);
+  /// `screen`: the whole screen in scene coordinates when the canvas is moved
+  /// or scaled for an animation, so that glass stays where the wallpaper is.
+  void paint_window(SurfaceId id, ICanvas2D &canvas,
+                    std::optional<RectF> screen = std::nullopt);
   void paint_all(ICanvas2D &canvas);
 
   [[nodiscard]] ImageId allocate_pixel_image_id() noexcept {

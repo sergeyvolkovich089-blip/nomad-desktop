@@ -1334,7 +1334,8 @@ void WindowManager::render_snap_menu(raster::ICanvas2D &canvas) {
   };
   canvas.draw_box_shadow(
       raster::BoxShadow{r, rad, 0, 8, 24, 0, raster::Color{0, 0, 0, 110}, false});
-  canvas.fill_rect(r, rad, st.card_bg);
+  fill_surface(canvas, m_Scene.shared_resources().glass(), r, rad, raster::GlassTint::Pop,
+               st.card_bg);
   canvas.draw_borders(r, frame(st.border, rad));
   const LayoutConfig tight{0.0f, 0.0f};
   for (int i = 0; i < kSnapMenuCount; ++i) {
@@ -1921,9 +1922,12 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     }
 
     // Center-pivoted scale + workspace slide transform
-    canvas.concat_transform(raster::Transform2D{
-        sx, 0.0f, 0.0f, sy, cx - orig_cx * sx, cy - orig_cy * sy});
-    m_Scene.paint_window(id, canvas);
+    const float tx = cx - orig_cx * sx, ty = cy - orig_cy * sy;
+    canvas.concat_transform(raster::Transform2D{sx, 0.0f, 0.0f, sy, tx, ty});
+    const raster::RectF screen = m_Scene.shared_resources().glass().screen();
+    m_Scene.paint_window(id, canvas,
+                         raster::RectF{-tx / sx, -ty / sy, screen.width / sx,
+                                       screen.height / sy});
     canvas.restore();
   }
   canvas.restore(); // end workarea clip
@@ -1931,7 +1935,7 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   // 3a) Concave `┐`-panel inner corner mask & directional light-falloff rim.
   //     Drawn over workspace windows so maximized/floating windows sit cleanly
   //     behind the rounded inner curve even under rectangular scissor clipping.
-  if (!area.empty()) {
+  if (!area.empty() && !m_Scene.shared_resources().glass().active()) {
     const auto st =
         raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
     const float r = std::min(
@@ -2148,7 +2152,8 @@ void WindowManager::render_overview_strip(raster::ICanvas2D &canvas) {
   canvas.draw_box_shadow(sh);
   raster::Color bg = st.shell_bg;
   bg.a = 236;
-  canvas.fill_rect(shelf, shelf_r, bg);
+  fill_surface(canvas, m_Scene.shared_resources().glass(), shelf, shelf_r,
+               raster::GlassTint::Pop, bg);
   canvas.draw_borders(
       shelf, border_all({1.0f, raster::BorderStyle::Solid, st.border}, shelf_r));
 
@@ -2299,7 +2304,8 @@ void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
 
   raster::Color bg = st.shell_bg;
   bg.a = 242;
-  canvas.fill_rect(hud, hud_r, bg);
+  fill_surface(canvas, m_Scene.shared_resources().glass(), hud, hud_r,
+               raster::GlassTint::Pop, bg);
   raster::Borders hb;
   hb.top = raster::BorderEdge{1.5f, raster::BorderStyle::Solid, st.border};
   hb.right = hb.top;

@@ -16,6 +16,7 @@ giraffa_add_module(raster_engine_test EXECUTABLE
 )
 
 target_compile_definitions(raster_engine_test PRIVATE
+    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
     GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
 )
 
