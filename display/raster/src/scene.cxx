@@ -7,6 +7,11 @@
 
 namespace giraffa::raster {
 
+/// Rows of the side panel: dragged like objects, but with a menu of their own.
+static bool is_panel_item(const objects::LivePresentation &p) {
+  return p.object_type == "giraffa/dock-pin" || p.object_type == "giraffa/window";
+}
+
 namespace {
 
 bool rect_contains(RectF r, float x, float y) noexcept {
@@ -770,7 +775,7 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
         if (const auto *pe = snap->hit_test_presentation(cx, cy);
             pe && pe->presentation.has_value() &&
             !pe->presentation->object_type.empty() &&
-            pe->presentation->object_type != "giraffa/dock-pin") {
+            !is_panel_item(*pe->presentation)) {
           const auto &p = *pe->presentation;
           const std::string lbl = p.label.empty() ? p.object_uri : p.label;
           m_WhoLine = lbl + " [" + p.object_type + "]";
@@ -1114,7 +1119,7 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         if (auto snap = hit->content->presentation_snapshot()) {
           if (const auto *entry = snap->hit_test_presentation(cx, cy);
               entry && entry->presentation.has_value() &&
-              entry->presentation->object_type != "giraffa/dock-pin") {
+              !is_panel_item(*entry->presentation)) {
             auto items = m_Actions->query(*entry->presentation, m_Types);
             if (!items.empty()) {
               m_ContextMenu.open = true;
@@ -1360,6 +1365,8 @@ void CompositorScene::update_drag(float x, float y) {
     std::string target_label;
     if (target->presentation && !target->presentation->label.empty()) {
       target_label = target->presentation->label;
+    } else if (target->element_id.starts_with("board-drop-")) {
+      target_label = "Move Here";
     } else if (target->element_id == "dock-drop") {
       target_label = (m_ActiveDrag->object.object_type == "giraffa/dock-pin")
                          ? "Reorder"
@@ -1369,7 +1376,7 @@ void CompositorScene::update_drag(float x, float y) {
                          ? "Reorder Widget"
                          : "Widget Rail";
     } else if (target->element_id == "stage-wallpaper") {
-      if (m_ActiveDrag->object.object_type == "giraffa/dock-pin") {
+      if (is_panel_item(m_ActiveDrag->object)) {
         target_label = "Unpin";
       } else if (m_ActiveDrag->object.object_type == "giraffa/rail-widget") {
         target_label = "Pin to Desktop";

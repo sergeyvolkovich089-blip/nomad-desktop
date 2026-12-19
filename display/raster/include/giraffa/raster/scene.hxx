@@ -283,6 +283,8 @@ public:
   void destroy_window(SurfaceId id);
 
   [[nodiscard]] Window *find_window(SurfaceId id) noexcept;
+  /// Topmost window under a screen point, nullptr if none.
+  [[nodiscard]] Window *hit_test(float x, float y) noexcept;
   [[nodiscard]] const Window *find_window(SurfaceId id) const noexcept;
   [[nodiscard]] const std::vector<SurfaceId> &z_order() const noexcept {
     return m_ZOrder;
@@ -403,7 +405,6 @@ private:
       std::variant<GrabNone, PendingDragGrab, LiveDragGrab, WindowMoveGrab,
                    WindowResizeGrab, ClientButtonGrab>;
 
-  [[nodiscard]] Window *hit_test(float x, float y) noexcept;
   [[nodiscard]] bool uses_themed_chrome(const Window &w) const noexcept;
   [[nodiscard]] std::uint8_t detect_resize_edges(const Window &w, float wx,
                                                  float wy) const noexcept;

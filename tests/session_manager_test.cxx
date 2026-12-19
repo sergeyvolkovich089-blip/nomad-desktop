@@ -662,6 +662,105 @@ void test_overlay_input_goes_past_windows() {
   CHECK_W(clicked().empty()); // closed: the window gets the click
 }
 
+void test_moving_windows_between_workspaces() {
+  auto sm = make_test_session();
+  raster::RasterEngine engine;
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  w.workspaces().configure_boards(sm.config().boards);
+  auto apply = [&](const std::vector<wm::SessionAction> &acts) {
+    for (const auto &a : acts) (void)wm::apply_wm_action(a, engine, w, 9000);
+    for (const auto &hk : w.drain_shell_hooks()) {
+      for (const auto &a : sm.handle_shell_hook(hk)) {
+        (void)wm::apply_wm_action(a, engine, w, 9000);
+      }
+    }
+  };
+  for (raster::SurfaceId id : {11, 12}) {
+    raster::WindowCreateParams wp;
+    wp.id = id;
+    wp.title = "W" + std::to_string(id);
+    wp.app_id = wp.title;
+    wp.geometry = raster::RectF{100, 100, 500, 300};
+    (void)engine.scene().create_window(wp, nullptr);
+    w.manage_window(id);
+    apply(sm.on_window_created(id, wp.title, wp.app_id));
+  }
+
+  // Renaming or adding a workspace keeps every window where it is.
+  apply({wm::SessionActionSwitchBoard{1}});
+  w.workspaces().configure_boards(sm.config().boards);
+  CHECK_W(w.workspaces().workspace_of(11) == 0u);
+  CHECK_W(w.workspaces().active_id() == 1u);
+  apply({wm::SessionActionSwitchBoard{0}});
+
+  // Moving onto the last workspace creates the next empty one.
+  const std::size_t boards = sm.config().boards.size();
+  apply(sm.move_window_to_board(11, boards - 1));
+  CHECK_W(w.workspaces().workspace_of(11) == static_cast<wm::WorkspaceId>(boards - 1));
+  CHECK_W(w.workspaces().workspace_of(12) == 0u);
+  CHECK_W(sm.config().boards.size() == boards + 1);
+  CHECK_W(w.workspaces().count() == boards + 1);
+  CHECK_W(sm.build_shell_model()->boards[boards - 1].window_count == 1);
+  CHECK_W(sm.move_window_to_board(12, 0).empty()); // already there
+  CHECK_W(sm.move_window_to_board(12, 99).empty());
+
+  // Dragging a window by its titlebar onto a number moves it.
+  std::optional<bool> last_dragging;
+  w.set_workspace_drop([&](float x, float, bool dragging) -> std::optional<wm::WorkspaceId> {
+    last_dragging = dragging;
+    if (x < 1240.0f) return std::nullopt;
+    return wm::WorkspaceId{1};
+  });
+  const auto *win = engine.scene().find_window(12);
+  CHECK_W(win != nullptr && win->chrome);
+  const auto tb = win->chrome->element_rect("wm-titlebar");
+  const float gx = win->geometry.x + tb.x + tb.width - 20.0f, gy = win->geometry.y + tb.y + 10.0f;
+  (void)w.process_input(input::PointerButtonEvent{0, input::ButtonAction::Pressed, gx, gy, 0, 1});
+  (void)w.process_input(input::PointerMoveEvent{1260.0f, 100.0f, 0, 2});
+  CHECK_W(last_dragging == true);
+  (void)w.process_input(input::PointerButtonEvent{0, input::ButtonAction::Released, 1260.0f, 100.0f, 0, 3});
+  CHECK_W(last_dragging == false);
+  apply({});
+  CHECK_W(w.workspaces().workspace_of(12) == 1u);
+
+  // Pin and close from the panel's item menu.
+  (void)sm.handle_shell_click("pin-app-W12");
+  CHECK_W(sm.launchers().size() == 1 && sm.launchers()[0].app_id == "W12");
+  const auto close = sm.handle_shell_click("close-win-12");
+  CHECK_W(close.size() == 1 &&
+          std::holds_alternative<wm::SessionActionCloseWindow>(close[0]));
+}
+
+void test_layout_menu_on_maximize_button() {
+  raster::RasterEngine engine;
+  wm::WindowManager w(engine.scene(), raster::RectF{0, 40, 1240, 680});
+  raster::WindowCreateParams wp;
+  wp.id = 5;
+  wp.title = "Doc";
+  wp.geometry = raster::RectF{200, 120, 500, 300};
+  (void)engine.scene().create_window(wp, nullptr);
+  w.manage_window(5);
+  for (int i = 0; i < 60; ++i) (void)w.tick(1.0f / 60.0f);
+  const auto b = engine.scene().find_window(5)->chrome->element_rect("wm-btn-maximize");
+  const float x = 200 + b.x + b.width / 2, y = 120 + b.y + b.height / 2;
+  (void)w.process_input(input::PointerMoveEvent{x, y, 0, 1});
+  (void)w.tick(0.2f);
+  CHECK_W(!w.snap_menu_rect()); // not yet: passing over must not open it
+  (void)w.tick(0.3f);
+  const auto menu = w.snap_menu_rect();
+  CHECK_W(menu.has_value());
+  raster::DisplayList dl;
+  w.render_frame(dl);
+  // Second cell: right half.
+  const float mx = menu->x + 4 + 38 * 1.5f, my = menu->y + 10;
+  (void)w.process_input(input::PointerMoveEvent{mx, my, 0, 2});
+  (void)w.process_input(input::PointerButtonEvent{0, input::ButtonAction::Pressed, mx, my, 0, 3});
+  (void)w.process_input(input::PointerButtonEvent{0, input::ButtonAction::Released, mx, my, 0, 4});
+  CHECK_W(!w.snap_menu_rect());
+  const auto g = engine.scene().find_window(5)->geometry;
+  CHECK_W(g.x > 600.0f && g.width < 640.0f && g.height > 600.0f);
+}
+
 void test_pluggable_wallpaper_backend_and_config() {
   auto sm = make_test_session();
   assert(sm.config().window_buttons_position == "left");
@@ -1401,6 +1500,8 @@ int main() {
   test_panel_programs_follow_the_workspace();
   test_tab_groups_and_launcher_grid();
   test_overlay_input_goes_past_windows();
+  test_moving_windows_between_workspaces();
+  test_layout_menu_on_maximize_button();
   test_pluggable_wallpaper_backend_and_config();
   test_left_buttons_and_pluggable_tab_grouping();
   test_action_registry_downscaler_and_datatypes();

@@ -129,6 +129,7 @@ struct ShellSurfaceContent::Painter {
   const std::string &pressed;
   std::map<int, FontId> font_cache;
   std::optional<std::pair<RectF, std::string>> active_tooltip;
+  std::optional<std::size_t> drop_board = std::nullopt;
 
   Color on_accent() const noexcept { return contrast_ink(st.accent); }
 
@@ -988,6 +989,17 @@ struct ShellSurfaceContent::Painter {
                b.name + " (" + std::to_string(b.window_count) +
                    (b.window_count == 1 ? " window)" : " windows)"),
                b.active);
+    if (drop_board == i) {
+      c.fill_rect(RectF{r.x + 4.0f, r.y + 2.0f, r.width - 8.0f, r.height - 4.0f},
+                  Radii{6, 6, 6, 6}, with_alpha(st.accent, 0.35f));
+    }
+    if (snap != nullptr && !b.locked) {
+      objects::PresentationHitEntry e;
+      e.element_id = "board-drop-" + std::to_string(i);
+      e.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+      e.accepted_drop_types = {"giraffa/window"};
+      snap->entries.push_back(std::move(e));
+    }
     // Occupied workspaces read brighter than empty ones; no counters.
     const Color col = b.active || b.window_count > 0
                           ? st.fg
@@ -1006,47 +1018,56 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
-  void program_row(RectF r, const RailRow &row, bool joined_below, float bar) {
+  struct RowInfo {
+    std::string id, name, state, app_id;
+    bool focused = false;
+    bool dim = false;
+  };
+
+  RowInfo row_info(const RailRow &row) const {
     const ShellAppLauncher *pin = row.pin ? &m.launchers[*row.pin] : nullptr;
     const ShellDockItem *win = row.window ? &m.dock[*row.window] : nullptr;
-    const std::string app_id = win ? win->app_id : pin->app_id;
-    std::string name = win ? win->title : pin->name;
-    if (name.empty()) {
-      name = !app_id.empty() ? app_id
-                             : (win ? "Window #" + std::to_string(win->surface_id)
-                                    : pin->uri);
+    RowInfo o;
+    o.app_id = win ? win->app_id : pin->app_id;
+    o.name = win ? win->title : pin->name;
+    if (o.name.empty()) {
+      o.name = !o.app_id.empty()
+                   ? o.app_id
+                   : (win ? "Window #" + std::to_string(win->surface_id) : pin->uri);
     }
-
-    std::string id;
-    std::string state;
     if (win) {
-      id = "dock-win-" + std::to_string(win->surface_id);
-      state = win->focused ? " (Active)"
-                           : (win->minimized ? " (Minimized)" : " (Running)");
+      o.id = "dock-win-" + std::to_string(win->surface_id);
+      o.state = win->focused ? " (Active)"
+                             : (win->minimized ? " (Minimized)" : " (Running)");
     } else if (!pin->uri.empty()) {
-      id = "launch-pin-" + std::to_string(*row.pin);
+      o.id = "launch-pin-" + std::to_string(*row.pin);
     } else {
       // Running only on another workspace: go there instead of starting again.
       for (const auto &d : m.dock) {
         if (d.app_id == pin->app_id) {
-          id = "dock-win-" + std::to_string(d.surface_id);
-          state = " (On another workspace)";
+          o.id = "dock-win-" + std::to_string(d.surface_id);
+          o.state = " (On another workspace)";
           break;
         }
       }
-      if (id.empty()) id = "launch-" + pin->app_id;
+      if (o.id.empty()) o.id = "launch-" + pin->app_id;
     }
-
     if (win && win->group != 0 && m.rail_collapsed) {
-      name.clear(); // one icon stands for the whole group
+      o.name.clear(); // one icon stands for the whole group
       for (const auto &d : m.dock) {
         if (d.group != win->group) continue;
-        name += (name.empty() ? "" : ", ") + (d.title.empty() ? d.app_id : d.title);
+        o.name += (o.name.empty() ? "" : ", ") + (d.title.empty() ? d.app_id : d.title);
       }
     }
+    o.focused = win && win->focused;
+    o.dim = win == nullptr || win->minimized;
+    return o;
+  }
 
-    const bool focused = win && win->focused;
-    const bool dim = win == nullptr || win->minimized;
+  void program_row(RectF r, const RailRow &row, bool joined_below, float bar) {
+    const ShellAppLauncher *pin = row.pin ? &m.launchers[*row.pin] : nullptr;
+    const ShellDockItem *win = row.window ? &m.dock[*row.window] : nullptr;
+    const auto [id, name, state, app_id, focused, dim] = row_info(row);
     const float a =
         is_down(id) ? 0.16f : (focused ? 0.09f : (is_hover(id) ? 0.06f : 0.0f));
     if (a > 0.0f) c.fill_rect(r, {}, with_alpha(st.fg, a));
@@ -1081,7 +1102,19 @@ struct ShellSurfaceContent::Painter {
     }
     add_hit(r, id, name + state, focused, m.rail_collapsed);
 
-    if (pin != nullptr && snap != nullptr) {
+    if (win != nullptr && snap != nullptr) {
+      // Dragged onto a workspace number it moves there; within the list it
+      // pins or reorders; onto the desktop it unpins.
+      objects::PresentationHitEntry we;
+      we.element_id = "rail-win-" + std::to_string(win->surface_id);
+      we.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+      objects::LivePresentation lp;
+      lp.object_type = "giraffa/window";
+      lp.object_uri = "widget-surface://" + std::to_string(win->surface_id);
+      lp.label = name;
+      we.presentation = std::move(lp);
+      snap->entries.push_back(std::move(we));
+    } else if (pin != nullptr && snap != nullptr) {
       objects::PresentationHitEntry pe;
       pe.element_id = "dock-pin-" + std::to_string(*row.pin);
       pe.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
@@ -1175,11 +1208,6 @@ struct ShellSurfaceContent::Painter {
         if (!m.boards[i].locked) ++number;
         board_button(g, i, number);
       }
-      if (!g.collapsed) {
-        const RectF add{g.x + g.width - g.top, g.top, g.top, RailLayout::kBoardH};
-        bar_button(add, "btn-add-board", "New workspace");
-        text_centered(add, "+", 15.0f, st.muted_fg, 400);
-      }
     }
 
     // 2) Programs
@@ -1207,7 +1235,7 @@ struct ShellSurfaceContent::Painter {
       de.bounds = objects::BoxF{r.x, g.list_top(), r.width,
                                 std::max(RailLayout::kRowStride,
                                          drop_bottom - g.list_top())};
-      de.accepted_drop_types = {"giraffa/dock-pin", "giraffa/app",
+      de.accepted_drop_types = {"giraffa/dock-pin", "giraffa/window", "giraffa/app",
                                 "giraffa/widget", "giraffa/fs.dir",
                                 "giraffa/fs.file", "giraffa/project.snapshot",
                                 "text/*", "image/*", "application/*"};
@@ -1303,6 +1331,97 @@ struct ShellSurfaceContent::Painter {
   }
 
   // ---- Topmost Global Search & Launcher Overlay (Ctrl+K) ------------------
+
+  /// Names sliding out beside the icons of the collapsed panel. Icons and
+  /// numbers stay where they are, so nothing moves under the pointer.
+  void peek_panel(float W, float H) {
+    const RailLayout g{W - m.rail_width, m.top_height, m.rail_width, H,
+                       true,             m.boards.size(), 0};
+    const float x0 = W - RailLayout::kPeekW;
+    const RectF box{x0, g.top, RailLayout::kPeekW - g.width, H - g.top};
+    const Radii rad{10.0f, 0.0f, 0.0f, 0.0f};
+    c.draw_box_shadow(BoxShadow{box, rad, -6, 0, 24, 0, Color{0, 0, 0, 90}, false});
+    c.fill_rect(box, rad, st.shell_bg);
+
+    auto label = [&](float y, float h, const std::string &id, const std::string &name,
+                     Color col, bool strong, bool lit = false) {
+      const RectF r{box.x, y, box.width, h};
+      const float a = is_down(id) ? 0.16f
+                      : lit       ? 0.09f
+                                  : (is_hover(id) ? 0.06f : 0.0f);
+      if (a > 0.0f) c.fill_rect(r, {}, with_alpha(st.fg, a));
+      const int weight = strong ? 500 : 400;
+      const std::string t = fit(name, 12.5f, r.width - 16.0f, weight);
+      text(r.x + r.width - text_width(t, 12.5f, weight) - 4.0f, y + h * 0.5f, t, 12.5f,
+           col, weight);
+      add_hit(r, id, name);
+    };
+    for (std::size_t i = 0; i < m.boards.size(); ++i) {
+      const auto &b = m.boards[i];
+      label(g.board_rect(i).y, RailLayout::kBoardH, "board-" + b.id, b.name,
+            b.active || b.window_count > 0 ? st.fg : st.muted_fg, b.active);
+    }
+    const auto rows = rail_rows(m);
+    const std::size_t cap = g.row_capacity();
+    const std::size_t shown = rows.size() > cap ? cap - 1 : rows.size();
+    for (std::size_t i = 0; i < shown; ++i) {
+      const RowInfo o = row_info(rows[i]);
+      const RectF r = g.row_rect(i);
+      label(r.y, r.height, o.id, o.name, o.dim ? st.muted_fg : st.fg, o.focused,
+            o.focused);
+    }
+    label(g.system_top(), g.top, "qs-focus", "Focus", st.muted_fg, false);
+    label(g.system_top() + g.top, g.top, "qs-night-light", "Night Light", st.muted_fg,
+          false);
+
+    // The latest notifications, if the list leaves room for them.
+    constexpr float kNotifH = 44.0f;
+    const float room = g.system_top() - 8.0f - g.row_rect(shown).y;
+    const std::size_t n = std::min({m.notifications.size(), std::size_t{3},
+                                    static_cast<std::size_t>(std::max(0.0f, room / kNotifH))});
+    for (std::size_t i = 0; i < n; ++i) {
+      notification(RectF{box.x + 12.0f,
+                         g.system_top() - 8.0f - static_cast<float>(n - i) * kNotifH,
+                         box.width - 12.0f, kNotifH},
+                   m.notifications[i]);
+    }
+  }
+
+  /// Workspace numbers repainted above a window that is dragged over them.
+  void window_drop_boards(float W, float H) {
+    const RailLayout g{W - m.rail_width, m.top_height,    m.rail_width, H,
+                       m.rail_collapsed, m.boards.size(), 0};
+    c.fill_rect(RectF{g.x, g.top, g.width, g.list_top() - g.top}, {}, st.shell_bg);
+    int number = 0;
+    for (std::size_t i = 0; i < m.boards.size(); ++i) {
+      if (!m.boards[i].locked) ++number;
+      board_button(g, i, number);
+    }
+  }
+
+  void item_menu(float W, float H, float x, float y,
+                 const std::vector<std::pair<std::string, std::string>> &items) {
+    float w = 110.0f;
+    for (const auto &[id, label] : items) {
+      w = std::max(w, text_width(label, 12.5f) + 32.0f);
+    }
+    const float h = static_cast<float>(items.size()) * 32.0f + 10.0f;
+    const RectF box{std::clamp(x - w, 4.0f, std::max(4.0f, W - w - 4.0f)),
+                    std::clamp(y, 4.0f, std::max(4.0f, H - h - 4.0f)), w, h};
+    const Radii rad{8, 8, 8, 8};
+    add_hit(RectF{0.0f, 0.0f, W, H}, "menu-scrim", "Close menu");
+    c.draw_box_shadow(BoxShadow{box, rad, 0, 8, 24, 0, Color{0, 0, 0, 110}, false});
+    c.fill_rect(box, rad, st.card_bg);
+    c.draw_borders(box, uniform_border(1.0f, st.border, rad));
+    float iy = box.y + 5.0f;
+    for (const auto &[id, label] : items) {
+      const RectF r{box.x + 5.0f, iy, box.width - 10.0f, 32.0f};
+      if (is_hover(id)) c.fill_rect(r, Radii{5, 5, 5, 5}, with_alpha(st.fg, 0.09f));
+      text(r.x + 10.0f, r.y + 16.0f, label, 12.5f, st.fg);
+      add_hit(r, id, label);
+      iy += 32.0f;
+    }
+  }
 
   /// The launcher: a grid of programs, or a plain list once a query is typed.
   void search_overlay(float W, float H) {
@@ -1407,6 +1526,88 @@ bool ShellSurfaceContent::has_modal_overlay() const {
   return m_Model && m_Model->search_open;
 }
 
+bool ShellSurfaceContent::overlay_captures(float x, float y) const {
+  std::lock_guard lock(m_ModelMutex);
+  if (!m_Model) return false;
+  if (m_Model->search_open || m_Menu.has_value()) return true;
+  // The strip itself is never covered by windows; only the names are ours.
+  return m_Peek && m_Model->rail_collapsed && y >= m_Model->top_height &&
+         x >= m_W - RailLayout::kPeekW && x < m_W - m_Model->rail_width;
+}
+
+std::optional<std::size_t>
+ShellSurfaceContent::window_drag_over(float x, float y, bool dragging) {
+  std::shared_ptr<const ShellModel> model;
+  {
+    std::lock_guard lock(m_ModelMutex);
+    model = m_Model;
+  }
+  std::optional<std::size_t> over;
+  const bool on_rail = model && x >= m_W - model->rail_width && y >= model->top_height;
+  if (on_rail) {
+    const RailLayout g{m_W - model->rail_width, model->top_height, model->rail_width,
+                       m_H, model->rail_collapsed, model->boards.size(), 0};
+    for (std::size_t i = 0; i < model->boards.size(); ++i) {
+      const RectF r = g.board_rect(i);
+      if (!model->boards[i].locked && x >= r.x && x < r.x + r.width && y >= r.y &&
+          y < r.y + r.height) {
+        over = i;
+      }
+    }
+  }
+  m_WindowDrag = dragging && on_rail;
+  m_DropBoard = dragging ? over : std::nullopt;
+  return over;
+}
+
+void ShellSurfaceContent::track_rail_hover(bool inside) {
+  if (inside != m_RailHover) {
+    m_RailHover = inside;
+    m_RailHoverChanged = std::chrono::steady_clock::now();
+  }
+}
+
+void ShellSurfaceContent::update_peek(bool rail_collapsed) {
+  if (!rail_collapsed) {
+    m_Peek = false;
+    return;
+  }
+  const auto since = std::chrono::steady_clock::now() - m_RailHoverChanged;
+  if (m_RailHover && !m_Peek) {
+    m_Peek = m_Pressed.empty() && since >= m_PeekDelay;
+  } else if (!m_RailHover && m_Peek) {
+    m_Peek = since < std::min(m_PeekDelay, std::chrono::milliseconds{250});
+  }
+}
+
+void ShellSurfaceContent::open_item_menu(const std::string &row_id, float x, float y) {
+  std::shared_ptr<const ShellModel> model;
+  {
+    std::lock_guard lock(m_ModelMutex);
+    model = m_Model;
+  }
+  if (!model) return;
+  ItemMenu menu{x, y, {}};
+  if (row_id.starts_with("launch-")) {
+    menu.items.emplace_back("unpin-" + row_id.substr(7), "Unpin");
+  } else if (row_id.starts_with("dock-win-")) {
+    const std::string sid = row_id.substr(9);
+    for (const auto &d : model->dock) {
+      if (std::to_string(d.surface_id) != sid) continue;
+      if (!d.app_id.empty()) {
+        const bool pinned = std::any_of(
+            model->launchers.begin(), model->launchers.end(),
+            [&](const auto &l) { return l.uri.empty() && l.app_id == d.app_id; });
+        menu.items.emplace_back((pinned ? "unpin-" : "pin-app-") + d.app_id,
+                                pinned ? "Unpin" : "Pin");
+      }
+      menu.items.emplace_back("close-win-" + sid, "Close");
+      break;
+    }
+  }
+  if (!menu.items.empty()) m_Menu = std::move(menu);
+}
+
 std::vector<ShellHitInfo> ShellSurfaceContent::hits() const {
   return m_Hits;
 }
@@ -1497,7 +1698,7 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     de.element_id = "stage-wallpaper";
     de.bounds = objects::BoxF{stage.x, stage.y, stage.width, stage.height};
     de.accepted_drop_types = {"image/png", "image/jpeg", "image/svg+xml",
-                              "giraffa/fs.file", "giraffa/dock-pin",
+                              "giraffa/fs.file", "giraffa/dock-pin", "giraffa/window",
                               "giraffa/rail-widget"};
     snap->entries.push_back(std::move(de));
   }
@@ -1519,6 +1720,10 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   p.top_bar(m_W);
   p.rail(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height});
   m_Tooltip = std::move(p.active_tooltip); // painted above the windows
+  update_peek(m.rail_collapsed);
+  if (m.rail_collapsed && m_Tooltip && m_Tooltip->first.y >= m.top_height) {
+    m_Tooltip.reset(); // the panel answers with names instead (peek_panel)
+  }
 
   canvas.restore();
   m_Hits = m_BaseHits;
@@ -1557,6 +1762,22 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
     canvas.fill_rect(screen, {}, with_alpha(Color{0, 0, 0, 255}, dim));
   }
 
+  if (m_WindowDrag) {
+    std::vector<Hit> unused;
+    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
+              nullptr, m_Hover, m_Pressed, {}, std::nullopt, m_DropBoard};
+    p.window_drop_boards(m_W, m_H);
+  } else if (m_Peek && m.rail_collapsed && !m.search_open) {
+    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
+              nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+    p.peek_panel(m_W, m_H);
+  }
+  if (m_Menu.has_value() && !m.search_open) {
+    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
+              nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+    p.item_menu(m_W, m_H, m_Menu->x, m_Menu->y, m_Menu->items);
+  }
+
   if (m_Tooltip.has_value() && !m.search_open) {
     std::vector<Hit> unused;
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
@@ -1591,6 +1812,12 @@ ShellSurfaceContent::on_pointer_move(float x, float y, std::uint32_t mods) {
   std::vector<SemanticUiEvent> out;
   const Hit *h = hit_at(x, y);
   m_Hover = h ? h->id : std::string{};
+  {
+    std::lock_guard lock(m_ModelMutex);
+    const float w = m_Peek ? RailLayout::kPeekW : (m_Model ? m_Model->rail_width : 0.0f);
+    track_rail_hover(m_Model && m_Model->rail_collapsed && y >= m_Model->top_height &&
+                     x >= m_W - w);
+  }
 
   // Live slider dragging (brightness)
   if (m_Pressed == "slider-brightness") {
@@ -1623,17 +1850,41 @@ ShellSurfaceContent::on_pointer_button(std::uint32_t button, bool pressed_btn,
       (button == static_cast<std::uint32_t>(input::MouseButton::Left));
   const bool is_right =
       (button == static_cast<std::uint32_t>(input::MouseButton::Right));
-  if (!is_left && !is_right) return out;
+  const bool is_middle =
+      (button == static_cast<std::uint32_t>(input::MouseButton::Middle));
+  if (!is_left && !is_right && !is_middle) return out;
   const Hit *h = hit_at(x, y);
+  auto emit = [&](std::string id) {
+    SemanticUiEvent ev;
+    ev.kind = protocol::UiEventKind::Click;
+    ev.target_id = std::move(id);
+    ev.local_x = x;
+    ev.local_y = y;
+    ev.modifiers = mods;
+    out.push_back(std::move(ev));
+  };
+  if (m_Menu.has_value()) {
+    if (pressed_btn) {
+      const bool on_item =
+          h != nullptr &&
+          std::any_of(m_Menu->items.begin(), m_Menu->items.end(),
+                      [&](const auto &it) { return it.first == h->id; });
+      if (on_item) emit(h->id);
+      m_Menu.reset();
+    }
+    m_Pressed.clear();
+    return out;
+  }
   if (is_right) {
-    if (!pressed_btn && h && h->id.starts_with("launch-")) {
-      SemanticUiEvent ev;
-      ev.kind = protocol::UiEventKind::Click;
-      ev.target_id = "unpin-" + h->id.substr(7);
-      ev.local_x = x;
-      ev.local_y = y;
-      ev.modifiers = mods;
-      out.push_back(std::move(ev));
+    if (!pressed_btn && h &&
+        (h->id.starts_with("launch-") || h->id.starts_with("dock-win-"))) {
+      open_item_menu(h->id, x, y);
+    }
+    return out;
+  }
+  if (is_middle) {
+    if (!pressed_btn && h && h->id.starts_with("dock-win-")) {
+      emit("close-win-" + h->id.substr(9));
     }
     return out;
   }
@@ -1671,6 +1922,7 @@ ShellSurfaceContent::on_pointer_button(std::uint32_t button, bool pressed_btn,
 
 std::vector<SemanticUiEvent> ShellSurfaceContent::on_pointer_leave() {
   m_Hover.clear();
+  track_rail_hover(false);
   m_Pressed.clear();
   m_LastSliderPct = -1;
   return {};

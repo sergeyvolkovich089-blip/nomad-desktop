@@ -707,9 +707,16 @@ int main(int argc, char **argv) {
         wm.set_topmost_overlay([shell_surface](raster::ICanvas2D &canvas) {
           shell_surface->paint_topmost_overlay(canvas);
         });
-        wm.set_overlay_input(kDesktopSurfaceId, [shell_surface](float, float) {
-          return shell_surface->has_modal_overlay();
+        wm.set_overlay_input(kDesktopSurfaceId, [shell_surface](float x, float y) {
+          return shell_surface->overlay_captures(x, y);
         });
+        wm.set_workspace_drop(
+            [shell_surface](float x, float y,
+                            bool dragging) -> std::optional<wm::WorkspaceId> {
+              const auto i = shell_surface->window_drag_over(x, y, dragging);
+              if (!i) return std::nullopt;
+              return static_cast<wm::WorkspaceId>(*i);
+            });
         engine.register_native_surface(
             kDesktopSurfaceId,
             raster::RectF{0.0f, 0.0f,
@@ -1263,8 +1270,7 @@ int main(int argc, char **argv) {
                       wallpaper_by_hand_locked();
                     }
                     dispatch_actions_locked(session.handle_shell_click(tid));
-                    if (tid.starts_with("unpin-") &&
-                        session.launchers().size() != pins_before) {
+                    if (session.launchers().size() != pins_before) {
                       save_dock_pins(session.launchers());
                     }
                     if (tid == "btn-cycle-wallpaper") {
@@ -1373,11 +1379,32 @@ int main(int argc, char **argv) {
                       return val;
                     };
 
+                    if (tgt_id.starts_with("board-drop-") &&
+                        obj_type == "giraffa/window") {
+                      const auto board = std::strtoul(tgt_id.c_str() + 11, nullptr, 10);
+                      if (const auto sid = parse_surface_ref(dropped_uri)) {
+                        dispatch_actions_locked(session.move_window_to_board(*sid, board));
+                      }
+                      refresh_shell_locked();
+                      continue;
+                    }
+
                     if (tgt_id == "dock-drop" && !dropped_uri.empty()) {
                       const std::size_t insert_idx =
                           session.compute_pin_insert_index(drop_y);
                       bool changed = false;
-                      if (obj_type == "giraffa/dock-pin") {
+                      if (obj_type == "giraffa/window") {
+                        // A running program: pin it here, or move its pin.
+                        const auto sid = parse_surface_ref(dropped_uri);
+                        const std::string app_id = sid ? session.app_id_of(*sid) : "";
+                        if (!app_id.empty()) {
+                          const auto *m = app_registry.find(app_id);
+                          changed = session.pin_launcher(
+                              raster::ShellAppLauncher{
+                                  app_id, m != nullptr ? m->name : app_id},
+                              insert_idx);
+                        }
+                      } else if (obj_type == "giraffa/dock-pin") {
                         if (const auto from =
                                 session.find_launcher_by_ref(dropped_uri)) {
                           changed = session.move_launcher(*from, insert_idx);
@@ -1438,6 +1465,15 @@ int main(int argc, char **argv) {
                     }
 
                     if (tgt_id == "stage-wallpaper" && !dropped_uri.empty()) {
+                      if (obj_type == "giraffa/window") {
+                        const auto sid = parse_surface_ref(dropped_uri);
+                        if (sid && session.unpin_launcher_by_ref(
+                                       "app://" + session.app_id_of(*sid))) {
+                          save_dock_pins(session.launchers());
+                        }
+                        refresh_shell_locked();
+                        continue;
+                      }
                       if (obj_type == "giraffa/dock-pin") {
                         if (session.unpin_launcher_by_ref(dropped_uri)) {
                           save_dock_pins(session.launchers());

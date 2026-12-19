@@ -434,6 +434,78 @@ void test_native_shell_surface() {
     CHECK(count_commands<raster::CmdDrawText>(over) == 1);
   }
 
+  // The collapsed panel slides names out while the pointer rests on it; icons
+  // keep their place, and only the names take the pointer from windows.
+  {
+    auto q = std::make_shared<raster::ShellModel>(*model);
+    q->rail.clear();
+    q->rail_collapsed = true;
+    q->rail_width = q->top_height;
+    q->dock = {{7, "Notes", "notes", true, false, true}};
+    raster::ShellSurfaceContent sh(fonts);
+    sh.set_viewport(1280, 720, 1.0f);
+    sh.set_model(q);
+    raster::DisplayList d;
+    auto frame = [&] {
+      d.clear();
+      sh.paint(d, raster::RectF{0, 0, 1280, 720});
+      sh.paint_topmost_overlay(d);
+    };
+    frame();
+    raster::RectF row{};
+    for (const auto &h : sh.hits()) {
+      if (h.id == "dock-win-7") row = h.rect;
+    }
+    const float cx = row.x + 10, cy = row.y + 10;
+    CHECK(!sh.overlay_captures(1150, cy));
+    sh.on_pointer_move(cx, cy, 0);
+    frame();
+    CHECK(!sh.overlay_captures(1150, cy)); // the delay has not passed
+    sh.set_peek_delay(std::chrono::milliseconds{0});
+    frame();
+    CHECK(sh.overlay_captures(1150, cy));
+    CHECK(!sh.overlay_captures(cx, cy) && !sh.overlay_captures(1000, cy));
+    int same_line = 0;
+    for (const auto &h : sh.hits()) {
+      if (h.id == "dock-win-7") {
+        CHECK(h.rect.y == row.y && h.rect.height == row.height);
+        ++same_line;
+      }
+    }
+    CHECK(same_line == 2); // icon and name
+    auto click = [&](std::uint32_t b, float x, float y) {
+      std::vector<std::string> ids;
+      for (bool down : {true, false}) {
+        for (auto &ev : sh.on_pointer_button(b, down, x, y, 0)) ids.push_back(ev.target_id);
+      }
+      return ids;
+    };
+    CHECK(click(0, 1150, cy) == std::vector<std::string>{"dock-win-7"});
+    CHECK(click(2, cx, cy) == std::vector<std::string>{"close-win-7"}); // middle
+
+    // Right click: a menu, which takes every click until it is gone.
+    CHECK(click(1, cx, cy).empty());
+    frame();
+    CHECK(sh.overlay_captures(10, 500));
+    raster::RectF pin{};
+    for (const auto &h : sh.hits()) {
+      if (h.id == "pin-app-notes") pin = h.rect;
+    }
+    CHECK(pin.width > 0);
+    CHECK(click(0, pin.x + 5, pin.y + 5) == std::vector<std::string>{"pin-app-notes"});
+    frame();
+    CHECK(!sh.overlay_captures(10, 500));
+
+    sh.on_pointer_leave();
+    frame();
+    CHECK(!sh.overlay_captures(1150, cy));
+
+    // A window dragged over the numbers finds its workspace; locked ones refuse.
+    CHECK(!sh.window_drag_over(1260, 58, true));     // "system" is locked
+    CHECK(sh.window_drag_over(1260, 94, true) == 1u); // "work"
+    CHECK(!sh.window_drag_over(600, 94, false));
+  }
+
   // More programs than fit: the list ends in "+N" instead of running over.
   {
     auto q = std::make_shared<raster::ShellModel>(*model);

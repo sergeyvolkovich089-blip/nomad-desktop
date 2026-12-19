@@ -5,6 +5,8 @@
 #include <giraffa/raster/resource_store.hxx>
 #include <giraffa/raster/surface_content.hxx>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -261,6 +263,17 @@ public:
   /// True while a topmost modal shell overlay (e.g. Ctrl+K search) is open.
   [[nodiscard]] bool has_modal_overlay() const;
 
+  /// True where the shell paints above the windows and wants the pointer: the
+  /// launcher, an item menu, and the panel while it peeks out.
+  [[nodiscard]] bool overlay_captures(float x, float y) const;
+
+  /// How long the pointer rests on the collapsed panel before names slide out.
+  void set_peek_delay(std::chrono::milliseconds d) noexcept { m_PeekDelay = d; }
+
+  /// A window is dragged by its titlebar over (x, y): returns the workspace
+  /// number under the pointer and highlights it. `dragging` false ends it.
+  std::optional<std::size_t> window_drag_over(float x, float y, bool dragging);
+
   /// Exposes painted hit targets with accessible `aria_label` and `pressed` state.
   [[nodiscard]] std::vector<ShellHitInfo> hits() const;
 
@@ -292,6 +305,22 @@ private:
   /// Hovered item's label; shown by paint_topmost_overlay().
   std::optional<std::pair<RectF, std::string>> m_Tooltip;
   std::string m_Pressed;
+
+  struct ItemMenu {
+    float x = 0.0f, y = 0.0f;
+    std::vector<std::pair<std::string, std::string>> items; // id, label
+  };
+  void open_item_menu(const std::string &row_id, float x, float y);
+  void track_rail_hover(bool inside);
+  void update_peek(bool rail_collapsed);
+
+  std::optional<ItemMenu> m_Menu;
+  std::chrono::milliseconds m_PeekDelay{300};
+  std::chrono::steady_clock::time_point m_RailHoverChanged{};
+  bool m_RailHover = false;
+  bool m_Peek = false;
+  bool m_WindowDrag = false; // a dragged window is over the panel
+  std::optional<std::size_t> m_DropBoard;
   int m_LastSliderPct = -1;
 };
 

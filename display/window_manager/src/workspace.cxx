@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace giraffa::wm {
 
@@ -60,6 +63,12 @@ void WorkspaceManager::configure_boards(
   if (boards.empty()) {
     return;
   }
+  // Renaming or adding a board must not lose windows: boards known by key keep
+  // theirs, and the active board stays active.
+  std::vector<Workspace> old = std::move(m_Workspaces);
+  const std::string active_key =
+      m_ActiveId < old.size() ? old[m_ActiveId].key : std::string{};
+  std::optional<WorkspaceId> kept_active;
   m_Workspaces.clear();
   m_WindowToWorkspace.clear();
   m_Workspaces.reserve(boards.size());
@@ -79,10 +88,31 @@ void WorkspaceManager::configure_boards(
       first_user_board = ws.id;
       found_user_board = true;
     }
+    for (auto &o : old) {
+      if (!o.key.empty() && o.key == ws.key) {
+        ws.layout_mode = o.layout_mode;
+        ws.windows = std::move(o.windows);
+        o.windows.clear();
+        if (ws.key == active_key) {
+          kept_active = ws.id;
+        }
+        break;
+      }
+    }
     m_Workspaces.push_back(std::move(ws));
   }
 
-  m_ActiveId = found_user_board ? first_user_board : 0;
+  m_ActiveId = kept_active.value_or(found_user_board ? first_user_board : 0);
+  // Windows of boards that are gone (or had no key yet) move to the active one.
+  for (auto &o : old) {
+    auto &to = m_Workspaces[m_ActiveId].windows;
+    to.insert(to.end(), o.windows.begin(), o.windows.end());
+  }
+  for (const auto &ws : m_Workspaces) {
+    for (const auto wid : ws.windows) {
+      m_WindowToWorkspace[wid] = ws.id;
+    }
+  }
   m_SlideIndex.snap(static_cast<float>(m_ActiveId));
 }
 

@@ -76,6 +76,8 @@ struct RailLayout {
   static constexpr float kWidgetBodyH = 124.0f;
   static constexpr float kWidgetH = kWidgetHeaderH + kWidgetBodyH + 2.0f;
   static constexpr std::size_t kMinRows = 3;
+  /// Width of the collapsed panel while the pointer rests on it.
+  static constexpr float kPeekW = 210.0f;
 
   float x = 0.0f;      // left edge
   float top = 40.0f;   // below the top bar; also the bar thickness
@@ -86,10 +88,8 @@ struct RailLayout {
   std::size_t widgets = 0;
 
   [[nodiscard]] std::size_t boards_per_row() const noexcept {
-    // One cell stays free for "+".
     return collapsed ? 1
-                     : std::max<std::size_t>(
-                           1, static_cast<std::size_t>(width / top) - 1);
+                     : std::max<std::size_t>(1, static_cast<std::size_t>(width / top));
   }
   [[nodiscard]] RectF board_rect(std::size_t i) const noexcept {
     const std::size_t n = boards_per_row();

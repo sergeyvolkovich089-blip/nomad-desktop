@@ -167,6 +167,12 @@ struct SessionActionFocusWindow {
   raster::SurfaceId surface_id = 0;
 };
 
+/// Moves a window (with its whole tab group) to another workspace.
+struct SessionActionMoveWindow {
+  raster::SurfaceId surface_id = 0;
+  WorkspaceId workspace = 0;
+};
+
 struct SessionActionLaunchApp {
   std::string app_id;
   std::vector<std::string> extra_args;
@@ -214,7 +220,7 @@ using SessionAction = std::variant<
     SessionActionToggleOverview, SessionActionToggleTiling,
     SessionActionTriggerFilerSync, SessionActionNotifyAppStatus,
     SessionActionActivateShellItem, SessionActionNotifySettingsChanged,
-    SessionActionFilePicked>;
+    SessionActionFilePicked, SessionActionMoveWindow>;
 
 /// Pure, OS- and transport-agnostic state machine for the GiraffaOS desktop
 /// session shell (boards, monolithic `┐`-panel, themes, maximized header merge,
@@ -369,6 +375,10 @@ public:
                                            float y);
   [[nodiscard]] std::size_t
   compute_rail_insert_index(float local_y) const noexcept;
+
+  std::vector<SessionAction> move_window_to_board(raster::SurfaceId sid,
+                                                  std::size_t board_index);
+  [[nodiscard]] std::string app_id_of(raster::SurfaceId sid) const;
 
   /// Geometry of the panel as it is now (`expanded_rail_layout`: as it would
   /// be when open, which is where widget slots live).
@@ -550,6 +560,9 @@ private:
   std::vector<TabGroupInfo> m_TabGroups; // mirrors the WM (TabGroupChanged)
   [[nodiscard]] const TabGroupInfo *tab_group_of(raster::SurfaceId id) const noexcept;
   void forget_tab(raster::SurfaceId id);
+  config::BoardConfig &append_board();
+  /// Keeps one empty workspace at the end once the last one is used.
+  void ensure_spare_board(std::vector<SessionAction> &actions);
   bool m_RailCollapsed = true;
   bool m_RailCollapsedChoice = true;
   bool m_RailCollapsedBeforeMax = false;

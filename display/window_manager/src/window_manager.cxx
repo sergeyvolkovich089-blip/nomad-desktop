@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace giraffa::wm {
@@ -1191,6 +1192,128 @@ bool WindowManager::handle_overview_pointer(const input::InputEvent &event) {
   return true;
 }
 
+namespace {
+
+constexpr float kSnapMenuDelay = 0.4f;
+constexpr float kSnapCellW = 38.0f;
+constexpr float kSnapMenuH = 38.0f;
+constexpr SnapZone kSnapMenuZones[] = {
+    SnapZone::LeftHalf,   SnapZone::RightHalf,   SnapZone::TopLeft,
+    SnapZone::TopRight,   SnapZone::BottomLeft,  SnapZone::BottomRight,
+    SnapZone::Maximize};
+constexpr int kSnapMenuCount = static_cast<int>(std::size(kSnapMenuZones));
+
+bool inside(const raster::RectF &r, float x, float y) {
+  return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
+}
+
+} // namespace
+
+std::optional<raster::RectF> WindowManager::snap_menu_rect() const noexcept {
+  return m_SnapMenu.open ? std::optional{m_SnapMenu.rect} : std::nullopt;
+}
+
+bool WindowManager::handle_snap_menu(const input::InputEvent &event,
+                                     std::vector<raster::SceneEvent> &out) {
+  const float x = m_LastPointerX, y = m_LastPointerY;
+  if (std::holds_alternative<input::PointerMoveEvent>(event)) {
+    if (m_SnapMenu.open) {
+      if (inside(m_SnapMenu.rect, x, y)) {
+        m_SnapMenu.hovered = std::clamp(
+            static_cast<int>((x - m_SnapMenu.rect.x - 4.0f) / kSnapCellW), 0,
+            kSnapMenuCount - 1);
+        m_Animating = true;
+        return true;
+      }
+      m_SnapMenu.hovered = -1;
+      if (inside(m_SnapMenu.button, x, y)) {
+        return false;
+      }
+      m_SnapMenu = {};
+    }
+    raster::SurfaceId over = 0;
+    raster::RectF button;
+    if (!m_OverviewActive && !m_Scene.moving_window() && !m_Scene.is_dragging()) {
+      if (const auto *w = m_Scene.hit_test(x, y); w != nullptr && w->chrome) {
+        button = w->chrome->element_rect("wm-btn-maximize");
+        button.x += w->geometry.x;
+        button.y += w->geometry.y;
+        if (inside(button, x, y)) over = w->id;
+      }
+    }
+    if (over != m_SnapMenu.window) {
+      m_SnapMenu = {};
+      m_SnapMenu.window = over;
+      m_SnapMenu.button = button;
+    }
+    return false;
+  }
+  if (const auto *pb = std::get_if<input::PointerButtonEvent>(&event)) {
+    if (m_SnapMenu.open && inside(m_SnapMenu.rect, x, y)) {
+      if (pb->action == input::ButtonAction::Released && m_SnapMenu.hovered >= 0) {
+        const auto id = m_SnapMenu.window;
+        const SnapZone zone = kSnapMenuZones[m_SnapMenu.hovered];
+        const auto *w = m_Scene.find_window(id);
+        if (w != nullptr) {
+          const bool was_max = w->maximized;
+          if (zone == SnapZone::Maximize) {
+            if (!was_max) {
+              out.emplace_back(raster::SceneWindowAction{
+                  id, raster::WindowChromeAction::ToggleMaximize});
+            }
+          } else {
+            apply_snap(id, zone);
+            out.push_back(configured_event(id));
+          }
+          m_Scene.raise_window(id);
+          m_Scene.set_window_focused(id);
+        }
+        m_SnapMenu = {};
+      }
+      return true;
+    }
+    m_SnapMenu = {}; // an ordinary click cancels the wait
+  }
+  return false;
+}
+
+void WindowManager::render_snap_menu(raster::ICanvas2D &canvas) {
+  if (!m_SnapMenu.open) {
+    return;
+  }
+  const auto st = raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+  const raster::RectF &r = m_SnapMenu.rect;
+  const raster::Radii rad{8, 8, 8, 8};
+  auto frame = [](raster::Color col, raster::Radii radii) {
+    raster::Borders b;
+    b.top = raster::BorderEdge{1.0f, raster::BorderStyle::Solid, col};
+    b.right = b.bottom = b.left = b.top;
+    b.radius = radii;
+    return b;
+  };
+  canvas.draw_box_shadow(
+      raster::BoxShadow{r, rad, 0, 8, 24, 0, raster::Color{0, 0, 0, 110}, false});
+  canvas.fill_rect(r, rad, st.card_bg);
+  canvas.draw_borders(r, frame(st.border, rad));
+  const LayoutConfig tight{0.0f, 0.0f};
+  for (int i = 0; i < kSnapMenuCount; ++i) {
+    const raster::RectF cell{r.x + 4.0f + static_cast<float>(i) * kSnapCellW, r.y + 4.0f,
+                             kSnapCellW, r.height - 8.0f};
+    if (i == m_SnapMenu.hovered) {
+      raster::Color hov = st.fg;
+      hov.a = 26;
+      canvas.fill_rect(cell, raster::Radii{5, 5, 5, 5}, hov);
+    }
+    const raster::RectF screen{cell.x + 7.0f, cell.y + 7.0f, 24.0f, 16.0f};
+    const raster::RectF part =
+        kSnapMenuZones[i] == SnapZone::Maximize
+            ? screen
+            : compute_snap_rect(kSnapMenuZones[i], screen, tight);
+    canvas.fill_rect(part, raster::Radii{1.5f, 1.5f, 1.5f, 1.5f}, st.accent);
+    canvas.draw_borders(screen, frame(st.muted_fg, raster::Radii{2, 2, 2, 2}));
+  }
+}
+
 std::optional<std::vector<raster::SceneEvent>>
 WindowManager::route_overlay_input(const input::InputEvent &event) {
   if (!m_OverlayCaptures) {
@@ -1288,6 +1411,10 @@ WindowManager::process_input(const input::InputEvent &event) {
     return std::move(*routed);
   }
 
+  if (std::vector<raster::SceneEvent> picked; handle_snap_menu(event, picked)) {
+    return picked;
+  }
+
   if (m_OverviewActive && handle_overview_pointer(event)) {
     return {};
   }
@@ -1319,13 +1446,16 @@ WindowManager::process_input(const input::InputEvent &event) {
       vis.rect.snap(w->geometry);
     }
 
+    const bool over_number =
+        m_WorkspaceDrop &&
+        m_WorkspaceDrop(m_LastPointerX, m_LastPointerY, /*dragging=*/true).has_value();
     // Shift held: drop onto another window to group them (no edge snapping).
     m_GroupDropTarget = (event_modifiers & input::ModShift) != 0
                             ? group_target_at(m_LastPointerX, m_LastPointerY,
                                               *cur_moving)
                             : 0;
     const SnapZone zone =
-        (event_modifiers & input::ModShift) != 0
+        (event_modifiers & input::ModShift) != 0 || over_number
             ? SnapZone::None
             : detect_snap_zone(m_LastPointerX, m_LastPointerY, m_Workarea,
                                m_LayoutCfg);
@@ -1348,6 +1478,10 @@ WindowManager::process_input(const input::InputEvent &event) {
       it->second.scale.set_target(1.0f);
       it->second.elevation.set_target(16.0f);
     }
+    const auto drop_ws =
+        m_WorkspaceDrop
+            ? m_WorkspaceDrop(m_LastPointerX, m_LastPointerY, /*dragging=*/false)
+            : std::nullopt;
     const auto group_target = m_GroupDropTarget;
     m_GroupDropTarget = 0;
     if (is_release && group_target != 0 &&
@@ -1362,6 +1496,14 @@ WindowManager::process_input(const input::InputEvent &event) {
         }
       }
       scene_events.push_back(configured_event(moved_id));
+    } else if (is_release && drop_ws.has_value()) {
+      // Let go on a workspace number: it moves there, back to where it was.
+      if (auto sit = m_SavedFloatingRects.find(moved_id);
+          sit != m_SavedFloatingRects.end()) {
+        m_Scene.set_window_geometry(moved_id, sit->second);
+        m_Visuals[moved_id].rect.snap(sit->second);
+      }
+      (void)move_window_to_workspace(moved_id, *drop_ws);
     } else if (is_release &&
                m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f) {
       // Dropped outside workarea onto right ┐-panel -> Responsive Window morphs into a live widget!
@@ -1505,6 +1647,26 @@ WindowManager::process_input(const input::InputEvent &event) {
 
 bool WindowManager::tick(float dt_sec) {
   bool active = false;
+
+  // 0) Layout menu: opens once the pointer has rested on a maximize button
+  if (m_SnapMenu.window != 0) {
+    if (m_Scene.find_window(m_SnapMenu.window) == nullptr) {
+      m_SnapMenu = {};
+    } else if (!m_SnapMenu.open) {
+      m_SnapMenu.rest += dt_sec;
+      active = true;
+      if (m_SnapMenu.rest >= kSnapMenuDelay) {
+        const float w = kSnapCellW * static_cast<float>(kSnapMenuCount) + 8.0f;
+        const auto &b = m_SnapMenu.button;
+        m_SnapMenu.open = true;
+        m_SnapMenu.rect = raster::RectF{
+            std::clamp(b.x - 8.0f, m_Workarea.x + 4.0f,
+                       std::max(m_Workarea.x + 4.0f,
+                                m_Workarea.x + m_Workarea.width - w - 4.0f)),
+            b.y + b.height, w, kSnapMenuH};
+      }
+    }
+  }
 
   // 1) Workspace slide & drag-at-edge workspace portal
   if (m_Workspaces.step_slide(dt_sec)) {
@@ -1872,6 +2034,8 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     tp.baseline_y = wr.y + 16.0f;
     canvas.draw_text(tp);
   }
+
+  render_snap_menu(canvas);
 
   // 7a) Shift-drag grouping target
   render_group_drop_target(canvas);

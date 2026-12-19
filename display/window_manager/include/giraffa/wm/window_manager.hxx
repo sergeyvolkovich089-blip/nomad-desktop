@@ -170,6 +170,16 @@ public:
     m_OverlayCaptures = std::move(captures);
   }
 
+  /// Asked while a window is moved (`dragging`) and once when it is let go:
+  /// which workspace number is under the pointer?
+  void set_workspace_drop(
+      std::function<std::optional<WorkspaceId>(float, float, bool)> fn) {
+    m_WorkspaceDrop = std::move(fn);
+  }
+
+  /// The layout menu under a window's maximize button, if open.
+  [[nodiscard]] std::optional<raster::RectF> snap_menu_rect() const noexcept;
+
   /// Drains WM-initiated shell hooks (workspace switch via Super+Tab/gesture, focus, overview).
   [[nodiscard]] std::vector<ShellHookEvent> drain_shell_hooks();
 
@@ -254,6 +264,22 @@ private:
   std::function<void(raster::ICanvas2D &)> m_TopmostOverlay;
   raster::SurfaceId m_OverlaySurface = 0;
   std::function<bool(float, float)> m_OverlayCaptures;
+  std::function<std::optional<WorkspaceId>(float, float, bool)> m_WorkspaceDrop;
+
+  /// Opens after the pointer rests on a maximize button: halves, quarters, full.
+  struct SnapMenu {
+    raster::SurfaceId window = 0;
+    float rest = 0.0f; // seconds on the button
+    bool open = false;
+    raster::RectF button;
+    raster::RectF rect;
+    int hovered = -1;
+  };
+  SnapMenu m_SnapMenu;
+  /// True when the event belongs to the menu. May append a maximize action.
+  bool handle_snap_menu(const input::InputEvent &event,
+                        std::vector<raster::SceneEvent> &out);
+  void render_snap_menu(raster::ICanvas2D &canvas);
   bool m_OverlayHover = false; // last pointer event went to the overlay
   bool m_OverlayPress = false; // a press went there: so does its release
   /// Nullopt: not an overlay event, route it normally.

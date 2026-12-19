@@ -463,6 +463,7 @@ std::vector<SessionAction> SessionManager::on_window_created(
     if (!is_widget && !(app_id == "giraffa-filer" && title == "Apps")) {
       note_app_used(app_id);
     }
+    ensure_spare_board(actions);
   }
 
   if (is_widget && arrival_slot == WidgetSlot::Desktop) {
@@ -512,6 +513,67 @@ void SessionManager::on_window_title_changed(raster::SurfaceId id,
       break;
     }
   }
+}
+
+config::BoardConfig &SessionManager::append_board() {
+  std::size_t n = static_cast<std::size_t>(
+      std::count_if(m_Config.boards.begin(), m_Config.boards.end(),
+                    [](const config::BoardConfig &b) { return !b.locked; }));
+  config::BoardConfig nb;
+  do {
+    ++n;
+    nb.id = "ws" + std::to_string(n);
+  } while (std::any_of(m_Config.boards.begin(), m_Config.boards.end(),
+                       [&](const auto &b) { return b.id == nb.id; }));
+  nb.name = "Workspace " + std::to_string(n);
+  nb.locked = false;
+  nb.accent_color = m_Theme.tokens.accent;
+  m_Config.boards.push_back(std::move(nb));
+  return m_Config.boards.back();
+}
+
+void SessionManager::ensure_spare_board(std::vector<SessionAction> &actions) {
+  constexpr std::size_t kMaxBoards = 9; // one per Super+digit
+  const std::size_t n = m_Config.boards.size();
+  if (n == 0 || n >= kMaxBoards) {
+    return;
+  }
+  const bool last_used = std::any_of(
+      m_Windows.begin(), m_Windows.end(), [n](const SessionWindowInfo &w) {
+        return !w.is_widget && w.workspace == static_cast<WorkspaceId>(n - 1);
+      });
+  if (last_used) {
+    (void)append_board();
+    actions.push_back(SessionActionConfigureBoards{m_Config.boards});
+  }
+}
+
+std::string SessionManager::app_id_of(raster::SurfaceId sid) const {
+  const auto *w = find_window(sid);
+  return w != nullptr ? w->app_id : std::string{};
+}
+
+std::vector<SessionAction>
+SessionManager::move_window_to_board(raster::SurfaceId sid,
+                                     std::size_t board_index) {
+  std::vector<SessionAction> actions;
+  const auto *w = find_window(sid);
+  if (w == nullptr || w->is_widget || board_index >= m_Config.boards.size() ||
+      m_Config.boards[board_index].locked ||
+      w->workspace == static_cast<WorkspaceId>(board_index)) {
+    return actions;
+  }
+  const auto *g = tab_group_of(sid);
+  if (m_MaximizedSurface != 0 &&
+      (sid == m_MaximizedSurface ||
+       (g != nullptr && g == tab_group_of(m_MaximizedSurface)))) {
+    // The merged header belongs to the workspace it is left on.
+    actions = handle_shell_click("btn-merged-unmax");
+  }
+  m_StatusText = "Moved to " + m_Config.boards[board_index].name;
+  actions.push_back(
+      SessionActionMoveWindow{sid, static_cast<WorkspaceId>(board_index)});
+  return actions;
 }
 
 const SessionManager::TabGroupInfo *
@@ -920,18 +982,7 @@ SessionManager::handle_shell_click(std::string_view tid,
       auto committed = commit_rename_workspace();
       actions.insert(actions.end(), committed.begin(), committed.end());
     }
-    std::size_t user_count = 0;
-    for (const auto &b : m_Config.boards) {
-      if (!b.locked) {
-        ++user_count;
-      }
-    }
-    config::BoardConfig nb;
-    nb.id = "ws" + std::to_string(user_count + 1);
-    nb.name = "Workspace " + std::to_string(user_count + 1);
-    nb.locked = false;
-    nb.accent_color = m_Theme.tokens.accent;
-    m_Config.boards.push_back(nb);
+    const config::BoardConfig nb = append_board();
     m_ActiveBoardIndex = m_Config.boards.size() - 1;
     m_StatusText = "Created workspace: " + nb.name;
     actions.push_back(SessionActionConfigureBoards{m_Config.boards});
@@ -993,6 +1044,26 @@ SessionManager::handle_shell_click(std::string_view tid,
         actions.push_back(SessionActionLaunchApp{l.app_id});
       }
     }
+    return actions;
+  }
+
+  if (tid.starts_with("close-win-")) {
+    if (const auto sid = parse_u64(tid.substr(10)); sid && find_window(*sid)) {
+      if (*sid == m_MaximizedSurface) {
+        return handle_shell_click("btn-merged-close");
+      }
+      actions.push_back(SessionActionCloseWindow{*sid});
+    }
+    return actions;
+  }
+
+  if (tid.starts_with("pin-app-")) {
+    const std::string app_id(tid.substr(8));
+    std::string name = app_id;
+    for (const auto &app : m_InstalledApps) {
+      if (app.app_id == app_id && !app.name.empty()) name = app.name;
+    }
+    (void)pin_launcher(raster::ShellAppLauncher{app_id, name});
     return actions;
   }
 
@@ -1352,6 +1423,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
         break;
       }
     }
+    ensure_spare_board(actions);
     return actions;
   }
 
@@ -2604,6 +2676,9 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
             wm.switch_workspace(*ws);
           }
           wm.restore_window(a.surface_id);
+          return true;
+        } else if constexpr (std::is_same_v<T, SessionActionMoveWindow>) {
+          (void)wm.move_window_to_workspace(a.surface_id, a.workspace);
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionConfigureBoards>) {
           wm.workspaces().configure_boards(a.boards);
