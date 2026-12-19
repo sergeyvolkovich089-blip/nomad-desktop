@@ -456,6 +456,24 @@ void test_native_shell_surface() {
     for (const auto &h : sh.hits()) {
       if (h.id == "dock-win-7") row = h.rect;
     }
+    { // Opening: halfway the row is halfway, and is there only once.
+      auto open = std::make_shared<raster::ShellModel>(*q);
+      open->rail_collapsed = false;
+      open->rail_width = 240.0f;
+      sh.set_model(open);
+      sh.set_panel_width(140.0f);
+      frame();
+      int seen = 0;
+      for (const auto &h : sh.hits()) {
+        if (h.id != "dock-win-7") continue;
+        ++seen;
+        CHECK(std::abs(h.rect.x - 1140.0f) < 0.5f);
+      }
+      CHECK(seen == 1);
+      sh.set_model(q);
+      sh.set_panel_width(q->rail_width);
+      frame();
+    }
     const float cx = row.x + 10, cy = row.y + 10;
     CHECK(!sh.overlay_captures(1150, cy));
     sh.on_pointer_move(cx, cy, 0);

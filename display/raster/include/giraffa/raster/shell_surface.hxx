@@ -277,6 +277,10 @@ public:
   /// How long the pointer rests on the collapsed panel before names slide out.
   void set_peek_delay(std::chrono::milliseconds d) noexcept { m_PeekDelay = d; }
 
+  /// Width of the side panel in this frame, while it opens or closes. Both of
+  /// its looks move with the edge and fade into each other.
+  void set_panel_width(float w) noexcept { m_PanelWidth = w; }
+
   /// A window is dragged by its titlebar over (x, y): returns the workspace
   /// number under the pointer and highlights it. `dragging` false ends it.
   std::optional<std::size_t> window_drag_over(float x, float y, bool dragging);
@@ -326,6 +330,9 @@ private:
   std::chrono::steady_clock::time_point m_RailHoverChanged{};
   bool m_RailHover = false;
   bool m_Peek = false;
+  std::chrono::steady_clock::time_point m_PeekSince{};
+  std::optional<float> m_PanelWidth;
+  float m_OpenWidth = 0.0f; // of the open panel, when last seen
   bool m_WindowDrag = false; // a dragged window is over the panel
   std::optional<std::size_t> m_DropBoard;
   int m_LastSliderPct = -1;

@@ -710,6 +710,8 @@ int main(int argc, char **argv) {
         wm.set_overlay_input(kDesktopSurfaceId, [shell_surface](float x, float y) {
           return shell_surface->overlay_captures(x, y);
         });
+        wm.set_panel_width_listener(
+            [shell_surface](float w) { shell_surface->set_panel_width(w); });
         wm.set_workspace_drop(
             [shell_surface](float x, float y,
                             bool dragging) -> std::optional<wm::WorkspaceId> {

@@ -1643,6 +1643,7 @@ void ShellSurfaceContent::update_peek(bool rail_collapsed) {
   const auto since = std::chrono::steady_clock::now() - m_RailHoverChanged;
   if (m_RailHover && !m_Peek) {
     m_Peek = m_Pressed.empty() && since >= m_PeekDelay;
+    m_PeekSince = std::chrono::steady_clock::now();
   } else if (!m_RailHover && m_Peek) {
     m_Peek = since < std::min(m_PeekDelay, std::chrono::milliseconds{250});
   }
@@ -1700,7 +1701,14 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   snap->generation = ++m_SnapGen;
 
   const ShellModel &m = *model;
-  const float rail_w = m.rail_width;
+  if (!m.rail_collapsed) m_OpenWidth = m.rail_width;
+  const float shut_w = m.rail_collapsed ? m.rail_width : m.top_height;
+  float rail_w = m.rail_width;
+  if (m_PanelWidth && m_OpenWidth > shut_w) {
+    rail_w = std::clamp(*m_PanelWidth, shut_w, m_OpenWidth);
+    if (std::abs(rail_w - m.rail_width) < 0.5f) rail_w = m.rail_width;
+  }
+  const bool sliding = rail_w != m.rail_width;
   Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_BaseHits,
             snap.get(), m_Hover, m_Pressed, {}, std::nullopt};
 
@@ -1786,7 +1794,28 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   canvas.restore();
 
   p.top_bar(m_W);
-  p.rail(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height});
+  const RectF rail_r{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height};
+  if (!sliding) {
+    p.rail(rail_r);
+  } else {
+    const float open = (rail_w - shut_w) / (m_OpenWidth - shut_w);
+    ShellModel old = m;
+    old.rail_collapsed = !m.rail_collapsed;
+    old.rail_width = old.rail_collapsed ? shut_w : m_OpenWidth;
+    std::vector<Hit> unused;
+    Painter fading{canvas, m_Fonts, m_SharedResources, old, old.style, unused,
+                   nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+    auto layer = [&](Painter &painter, const ShellModel &look) {
+      canvas.save();
+      canvas.clip_rect(rail_r);
+      canvas.multiply_opacity(look.rail_collapsed ? 1.0f - open : open);
+      painter.rail(RectF{rail_r.x, rail_r.y, look.rail_width, rail_r.height});
+      canvas.restore();
+    };
+    layer(fading, old);
+    layer(p, m);
+    p.active_tooltip.reset();
+  }
   m_Tooltip = std::move(p.active_tooltip); // painted above the windows
   update_peek(m.rail_collapsed);
   if (m.rail_collapsed && m_Tooltip && m_Tooltip->first.y >= m.top_height &&
@@ -1839,7 +1868,12 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
   } else if (m_Peek && m.rail_collapsed && !m.search_open) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
               nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+    const std::chrono::duration<float> shown =
+        std::chrono::steady_clock::now() - m_PeekSince;
+    canvas.save();
+    canvas.multiply_opacity(std::clamp(shown.count() / 0.12f, 0.0f, 1.0f));
     p.peek_panel(m_W, m_H);
+    canvas.restore();
   }
   if (m_Menu.has_value() && !m.search_open) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,

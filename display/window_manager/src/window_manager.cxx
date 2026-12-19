@@ -46,13 +46,37 @@ constexpr float kOverviewDragThreshold = 6.0f;
 WindowManager::WindowManager(raster::CompositorScene &scene,
                              raster::RectF workarea,
                              std::uint32_t workspace_count)
-    : m_Scene(scene), m_Workarea(workarea), m_Workspaces(workspace_count),
+    : m_Scene(scene), m_Workarea(workarea), m_WorkareaShown(workarea),
+      m_Workspaces(workspace_count),
       m_GroupingPolicy(create_no_grouping_policy()) {}
 
 void WindowManager::set_workarea(raster::RectF workarea) {
+  if (m_Workarea.empty()) {
+    m_WorkareaShown.snap(workarea);
+  } else {
+    m_WorkareaShown.set_target(workarea);
+    m_Animating = true;
+  }
   m_Workarea = workarea;
   if (auto *ws = m_Workspaces.active()) {
     relayout_workspace(ws->id);
+  }
+}
+
+void WindowManager::follow_screen_size() {
+  for (const auto id : m_Scene.z_order()) {
+    const auto *w = m_Scene.find_window(id);
+    if (w == nullptr || w->role != protocol::SurfaceRole::Desktop) continue;
+    if (w->geometry.width == m_ScreenW && w->geometry.height == m_ScreenH) return;
+    m_ScreenW = w->geometry.width;
+    m_ScreenH = w->geometry.height;
+    m_WorkareaShown.snap(m_Workarea);
+    for (auto &[wid, vis] : m_Visuals) {
+      if (const auto *win = m_Scene.find_window(wid); win && win->maximized) {
+        vis.rect.snap(win->geometry);
+      }
+    }
+    return;
   }
 }
 
@@ -671,7 +695,7 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
         }
       }
       if (auto vit = m_Visuals.find(wid); vit != m_Visuals.end()) {
-        vit->second.rect.snap(w->geometry);
+        vit->second.rect.set_target(w->geometry);
       }
     }
   }
@@ -690,7 +714,7 @@ void WindowManager::apply_snap(raster::SurfaceId id, SnapZone zone) {
   m_Scene.set_window_maximized(id, zone == SnapZone::Maximize);
   m_Scene.set_window_geometry(id, target);
   if (auto it = m_Visuals.find(id); it != m_Visuals.end()) {
-    it->second.rect.snap(target);
+    it->second.rect.set_target(target);
   }
   if (zone == SnapZone::Maximize) {
     m_SnappedZones.erase(id);
@@ -903,7 +927,7 @@ bool WindowManager::handle_wm_shortcut(
             sit != m_SavedFloatingRects.end()) {
           m_Scene.set_window_geometry(focused, clamp_to_workarea(sit->second));
         }
-        sync_window_visual(focused, /*snap=*/true);
+        sync_window_visual(focused);
         m_SnappedZones.erase(focused);
         out_events.emplace_back(raster::SceneWindowAction{
             focused, raster::WindowChromeAction::ToggleMaximize});
@@ -913,7 +937,7 @@ bool WindowManager::handle_wm_shortcut(
             sit != m_SavedFloatingRects.end()) {
           m_Scene.set_window_geometry(focused, clamp_to_workarea(sit->second));
         }
-        sync_window_visual(focused, /*snap=*/true);
+        sync_window_visual(focused);
       } else {
         minimize_window(focused);
       }
@@ -1621,7 +1645,10 @@ WindowManager::process_input(const input::InputEvent &event) {
   for (const auto &ev : scene_events) {
     if (const auto *cfg = std::get_if<raster::SceneWindowConfigured>(&ev)) {
       if (const auto *w = m_Scene.find_window(cfg->surface_id)) {
-        if (auto it = m_Visuals.find(w->id); it != m_Visuals.end()) {
+        // Only an edge held by the pointer is followed exactly; maximizing
+        // and restoring glide.
+        if (auto it = m_Visuals.find(w->id);
+            it != m_Visuals.end() && m_Scene.resizing_window() == w->id) {
           it->second.rect.snap(w->geometry);
         }
         if (!w->maximized && !w->morphed_widget) {
@@ -1724,6 +1751,10 @@ bool WindowManager::tick(float dt_sec) {
     m_Scene.destroy_window(id);
   }
 
+  if (m_WorkareaShown.step(dt_sec)) {
+    active = true;
+  }
+
   // 3) Snap preview fade
   if (m_SnapPreviewAlpha.step(dt_sec)) {
     active = true;
@@ -1758,6 +1789,12 @@ bool WindowManager::tick(float dt_sec) {
 }
 
 void WindowManager::render_frame(raster::ICanvas2D &canvas) {
+  follow_screen_size();
+  const raster::RectF area = m_WorkareaShown.current();
+  if (m_PanelWidth && m_ScreenW > 0.0f) {
+    m_PanelWidth(m_ScreenW - area.x - area.width);
+  }
+
   // 1) Render stationary Desktop surfaces first
   for (const auto id : m_Scene.z_order()) {
     const auto *w = m_Scene.find_window(id);
@@ -1772,8 +1809,8 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
       m_Scene.window_theme().tokens.inner_corner_radius);
   const raster::Radii workarea_radii{0.0f, inner_r, 0.0f, 0.0f};
   canvas.save();
-  if (!m_Workarea.empty()) {
-    canvas.clip_rect(m_Workarea, workarea_radii);
+  if (!area.empty()) {
+    canvas.clip_rect(area, workarea_radii);
   }
   for (const auto id : m_Scene.z_order()) {
     const auto *w = m_Scene.find_window(id);
@@ -1826,8 +1863,8 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   // 3) Render visible workspace windows clipped to workarea (with concave inner corner)
   //    so floating and maximized windows never bleed over the monolithic `┐`-panel.
   canvas.save();
-  if (!m_Workarea.empty()) {
-    canvas.clip_rect(m_Workarea, workarea_radii);
+  if (!area.empty()) {
+    canvas.clip_rect(area, workarea_radii);
   }
   for (const auto id : m_Scene.z_order()) {
     const auto *w = m_Scene.find_window(id);
@@ -1894,22 +1931,22 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   // 3a) Concave `┐`-panel inner corner mask & directional light-falloff rim.
   //     Drawn over workspace windows so maximized/floating windows sit cleanly
   //     behind the rounded inner curve even under rectangular scissor clipping.
-  if (!m_Workarea.empty()) {
+  if (!area.empty()) {
     const auto st =
         raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
     const float r = std::min(
-        {inner_r, m_Workarea.width * 0.5f, m_Workarea.height * 0.5f});
+        {inner_r, area.width * 0.5f, area.height * 0.5f});
     if (r > 0.0f) {
       canvas.fill_inverted_corner(
-          raster::RectF{m_Workarea.x + m_Workarea.width - r, m_Workarea.y, r,
+          raster::RectF{area.x + area.width - r, area.y, r,
                         r},
           raster::Corner::TopRight, st.shell_bg);
     }
     canvas.save();
-    canvas.clip_rect(m_Workarea);
-    const raster::RectF rim_rect{m_Workarea.x - 1.0f, m_Workarea.y,
-                                 m_Workarea.width + 1.0f,
-                                 m_Workarea.height + 1.0f};
+    canvas.clip_rect(area);
+    const raster::RectF rim_rect{area.x - 1.0f, area.y,
+                                 area.width + 1.0f,
+                                 area.height + 1.0f};
     auto mix_col = [](raster::Color a, raster::Color b, float t) {
       auto m = [t](std::uint8_t x, std::uint8_t y) {
         return static_cast<std::uint8_t>(x + (y - x) * t);
@@ -1937,6 +1974,8 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
       continue;
     }
     canvas.save();
+    canvas.concat_transform(raster::Transform2D{ // rides on the sliding panel
+        1, 0, 0, 1, area.x + area.width - m_Workarea.x - m_Workarea.width, 0});
     canvas.clip_rect(w->geometry, raster::Radii{8.0f, 8.0f, 8.0f, 8.0f});
     m_Scene.paint_window(id, canvas);
     canvas.restore();

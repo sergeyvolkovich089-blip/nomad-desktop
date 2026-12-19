@@ -65,6 +65,8 @@ public:
     return m_Workspaces;
   }
 
+  /// Windows settle into the new area at once; on screen its edge, the side
+  /// panel beyond it and maximized windows glide there together.
   void set_workarea(raster::RectF workarea);
   [[nodiscard]] raster::RectF workarea() const noexcept { return m_Workarea; }
   void set_layout_config(LayoutConfig cfg);
@@ -180,6 +182,11 @@ public:
     m_WorkspaceDrop = std::move(fn);
   }
 
+  /// Told before every frame how wide the side panel is on screen right now.
+  void set_panel_width_listener(std::function<void(float)> fn) {
+    m_PanelWidth = std::move(fn);
+  }
+
   /// Tells the session which titlebar widgets `id` has now.
   void report_titlebar_widgets(raster::SurfaceId id);
 
@@ -257,7 +264,13 @@ private:
   void sync_group_chrome(const TabGroup &group);
 
   raster::CompositorScene &m_Scene;
+  /// A resized screen is followed at once, without the glide.
+  void follow_screen_size();
+
   raster::RectF m_Workarea;
+  SpringRect m_WorkareaShown; // what is painted while m_Workarea changes
+  float m_ScreenW = 0.0f, m_ScreenH = 0.0f;
+  std::function<void(float)> m_PanelWidth;
   LayoutConfig m_LayoutCfg;
   WorkspaceManager m_Workspaces;
   std::unique_ptr<IWindowGroupingPolicy> m_GroupingPolicy;

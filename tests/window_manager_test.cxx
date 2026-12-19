@@ -380,7 +380,7 @@ void test_familiar_window_muscle_memory() {
   const auto up_evs = manager.process_input(input::KeyInputEvent{
       input::KeyCode::Up, 0, 0, input::KeyAction::Pressed, input::ModSuper, 700'000'000ULL});
   CHECK(w1->maximized);
-  CHECK(std::abs(manager.visual_state(101)->rect.current().width - 1044.0f) < 1.0f);
+  CHECK(std::abs(manager.visual_state(101)->rect.target().width - 1044.0f) < 1.0f);
   bool saw_up_toggle = false;
   for (const auto &se : up_evs) {
     if (const auto *a = std::get_if<raster::SceneWindowAction>(&se);
@@ -395,7 +395,7 @@ void test_familiar_window_muscle_memory() {
       input::KeyCode::Down, 0, 0, input::KeyAction::Pressed, input::ModSuper, 720'000'000ULL});
   CHECK(!w1->maximized);
   CHECK(w1->decoration == protocol::DecorationMode::Themed);
-  CHECK(std::abs(manager.visual_state(101)->rect.current().width - 480.0f) < 1.0f);
+  CHECK(std::abs(manager.visual_state(101)->rect.target().width - 480.0f) < 1.0f);
   bool saw_down_toggle = false;
   for (const auto &se : down_evs) {
     if (const auto *a = std::get_if<raster::SceneWindowAction>(&se);
@@ -405,6 +405,56 @@ void test_familiar_window_muscle_memory() {
     }
   }
   CHECK(saw_down_toggle);
+
+  // Maximizing glides: on the way the frame is between both sizes, never past
+  // them by more than a hair, and it arrives.
+  for (int i = 0; i < 120; ++i) (void)manager.tick(1.0f / 60.0f);
+  const float small_w = manager.visual_state(101)->rect.current().width;
+  (void)manager.process_input(input::KeyInputEvent{
+      input::KeyCode::Up, 0, 0, input::KeyAction::Pressed, input::ModSuper, 740'000'000ULL});
+  CHECK(manager.visual_state(101)->rect.current().width == small_w);
+  bool between = false;
+  for (int i = 0; i < 60; ++i) {
+    (void)manager.tick(1.0f / 60.0f);
+    const float w = manager.visual_state(101)->rect.current().width;
+    between = between || (w > small_w + 50.0f && w < 1044.0f - 50.0f);
+    CHECK(w < 1044.0f * 1.02f);
+  }
+  CHECK(between);
+  CHECK(manager.visual_state(101)->rect.current().width == 1044.0f);
+
+  // The side panel closes: its edge and the maximized window move as one.
+  float panel = -1.0f;
+  manager.set_panel_width_listener([&](float w) { panel = w; });
+  raster::WindowCreateParams dp;
+  dp.id = 900;
+  dp.role = protocol::SurfaceRole::Desktop;
+  dp.decoration = protocol::DecorationMode::Custom;
+  dp.geometry = raster::RectF{0, 0, 1280, 720};
+  CHECK(scene.create_window(dp, nullptr) != nullptr);
+  auto draw = [&] {
+    raster::DisplayList dl;
+    manager.render_frame(dl);
+  };
+  draw();
+  CHECK(panel == 236.0f);
+  manager.set_workarea(raster::RectF{0, 40, 1240, 680});
+  draw();
+  CHECK(panel == 236.0f);
+  bool panel_between = false;
+  for (int i = 0; i < 60; ++i) {
+    (void)manager.tick(1.0f / 60.0f);
+    draw();
+    panel_between = panel_between || (panel > 60.0f && panel < 216.0f);
+    CHECK(std::abs(1280.0f - panel - manager.visual_state(101)->rect.current().width) < 0.6f);
+  }
+  CHECK(panel_between && panel == 40.0f);
+  // A resized screen is followed at once.
+  scene.set_window_geometry(900, raster::RectF{0, 0, 1600, 900});
+  manager.set_workarea(raster::RectF{0, 40, 1560, 860});
+  draw();
+  CHECK(panel == 40.0f);
+  CHECK(manager.visual_state(101)->rect.current().width == 1560.0f);
 
   std::cout << "   [PASS] Minimize, double-click maximize, Super+Arrows, Alt+Tab HUD & Alt+F4\n";
 }

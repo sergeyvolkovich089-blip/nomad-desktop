@@ -2650,7 +2650,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
             }
             engine.scene().set_window_maximized(a.surface_id, true);
             engine.scene().set_window_geometry(a.surface_id, a.workarea);
-            wm.sync_window_visual(a.surface_id, /*snap=*/true,
+            wm.sync_window_visual(a.surface_id, /*snap=*/false,
                                   /*update_saved_floating=*/false);
           } else {
             engine.scene().set_window_maximized(a.surface_id, false);
@@ -2661,7 +2661,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
                   wm.saved_floating_rect(a.surface_id)
                       .value_or(raster::RectF{80.0f, 60.0f, 560.0f, 420.0f}));
               engine.scene().set_window_geometry(a.surface_id, restore);
-              wm.sync_window_visual(a.surface_id, /*snap=*/true,
+              wm.sync_window_visual(a.surface_id, /*snap=*/false,
                                     /*update_saved_floating=*/true);
             }
           }

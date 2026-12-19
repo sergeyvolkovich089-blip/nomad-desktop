@@ -271,7 +271,7 @@ void test_apply_wm_action_and_malformed_ids() {
   }
   assert(w55->maximized);
   assert(w55->decoration == protocol::DecorationMode::Custom);
-  const auto max_vis = wm_inst.visual_state(55)->rect.current();
+  const auto max_vis = wm_inst.visual_state(55)->rect.target();
   assert(max_vis.width == w55->geometry.width);
   assert(max_vis.height == w55->geometry.height);
 
@@ -281,8 +281,8 @@ void test_apply_wm_action_and_malformed_ids() {
   assert(!w55->maximized);
   assert(w55->decoration == protocol::DecorationMode::Themed);
   assert(w55->geometry.width == 520.0f);
-  assert(wm_inst.visual_state(55)->rect.current().width == 520.0f);
-  assert(wm_inst.visual_state(55)->rect.current().x == w55->geometry.x);
+  assert(wm_inst.visual_state(55)->rect.target().width == 520.0f);
+  assert(wm_inst.visual_state(55)->rect.target().x == w55->geometry.x);
 }
 
 void test_system_board_actions_and_flow_transformers() {
