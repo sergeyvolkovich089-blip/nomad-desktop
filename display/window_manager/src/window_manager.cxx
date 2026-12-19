@@ -1935,7 +1935,13 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   // 3a) Concave `┐`-panel inner corner mask & directional light-falloff rim.
   //     Drawn over workspace windows so maximized/floating windows sit cleanly
   //     behind the rounded inner curve even under rectangular scissor clipping.
-  if (!area.empty() && !m_Scene.shared_resources().glass().active()) {
+  const raster::Glass &glass = m_Scene.shared_resources().glass();
+  if (!area.empty() && glass.active()) {
+    const float r = std::min({inner_r, area.width * 0.5f, area.height * 0.5f});
+    glass.inverted_corner(canvas,
+                          raster::RectF{area.x + area.width - r, area.y, r, r},
+                          raster::Corner::TopRight, raster::GlassTint::Shell);
+  } else if (!area.empty()) {
     const auto st =
         raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
     const float r = std::min(

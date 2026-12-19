@@ -202,6 +202,15 @@ public:
     restore();
   }
 
+  /// fill_inverted_corner() with an image laid over `image_rect`.
+  virtual void draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                          RectF corner_box, Corner corner) {
+    (void)image_id;
+    (void)image_rect;
+    (void)corner_box;
+    (void)corner;
+  }
+
   /// Uploads or updates an RGBA8888 image backing `image_id` in the backend.
   virtual void upload_image(ImageId image_id, const ImageBitmap &bitmap) = 0;
   virtual void release_image(ImageId image_id) = 0;

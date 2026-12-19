@@ -707,6 +707,12 @@ void test_glass_themes() {
       const auto made = glass.backdrop().generation;
       glass.prepare(st, 1280, 720, nullptr, 0, {});
       CHECK(glass.backdrop().generation == made); // not made anew every frame
+      raster::DisplayList corner;
+      glass.inverted_corner(corner, raster::RectF{1222, 40, 18, 18},
+                            raster::Corner::TopRight, raster::GlassTint::Shell);
+      CHECK(corner.command_count() == 1);
+      const auto *cut = std::get_if<raster::CmdFillInvertedCorner>(&corner.commands()[0]);
+      CHECK(cut != nullptr && cut->image_id != 0 && cut->image_rect.width == 1280.0f);
       raster::ImageId id = 7;
       for (const auto &w : walls) {
         glass.prepare(st, 1280, 720, &w, ++id, raster::RectF{0, 0, 1280, 720});

@@ -50,6 +50,8 @@ struct CmdFillInvertedCorner {
   RectF corner_box;
   Corner corner = Corner::TopRight;
   Color color;
+  ImageId image_id = 0; // set: filled with this image instead of `color`
+  RectF image_rect{};
 };
 struct CmdDrawBoxShadow {
   BoxShadow shadow;
@@ -134,6 +136,8 @@ public:
                   float opacity = 1.0f) override;
   void draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
                          Radii radii = {}) override;
+  void draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                  RectF corner_box, Corner corner) override;
   void upload_image(ImageId image_id, const ImageBitmap &bitmap) override;
   void release_image(ImageId image_id) override;
   void draw_scrollbar(RectF track_rect, RectF thumb_rect, Color track_color,

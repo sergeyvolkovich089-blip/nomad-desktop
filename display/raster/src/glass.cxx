@@ -10,8 +10,10 @@ namespace giraffa::raster {
 
 namespace {
 
-constexpr ImageId kBlurredId = (ImageId{1} << 62) | 1;
-constexpr ImageId kGradientId = (ImageId{1} << 62) | 2;
+constexpr ImageId kGradientId = (ImageId{1} << 62) | 1;
+constexpr ImageId pane_id(GlassTint t) noexcept {
+  return (ImageId{1} << 62) | (2 + static_cast<ImageId>(t));
+}
 constexpr std::uint32_t kWidth = 160; // of the blurred copy
 constexpr int kBlurRadius = 3;        // per pass, in its pixels
 constexpr float kMinContrast = 4.8f;
@@ -218,19 +220,34 @@ void Glass::prepare(const ShellStyle &st, float w, float h, const ImageBitmap *w
   m_Tints = {readable(st.glass_shell, m_Blurred, inks),
              readable(st.glass_sheet, m_Blurred, inks),
              readable(st.glass_pop, m_Blurred, inks)};
+  for (std::size_t i = 0; i < m_Panes.size(); ++i) {
+    m_Panes[i] = m_Blurred;
+    for (std::uint32_t y = 0; y < m_Blurred.height; ++y) {
+      for (std::uint32_t x = 0; x < m_Blurred.width; ++x) {
+        set_pixel(m_Panes[i], x, y,
+                  over(pixel(m_Blurred, x, y), m_Tints[i], m_Tints[i].a / 255.0f));
+      }
+    }
+  }
 }
 
 void Glass::upload(ICanvas2D &canvas) const {
   if (!m_On) return;
-  canvas.upload_image(kBlurredId, m_Blurred);
+  for (const auto t : {GlassTint::Shell, GlassTint::Sheet, GlassTint::Pop}) {
+    canvas.upload_image(pane_id(t), m_Panes[static_cast<std::size_t>(t)]);
+  }
   if (m_Key.image == 0) canvas.upload_image(kGradientId, m_Gradient);
 }
 
 void Glass::pane(ICanvas2D &canvas, RectF r, Radii radii, GlassTint t,
                  std::optional<RectF> screen) const {
   if (!m_On || r.empty()) return;
-  canvas.draw_image_region(kBlurredId, screen.value_or(RectF{0, 0, m_W, m_H}), r, radii);
-  canvas.fill_rect(r, radii, tint(t));
+  canvas.draw_image_region(pane_id(t), screen.value_or(RectF{0, 0, m_W, m_H}), r, radii);
+}
+
+void Glass::inverted_corner(ICanvas2D &canvas, RectF box, Corner corner, GlassTint t) const {
+  if (!m_On || box.empty()) return;
+  canvas.draw_image_inverted_corner(pane_id(t), screen(), box, corner);
 }
 
 void Glass::paint_gradient(ICanvas2D &canvas) const {

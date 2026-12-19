@@ -41,7 +41,12 @@ void DisplayList::replay_commands(ICanvas2D &target) const {
           } else if constexpr (std::is_same_v<T, CmdDrawGradientBorder>) {
             target.draw_gradient_border(c.rect, c.radius, c.width, c.gradient);
           } else if constexpr (std::is_same_v<T, CmdFillInvertedCorner>) {
-            target.fill_inverted_corner(c.corner_box, c.corner, c.color);
+            if (c.image_id == 0) {
+              target.fill_inverted_corner(c.corner_box, c.corner, c.color);
+            } else {
+              target.draw_image_inverted_corner(c.image_id, c.image_rect,
+                                                c.corner_box, c.corner);
+            }
           } else if constexpr (std::is_same_v<T, CmdDrawBoxShadow>) {
             target.draw_box_shadow(c.shadow);
           } else if constexpr (std::is_same_v<T, CmdDrawText>) {
@@ -112,7 +117,13 @@ void DisplayList::draw_gradient_border(RectF rect, Radii radius, float width,
 
 void DisplayList::fill_inverted_corner(RectF corner_box, Corner corner,
                                        Color color) {
-  m_Commands.emplace_back(CmdFillInvertedCorner{corner_box, corner, color});
+  m_Commands.emplace_back(CmdFillInvertedCorner{corner_box, corner, color, 0, {}});
+}
+
+void DisplayList::draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                             RectF corner_box, Corner corner) {
+  m_Commands.emplace_back(
+      CmdFillInvertedCorner{corner_box, corner, {}, image_id, image_rect});
 }
 
 void DisplayList::draw_box_shadow(const BoxShadow &shadow) {

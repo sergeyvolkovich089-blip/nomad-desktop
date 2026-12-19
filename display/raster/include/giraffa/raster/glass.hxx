@@ -18,7 +18,8 @@ enum class GlassTint : std::uint8_t {
 
 /// The glass of a theme with a `[glass]` section. One small blurred copy of
 /// the wallpaper is made when the wallpaper or screen changes; a pane is a cut
-/// of it, in place, under a tint. The cut is opaque, so glass shows only the
+/// of it, in place, already tinted: one layer, so that its smooth edges leave
+/// no fringe. The cut is opaque, so glass shows only the
 /// wallpaper and never the windows below or their text.
 class Glass {
 public:
@@ -35,6 +36,8 @@ public:
   /// Paints a pane. `screen` is the whole screen in current coordinates.
   void pane(ICanvas2D &canvas, RectF r, Radii radii, GlassTint tint,
             std::optional<RectF> screen = std::nullopt) const;
+  /// The same glass in the hollow of a rounded inner corner.
+  void inverted_corner(ICanvas2D &canvas, RectF box, Corner corner, GlassTint tint) const;
   /// The theme's gradient over the whole screen, when there is no wallpaper.
   void paint_gradient(ICanvas2D &canvas) const;
 
@@ -58,6 +61,7 @@ private:
   Key m_Key;
   float m_W = 0, m_H = 0;
   ImageBitmap m_Blurred;
+  std::array<ImageBitmap, 3> m_Panes; // m_Blurred under each tint
   ImageBitmap m_Gradient;
   std::array<Color, 3> m_Tints{};
 };

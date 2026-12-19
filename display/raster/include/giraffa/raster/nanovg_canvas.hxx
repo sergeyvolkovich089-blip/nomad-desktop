@@ -51,6 +51,8 @@ public:
                   float opacity = 1.0f) override;
   void draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
                          Radii radii = {}) override;
+  void draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                  RectF corner_box, Corner corner) override;
   void upload_image(ImageId image_id, const ImageBitmap &bitmap) override;
   void release_image(ImageId image_id) override;
   void draw_scrollbar(RectF track_rect, RectF thumb_rect, Color track_color,
@@ -59,6 +61,7 @@ public:
   void draw_combobox_chevron(RectF rect, Color color) override;
 
 private:
+  void inverted_corner_path(RectF corner_box, Corner corner);
   struct CachedImage {
     int nvg_handle = 0;
     std::uint32_t width = 0;

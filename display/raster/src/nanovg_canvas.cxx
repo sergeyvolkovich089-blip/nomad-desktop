@@ -254,10 +254,26 @@ void NanoVGCanvas::fill_inverted_corner(RectF corner_box, Corner corner,
   if (m_Ctx == nullptr || corner_box.empty() || color.is_transparent()) {
     return;
   }
-  const float r = std::min(corner_box.width, corner_box.height);
-  if (r <= 0.0f) {
+  inverted_corner_path(corner_box, corner);
+  nvgFillColor(m_Ctx, to_nvg_color(color));
+  nvgFill(m_Ctx);
+}
+
+void NanoVGCanvas::draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                              RectF corner_box, Corner corner) {
+  const auto it = m_Images.find(image_id);
+  if (m_Ctx == nullptr || corner_box.empty() || image_rect.empty() ||
+      it == m_Images.end() || it->second.nvg_handle == 0) {
     return;
   }
+  inverted_corner_path(corner_box, corner);
+  nvgFillPaint(m_Ctx, nvgImagePattern(m_Ctx, image_rect.x, image_rect.y, image_rect.width,
+                                      image_rect.height, 0.0f, it->second.nvg_handle, 1.0f));
+  nvgFill(m_Ctx);
+}
+
+void NanoVGCanvas::inverted_corner_path(RectF corner_box, Corner corner) {
+  const float r = std::min(corner_box.width, corner_box.height);
   const float x = corner_box.x;
   const float y = corner_box.y;
   constexpr float kHalfPi = NVG_PI * 0.5f;
@@ -290,8 +306,6 @@ void NanoVGCanvas::fill_inverted_corner(RectF corner_box, Corner corner,
     break;
   }
   nvgClosePath(m_Ctx);
-  nvgFillColor(m_Ctx, to_nvg_color(color));
-  nvgFill(m_Ctx);
 }
 
 void NanoVGCanvas::draw_box_shadow(const BoxShadow &shadow) {
