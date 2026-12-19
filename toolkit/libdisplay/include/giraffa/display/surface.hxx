@@ -95,6 +95,9 @@ public:
   [[nodiscard]] ipc::TransportStatus
   set_decoration_mode(protocol::DecorationMode mode);
   [[nodiscard]] ipc::TransportStatus set_title(std::string_view title);
+  /// Asks the user to look at this window without taking the focus (a dot in
+  /// the side panel). Ignored while the window is in front.
+  [[nodiscard]] ipc::TransportStatus request_attention(bool active = true);
   [[nodiscard]] ipc::TransportStatus set_geometry(protocol::Rect rect);
   [[nodiscard]] ipc::TransportStatus set_locale(const i18n::LocaleId &locale);
   [[nodiscard]] ipc::TransportStatus ack_configure(std::uint64_t serial);

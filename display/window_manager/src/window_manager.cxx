@@ -87,6 +87,23 @@ void WindowManager::attach_default_wayland_widgets(raster::SurfaceId id) {
   };
 
   m_Scene.set_window_titlebar_widgets(id, {std::move(snap_widget)});
+  report_titlebar_widgets(id);
+}
+
+void WindowManager::report_titlebar_widgets(raster::SurfaceId id) {
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr) {
+    return;
+  }
+  auto widgets = w->titlebar_widgets;
+  for (auto &lw : widgets) {
+    if (w->chrome && !lw.i18n_key.empty()) {
+      lw.label = w->chrome->widget_text(lw.widget_id);
+    }
+  }
+  ShellHookEvent ev{ShellHookKind::TitlebarWidgetsChanged, id};
+  ev.widgets = std::move(widgets);
+  m_PendingShellHooks.push_back(std::move(ev));
 }
 
 void WindowManager::manage_window(raster::SurfaceId id,

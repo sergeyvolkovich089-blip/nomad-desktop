@@ -81,6 +81,14 @@ table SetSurfaceLocale {
   locale: LocaleInfo;
 }
 
+/// The app wants the user to look at this window. It never takes the focus: the
+/// shell marks the window (and its workspace) until the user looks at it. A
+/// window that is already in front is not marked. `active = false` withdraws it.
+table RequestAttention {
+  surface_id: uint64;
+  active: bool = true;
+}
+
 union ClientMessage {
   Hello,
   CreateSurface,
@@ -109,6 +117,7 @@ union ClientMessage {
   PublishShellItem,
   RequestFilePick,
   CompleteFilePick,
+  RequestAttention,
 }
 
 enum ShellItemSlot : ubyte { Tray = 0, QuickSettings = 1 }

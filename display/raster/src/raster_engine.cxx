@@ -299,6 +299,7 @@ bool references_only_own_surfaces(const protocol::ClientEnvelope &env,
     GIRAFFA_OWN_SURFACE(SetSurfaceLocale)
     GIRAFFA_OWN_SURFACE(SetDecorationMode)
     GIRAFFA_OWN_SURFACE(SetTitlebarWidgets)
+    GIRAFFA_OWN_SURFACE(RequestAttention)
     GIRAFFA_OWN_SURFACE(SubmitStateSnapshot)
 #undef GIRAFFA_OWN_SURFACE
 #define GIRAFFA_OWN_SURFACE_OR_NONE(Type)                                      \
@@ -568,6 +569,17 @@ bool RasterEngine::handle_client_packet_impl(
         req->locale() ? decode_locale_fb(req->locale())
                       : m_Scene.system_locale();
     return m_Scene.set_window_locale(req->surface_id(), loc);
+  }
+
+  case protocol::ClientMessage::RequestAttention: {
+    // Nothing changes in the scene: the session marks the window in the panel.
+    const auto *req = env->payload_as_RequestAttention();
+    if (req == nullptr || m_Scene.find_window(req->surface_id()) == nullptr) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+                 "Unknown surface in RequestAttention");
+      return false;
+    }
+    return true;
   }
 
   case protocol::ClientMessage::SetTitlebarWidgets: {

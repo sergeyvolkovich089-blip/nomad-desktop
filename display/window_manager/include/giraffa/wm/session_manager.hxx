@@ -14,6 +14,7 @@
 #include <giraffa/wm/workspace.hxx>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,6 +42,7 @@ struct SessionWindowInfo {
   bool minimized = false;
   bool focused = false;
   WorkspaceId workspace = 0;
+  bool attention = false; // asked the user to look, not looked at yet
 };
 
 /// Filer: the file manager, also the system's Powerbox file picker.
@@ -294,6 +296,9 @@ public:
                                                std::string app_id = {},
                                                bool is_widget = false);
   void on_window_title_changed(raster::SurfaceId id, std::string title);
+  /// The app wants the user to look at `id` (or no longer does). Ignored for a
+  /// window that is in front already. Returns true if the panel changed.
+  bool set_attention(raster::SurfaceId id, bool active);
   std::vector<SessionAction> on_window_destroyed(raster::SurfaceId id);
 
   // ---- Shell UI & WM Hooks ----
@@ -560,6 +565,11 @@ private:
   bool handle_shell_input(const input::InputEvent &ev,
                           std::vector<SessionAction> &out_actions);
   std::vector<input::KeyCode> m_ConsumedKeys; // held, and their press was ours
+  /// In front of the user: focused, not minimized, on the active workspace.
+  [[nodiscard]] bool is_seen(const SessionWindowInfo &w) const noexcept;
+  /// Windows looked at since the last event no longer ask for attention.
+  void settle_attention() noexcept;
+  std::map<raster::SurfaceId, std::vector<objects::LiveWidget>> m_TitlebarWidgets;
   std::vector<TabGroupInfo> m_TabGroups; // mirrors the WM (TabGroupChanged)
   [[nodiscard]] const TabGroupInfo *tab_group_of(raster::SurfaceId id) const noexcept;
   void forget_tab(raster::SurfaceId id);

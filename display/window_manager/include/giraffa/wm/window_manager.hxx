@@ -33,6 +33,8 @@ enum class ShellHookKind : std::uint8_t {
   /// A tab group changed: `surface_id` is its active tab, `members` all tabs in
   /// order. Fewer than two members: that window is not in a group any more.
   TabGroupChanged = 9,
+  /// The app replaced its titlebar widgets (`widgets`, labels translated).
+  TitlebarWidgetsChanged = 10,
 };
 
 struct ShellHookEvent {
@@ -40,6 +42,7 @@ struct ShellHookEvent {
   raster::SurfaceId surface_id = 0;
   WorkspaceId workspace_id = 0;
   std::vector<raster::SurfaceId> members{};
+  std::vector<objects::LiveWidget> widgets{};
 };
 
 /// OS-agnostic Window Manager operating over a CompositorScene.
@@ -176,6 +179,9 @@ public:
       std::function<std::optional<WorkspaceId>(float, float, bool)> fn) {
     m_WorkspaceDrop = std::move(fn);
   }
+
+  /// Tells the session which titlebar widgets `id` has now.
+  void report_titlebar_widgets(raster::SurfaceId id);
 
   /// The layout menu under a window's maximize button, if open.
   [[nodiscard]] std::optional<raster::RectF> snap_menu_rect() const noexcept;

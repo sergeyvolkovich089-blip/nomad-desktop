@@ -1,6 +1,7 @@
 #include <giraffa/wayland/frontend.hxx>
 
 #include "cursor-shape-v1-server-protocol.h"
+#include "xdg-activation-v1-server-protocol.h"
 #include "xdg-decoration-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 
@@ -235,6 +236,8 @@ public:
                             &Frontend::bind_decoration_manager) != nullptr &&
            wl_global_create(m_Display, &wp_cursor_shape_manager_v1_interface, 1, this,
                             &Frontend::bind_cursor_shape) != nullptr &&
+           wl_global_create(m_Display, &xdg_activation_v1_interface, 1, this,
+                            &Frontend::bind_activation) != nullptr &&
            wl_global_create(m_Display, &wl_data_device_manager_interface, 3, this,
                             &Frontend::bind_data_device_manager) != nullptr;
   }
@@ -1363,6 +1366,62 @@ private:
       emit(CursorChanged{s->xdg->role_id, css_cursor_name(shape)});
     }
   }
+
+  // ---- xdg_activation_v1: "bring me to front" becomes a mark in the panel ---
+
+  static void bind_activation(wl_client *client, void *data, std::uint32_t version,
+                              std::uint32_t id) {
+    static const struct xdg_activation_token_v1_interface token_impl = {
+        .set_serial = [](wl_client *, wl_resource *, std::uint32_t, wl_resource *) {},
+        .set_app_id = [](wl_client *, wl_resource *, const char *) {},
+        .set_surface = [](wl_client *, wl_resource *, wl_resource *) {},
+        .commit =
+            [](wl_client *, wl_resource *r) {
+              auto *fe = data_of<Frontend>(r);
+              if (fe == nullptr) {
+                wl_resource_post_error(r, XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED,
+                                       "token already committed");
+                return;
+              }
+              // Tokens grant nothing here, so they need not be secret.
+              const std::string token = "giraffa-" + std::to_string(++fe->m_TokenSeq);
+              xdg_activation_token_v1_send_done(r, token.c_str());
+              wl_resource_set_user_data(r, nullptr);
+            },
+        .destroy = destroy_resource,
+    };
+    static const struct xdg_activation_v1_interface impl = {
+        .destroy = destroy_resource,
+        .get_activation_token =
+            [](wl_client *c, wl_resource *res, std::uint32_t tid) {
+              auto *r = wl_resource_create(c, &xdg_activation_token_v1_interface,
+                                           wl_resource_get_version(res), tid);
+              if (r == nullptr) {
+                wl_client_post_no_memory(c);
+                return;
+              }
+              wl_resource_set_implementation(r, &token_impl, data_of<Frontend>(res),
+                                             nullptr);
+            },
+        .activate =
+            [](wl_client *, wl_resource *res, const char *, wl_resource *surface) {
+              const auto *s = data_of<Surface>(surface);
+              if (s != nullptr && s->xdg != nullptr && s->xdg->toplevel != nullptr &&
+                  s->xdg->toplevel->mapped) {
+                data_of<Frontend>(res)->emit(
+                    ToplevelAttentionRequested{s->xdg->toplevel->id});
+              }
+            },
+    };
+    wl_resource *r = wl_resource_create(client, &xdg_activation_v1_interface,
+                                        static_cast<int>(version), id);
+    if (r == nullptr) {
+      wl_client_post_no_memory(client);
+      return;
+    }
+    wl_resource_set_implementation(r, &impl, data, nullptr);
+  }
+  std::uint64_t m_TokenSeq = 0;
 
   // ---- wl_data_device_manager: accepted, no transfers yet -------------------
   // (The DE's clipboard / drag-and-drop between Wayland and Giraffa apps will

@@ -1136,6 +1136,20 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         }
       }
 
+      // A titlebar widget of a maximized window, shown in the shell's top bar.
+      if (is_left && hit->content->kind() == ContentKind::Native) {
+        if (auto snap = hit->content->presentation_snapshot()) {
+          for (const auto &e : snap->entries) {
+            if (e.owner_surface_id != 0 && e.bounds.contains(cx, cy)) {
+              m_Grab = PendingDragGrab{e.owner_surface_id, e.titlebar_widget_id,
+                                       e.presentation, ev.x, ev.y,
+                                       /*from_chrome=*/true};
+              return;
+            }
+          }
+        }
+      }
+
       // Check if pressing on a draggable Live Presentation in Mode 2 or Native shell (when not in expectation mode)
       if (is_left && !m_ActiveExpectation.active() &&
           (hit->content->kind() == ContentKind::Document ||

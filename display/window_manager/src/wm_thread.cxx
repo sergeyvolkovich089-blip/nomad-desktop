@@ -206,6 +206,7 @@ void WindowManagerThread::thread_main() {
       // Capture surface creation & title updates so WM manages grouping and tab labels
       std::optional<raster::SurfaceId> maybe_created;
       std::optional<raster::SurfaceId> maybe_retitled;
+      std::optional<raster::SurfaceId> maybe_widgets;
       if (const auto *env = protocol::decode_client_envelope(pkt.payload)) {
         if (env->payload_type() == protocol::ClientMessage::CreateSurface) {
           if (const auto *cs = env->payload_as_CreateSurface()) {
@@ -215,6 +216,11 @@ void WindowManagerThread::thread_main() {
                    protocol::ClientMessage::SetSurfaceTitle) {
           if (const auto *st = env->payload_as_SetSurfaceTitle()) {
             maybe_retitled = st->surface_id();
+          }
+        } else if (env->payload_type() ==
+                   protocol::ClientMessage::SetTitlebarWidgets) {
+          if (const auto *tw = env->payload_as_SetTitlebarWidgets()) {
+            maybe_widgets = tw->surface_id();
           }
         }
       }
@@ -233,6 +239,9 @@ void WindowManagerThread::thread_main() {
       }
       if (ok && maybe_retitled.has_value()) {
         wm.refresh_group_tabs(*maybe_retitled);
+      }
+      if (ok && maybe_widgets.has_value()) {
+        wm.report_titlebar_widgets(*maybe_widgets);
       }
     }
     for (const auto &[wid, old_g] : pre_pkt_geoms) {

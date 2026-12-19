@@ -57,6 +57,9 @@ struct PresentationHitEntry {
   std::vector<std::string> accepted_drop_types;
   /// Non-empty when this entry originates from a WM titlebar Live Widget.
   std::string titlebar_widget_id;
+  /// Set when the shell shows another window's titlebar widget (the merged
+  /// header of a maximized window): clicks and drags belong to that window.
+  std::uint64_t owner_surface_id = 0;
 };
 
 /// Immutable snapshot of all Live Presentations and drop targets in a surface.

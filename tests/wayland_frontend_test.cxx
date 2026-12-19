@@ -8,6 +8,7 @@
 #include <giraffa/wm/window_manager.hxx>
 
 #include "cursor-shape-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -47,6 +48,7 @@ struct TestClient {
   zxdg_decoration_manager_v1 *deco_mgr = nullptr;
   wp_cursor_shape_manager_v1 *cursor_mgr = nullptr;
   wl_data_device_manager *ddm = nullptr;
+  xdg_activation_v1 *activation = nullptr;
   wl_surface *surface = nullptr;
   xdg_surface *xsurface = nullptr;
   xdg_toplevel *toplevel = nullptr;
@@ -83,6 +85,9 @@ const wl_registry_listener kRegistry = {
           } else if (i == "wp_cursor_shape_manager_v1") {
             c->cursor_mgr = static_cast<wp_cursor_shape_manager_v1 *>(
                 wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1));
+          } else if (i == "xdg_activation_v1") {
+            c->activation = static_cast<xdg_activation_v1 *>(
+                wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1));
           } else if (i == "wl_data_device_manager") {
             c->ddm = static_cast<wl_data_device_manager *>(
                 wl_registry_bind(reg, name, &wl_data_device_manager_interface, 3));
@@ -627,7 +632,8 @@ void test_popups_decorations_cursors() {
   c.registry = wl_display_get_registry(c.display);
   wl_registry_add_listener(c.registry, &kRegistry, &c);
   CHECK(pump_until(*fe, c, [&] {
-    return c.compositor && c.shm && c.wm_base && c.seat && c.deco_mgr && c.cursor_mgr && c.ddm;
+    return c.compositor && c.shm && c.wm_base && c.seat && c.deco_mgr && c.cursor_mgr && c.ddm &&
+           c.activation;
   }));
   SeatLog log;
   log.pointer = wl_seat_get_pointer(c.seat);
@@ -669,6 +675,30 @@ void test_popups_decorations_cursors() {
   };
   CHECK(pump_until(*fe, c, [&] { apply_all(); return top != 0; }));
   scene.set_window_focused(top);
+
+  // xdg_activation: the app gets a token and asks to be brought to front.
+  static const xdg_activation_token_v1_listener kToken = {
+      .done = [](void *data, xdg_activation_token_v1 *, const char *t) {
+        *static_cast<std::string *>(data) = t;
+      }};
+  std::string token;
+  auto *tok = xdg_activation_v1_get_activation_token(c.activation);
+  xdg_activation_token_v1_add_listener(tok, &kToken, &token);
+  xdg_activation_token_v1_commit(tok);
+  CHECK(pump_until(*fe, c, [&] { return !token.empty(); }));
+  wl_surface *bare = wl_compositor_create_surface(c.compositor);
+  xdg_activation_v1_activate(c.activation, token.c_str(), bare); // no window: ignored
+  xdg_activation_v1_activate(c.activation, token.c_str(), c.surface);
+  std::vector<raster::SurfaceId> asked;
+  CHECK(pump_until(*fe, c, [&] {
+    for (auto &e : fe->take_events()) {
+      if (const auto *a = std::get_if<wayland::ToplevelAttentionRequested>(&e)) {
+        asked.push_back(a->id);
+      }
+    }
+    return !asked.empty();
+  }));
+  CHECK(asked == std::vector<raster::SurfaceId>{top});
   fe->post(wayland::ConfigureToplevel{top, 300, 200, true, false});
   CHECK(pump_until(*fe, c, [&] { return log.kb_enter == 1; }));
 

@@ -585,7 +585,8 @@ void test_tab_groups_and_launcher_grid() {
 
   // Closing a tab dissolves a group of two.
   (void)sm.on_window_destroyed(3);
-  for (const auto &d : sm.build_shell_model()->dock) CHECK_W(d.group == 0);
+  m = sm.build_shell_model();
+  for (const auto &d : m->dock) CHECK_W(d.group == 0);
 
   // Launcher: programs only, recent first, arrows move by cell.
   std::vector<wm::SessionAppEntry> apps;
@@ -754,6 +755,128 @@ void test_moving_windows_between_workspaces() {
   const auto close = sm.handle_shell_click("close-win-12");
   CHECK_W(close.size() == 1 &&
           std::holds_alternative<wm::SessionActionCloseWindow>(close[0]));
+}
+
+void test_attention_dot() {
+  auto sm = make_test_session();
+  auto focus = [&](raster::SurfaceId id) {
+    (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::FocusChanged, id});
+  };
+  auto marked = [&](raster::SurfaceId id) {
+    const auto model = sm.build_shell_model();
+    for (const auto &d : model->dock) {
+      if (d.surface_id == id) return d.attention;
+    }
+    return false;
+  };
+  (void)sm.on_window_created(1, "A", "a");
+  (void)sm.on_window_created(2, "B", "b");
+
+  CHECK_W(!sm.set_attention(2, true)); // in front already
+  CHECK_W(!sm.set_attention(99, true));
+  CHECK_W(sm.set_attention(1, true) && marked(1) && !marked(2));
+  CHECK_W(!sm.set_attention(1, true)); // nothing new
+  CHECK_W(sm.set_attention(1, false) && !marked(1));
+
+  // Looking at the window is the answer; it does not come back afterwards.
+  (void)sm.set_attention(1, true);
+  focus(1);
+  CHECK_W(!marked(1));
+  focus(2);
+  CHECK_W(!marked(1));
+
+  // On another workspace: the number is marked, until one looks at the window.
+  (void)sm.set_attention(1, true);
+  (void)sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::WindowMovedWorkspace, 1, 1});
+  auto m = sm.build_shell_model();
+  CHECK_W(m->boards[1].attention && !m->boards[0].attention);
+  (void)sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::WorkspaceSwitched, 1, 1});
+  m = sm.build_shell_model();
+  CHECK_W(!m->boards[1].attention && marked(1));
+  focus(1);
+  CHECK_W(!marked(1));
+}
+
+void test_merged_header_hosts_app_widgets() {
+  auto sm = make_test_session();
+  raster::RasterEngine engine;
+  CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
+                                            std::string(GIRAFFA_PROJECT_ROOT) +
+                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
+  CHECK_W(engine.register_native_surface(9000, raster::RectF{0, 0, 1280, 720}, shell,
+                                         protocol::SurfaceRole::Desktop));
+  raster::WindowCreateParams wp;
+  wp.id = 5;
+  wp.title = "Filer";
+  wp.app_id = "giraffa-filer";
+  wp.geometry = raster::RectF{100, 100, 500, 300};
+  (void)engine.scene().create_window(wp, nullptr);
+  w.manage_window(5);
+  (void)sm.on_window_created(5, "Filer", "giraffa-filer");
+  auto sync = [&] {
+    for (const auto &hk : w.drain_shell_hooks()) {
+      for (const auto &a : sm.handle_shell_hook(hk)) {
+        (void)wm::apply_wm_action(a, engine, w, 9000);
+      }
+    }
+  };
+  objects::LiveWidget dir, log;
+  dir.widget_id = "new-dir";
+  dir.label = "+Dir";
+  log.widget_id = "log";
+  log.label = "Log";
+  log.presentation = objects::LivePresentation{};
+  log.presentation->object_type = "text/plain";
+  log.presentation->object_uri = "giraffa://log";
+  CHECK_W(engine.scene().set_window_titlebar_widgets(5, {dir, log}));
+  w.report_titlebar_widgets(5);
+  sync();
+  for (const auto &a : sm.handle_shell_hook(
+           wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 5})) {
+    (void)wm::apply_wm_action(a, engine, w, 9000);
+  }
+  const auto m = sm.build_shell_model();
+  CHECK_W(m->merged.active && m->merged.surface_id == 5 && m->merged.widgets.size() == 2);
+  shell->set_model(m);
+  raster::DisplayList dl;
+  shell->paint(dl, raster::RectF{0, 0, 1280, 720});
+  auto center = [&](const std::string &id) {
+    for (const auto &h : shell->hits()) {
+      if (h.id == id) {
+        return std::pair{h.rect.x + h.rect.width / 2, h.rect.y + h.rect.height / 2};
+      }
+    }
+    CHECK_W(false);
+    return std::pair{0.0f, 0.0f};
+  };
+  std::vector<std::string> activated;
+  auto feed = [&](const input::InputEvent &ev) {
+    for (const auto &e : w.process_input(ev)) {
+      if (const auto *a = std::get_if<raster::SceneTitlebarWidgetActivated>(&e)) {
+        CHECK_W(a->surface_id == 5);
+        activated.push_back(a->widget_id);
+      }
+    }
+  };
+  // A click reaches the app exactly like one in its own titlebar.
+  const auto [x, y] = center("merged-widget-new-dir");
+  feed(input::PointerButtonEvent{0, input::ButtonAction::Pressed, x, y, 0, 1});
+  feed(input::PointerButtonEvent{0, input::ButtonAction::Released, x, y, 0, 2});
+  CHECK_W(activated == std::vector<std::string>{"new-dir"});
+  // A widget that carries an object can be dragged out.
+  const auto [lx, ly] = center("merged-widget-log");
+  feed(input::PointerButtonEvent{0, input::ButtonAction::Pressed, lx, ly, 0, 3});
+  feed(input::PointerMoveEvent{lx + 30, ly + 200, 0, 4});
+  CHECK_W(engine.scene().is_dragging());
+  feed(input::PointerButtonEvent{0, input::ButtonAction::Released, lx + 30, ly + 200, 0, 5});
+  CHECK_W(activated.size() == 1);
+
+  (void)sm.on_window_destroyed(5);
+  CHECK_W(sm.build_shell_model()->merged.widgets.empty());
 }
 
 void test_layout_menu_on_maximize_button() {
@@ -1527,6 +1650,8 @@ int main() {
   test_overlay_input_goes_past_windows();
   test_moving_windows_between_workspaces();
   test_layout_menu_on_maximize_button();
+  test_attention_dot();
+  test_merged_header_hosts_app_widgets();
   test_pluggable_wallpaper_backend_and_config();
   test_left_buttons_and_pluggable_tab_grouping();
   test_action_registry_downscaler_and_datatypes();

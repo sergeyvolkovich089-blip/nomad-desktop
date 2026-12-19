@@ -5,6 +5,7 @@
 #include <giraffa/wm/window_manager.hxx>
 
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -269,6 +270,10 @@ SessionManager::build_shell_model() const {
         item.group = g->members.front();
         item.active_tab = g->active == w.id;
       }
+      item.attention = w.attention && !is_seen(w);
+      if (item.attention && !item.on_active_board && w.workspace < m->boards.size()) {
+        m->boards[w.workspace].attention = true;
+      }
       m->dock.push_back(std::move(item));
     }
   }
@@ -344,6 +349,11 @@ SessionManager::build_shell_model() const {
     m->merged.buttons_left = (m_Config.window_buttons_position != "right");
     m->merged.align_left = (m_Config.merged_header_align != "center");
     m->merged.title = title;
+    m->merged.surface_id = m_MaximizedSurface;
+    if (const auto it = m_TitlebarWidgets.find(m_MaximizedSurface);
+        it != m_TitlebarWidgets.end()) {
+      m->merged.widgets = it->second;
+    }
     m->merged.primary_bg = color_or(ac.primary_bg);
     m->merged.primary_fg = color_or(ac.primary_fg);
     m->merged.slash_bg = color_or(ac.slash_bg);
@@ -413,6 +423,7 @@ std::vector<SessionAction> SessionManager::set_viewport(std::uint32_t width,
 std::vector<SessionAction> SessionManager::on_window_created(
     raster::SurfaceId id, std::string title, std::string app_id,
     bool is_widget) {
+  settle_attention();
   std::vector<SessionAction> actions;
   WidgetSlot arrival_slot = WidgetSlot::Rail;
   if (!app_id.empty()) {
@@ -497,6 +508,30 @@ std::vector<SessionAction> SessionManager::on_window_created(
         id, protocol::SurfacePresentationMode::Widget});
   }
   return actions;
+}
+
+bool SessionManager::is_seen(const SessionWindowInfo &w) const noexcept {
+  return w.focused && !w.minimized &&
+         w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex);
+}
+
+void SessionManager::settle_attention() noexcept {
+  for (auto &w : m_Windows) {
+    if (is_seen(w)) {
+      w.attention = false;
+    }
+  }
+}
+
+bool SessionManager::set_attention(raster::SurfaceId id, bool active) {
+  settle_attention();
+  for (auto &w : m_Windows) {
+    if (w.id == id && !w.is_widget) {
+      const bool next = active && !is_seen(w);
+      return std::exchange(w.attention, next) != next;
+    }
+  }
+  return false;
 }
 
 void SessionManager::on_window_title_changed(raster::SurfaceId id,
@@ -598,6 +633,7 @@ std::vector<SessionAction>
 SessionManager::on_window_destroyed(raster::SurfaceId id) {
   std::vector<SessionAction> actions;
   forget_tab(id);
+  m_TitlebarWidgets.erase(id);
   if (const auto *w = find_window(id); w && !w->app_id.empty()) {
     m_PendingWidgetLaunches.erase(w->app_id);
   }
@@ -630,6 +666,7 @@ SessionManager::on_window_destroyed(raster::SurfaceId id) {
 std::vector<SessionAction>
 SessionManager::handle_shell_click(std::string_view tid,
                                    std::uint32_t modifiers) {
+  settle_attention();
   std::vector<SessionAction> actions;
 
   if (tid == "btn-global-search" || tid == "btn-apps-menu") {
@@ -1271,6 +1308,7 @@ bool SessionManager::handle_rename_input(
 
 std::vector<SessionAction>
 SessionManager::handle_shell_hook(ShellHookEvent ev) {
+  settle_attention();
   std::vector<SessionAction> actions;
   const auto sid = ev.surface_id;
 
@@ -1343,6 +1381,11 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     append_redock_actions(actions);
     actions.push_back(SessionActionNotifyPresentationMode{
         sid, protocol::SurfacePresentationMode::Widget});
+    return actions;
+  }
+
+  if (ev.kind == ShellHookKind::TitlebarWidgetsChanged) {
+    m_TitlebarWidgets[sid] = std::move(ev.widgets);
     return actions;
   }
 

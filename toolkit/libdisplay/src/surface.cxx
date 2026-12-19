@@ -172,6 +172,16 @@ Surface::set_decoration_mode(protocol::DecorationMode mode) {
       builder, protocol::ClientMessage::SetDecorationMode, req.Union());
 }
 
+ipc::TransportStatus Surface::request_attention(bool active) {
+  if (!valid()) {
+    return ipc::TransportStatus::Error;
+  }
+  flatbuffers::FlatBufferBuilder builder(64);
+  const auto req = protocol::CreateRequestAttention(builder, m_Id, active);
+  return m_Connection->send_client_envelope(
+      builder, protocol::ClientMessage::RequestAttention, req.Union());
+}
+
 ipc::TransportStatus Surface::set_locale(const i18n::LocaleId &locale) {
   if (!valid()) {
     return ipc::TransportStatus::Error;

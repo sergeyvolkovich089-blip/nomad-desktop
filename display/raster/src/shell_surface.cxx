@@ -626,12 +626,30 @@ struct ShellSurfaceContent::Painter {
         tabs_w += w;
       }
     }
-    const float total = btns_total + tabs_w;
+    // The app's own widgets follow the tabs, as many as there is room for.
+    struct AppWidget {
+      const objects::LiveWidget *w;
+      std::string label;
+      float width, badge_w;
+    };
+    constexpr float kGap = 8.0f;
+    std::vector<AppWidget> app_widgets;
+    float widgets_w = 0.0f;
+    for (const auto &w : mh.widgets) {
+      AppWidget a{&w, w.label.empty() ? w.widget_id : w.label, 0.0f, 0.0f};
+      if (!w.badge_text.empty()) a.badge_w = text_width(w.badge_text, 10.0f) + 8.0f;
+      a.width = text_width(a.label, 12.0f, 500) + 16.0f + a.badge_w;
+      const float extra = a.width + (app_widgets.empty() ? 2.0f * kGap : 0.0f);
+      if (btns_total + tabs_w + widgets_w + extra > avail) break;
+      widgets_w += extra;
+      app_widgets.push_back(std::move(a));
+    }
+    const float total = btns_total + tabs_w + widgets_w;
     if (total > avail) return 0.0f;
     if (!mh.align_left) {
       x += (avail - total) * 0.5f;
     }
-    const float bx = mh.buttons_left ? (x + btn_pad) : (x + tabs_w + btn_pad);
+    const float bx = mh.buttons_left ? (x + btn_pad) : (x + tabs_w + widgets_w + btn_pad);
     float tx = mh.buttons_left ? (x + btns_total) : x;
     for (std::size_t i = 0; i < tabs.size(); ++i) {
       const ShellTab &t = tabs[i];
@@ -655,6 +673,32 @@ struct ShellSurfaceContent::Painter {
       }
       if (!t.active) add_hit(r, id, t.title, false, true);
       tx += widths[i];
+    }
+
+    tx += kGap;
+    for (const auto &a : app_widgets) {
+      const std::string id = "merged-widget-" + a.w->widget_id;
+      const RectF r{tx, cy - 12.0f, a.width, 24.0f};
+      if (a.w->enabled && (is_hover(id) || a.w->toggled)) {
+        c.fill_rect(r, Radii{4, 4, 4, 4}, with_alpha(st.fg, is_hover(id) ? 0.09f : 0.05f));
+      }
+      text(r.x + 8.0f, cy, a.label, 12.0f,
+           a.w->enabled ? st.fg : with_alpha(st.muted_fg, 0.5f), 500, r.width);
+      if (a.badge_w > 0.0f) {
+        text(r.x + r.width - a.badge_w, cy, a.w->badge_text, 10.0f, st.muted_fg);
+      }
+      add_hit(r, id, a.w->tooltip.empty() ? a.label : a.w->tooltip, false,
+              !a.w->tooltip.empty());
+      if (a.w->enabled && snap != nullptr) {
+        objects::PresentationHitEntry e;
+        e.element_id = id;
+        e.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+        e.presentation = a.w->presentation;
+        e.titlebar_widget_id = a.w->widget_id;
+        e.owner_surface_id = mh.surface_id;
+        snap->entries.push_back(std::move(e));
+      }
+      tx += a.width;
     }
 
     const bool any_btn_hov = is_hover("btn-merged-close") ||
@@ -981,13 +1025,21 @@ struct ShellSurfaceContent::Painter {
     add_hit(r, id, std::string(title) + ": " + std::string(state_lbl), active);
   }
 
+  /// "Look here": a small dot, cut out of whatever it overlaps.
+  void attention_dot(float cx, float cy) {
+    c.fill_rect(RectF{cx - 5.0f, cy - 5.0f, 10.0f, 10.0f}, Radii{5, 5, 5, 5}, st.shell_bg);
+    c.fill_rect(RectF{cx - 3.5f, cy - 3.5f, 7.0f, 7.0f},
+                Radii{3.5f, 3.5f, 3.5f, 3.5f}, st.accent);
+  }
+
   void board_button(const RailLayout &g, std::size_t i, int number) {
     const ShellBoard &b = m.boards[i];
     const RectF r = g.board_rect(i);
     const std::string id = "board-" + b.id;
     bar_button(r, id,
                b.name + " (" + std::to_string(b.window_count) +
-                   (b.window_count == 1 ? " window)" : " windows)"),
+                   (b.window_count == 1 ? " window)" : " windows)") +
+                   (b.attention ? " (Needs attention)" : ""),
                b.active);
     if (drop_board == i) {
       c.fill_rect(RectF{r.x + 4.0f, r.y + 2.0f, r.width - 8.0f, r.height - 4.0f},
@@ -1009,6 +1061,9 @@ struct ShellSurfaceContent::Painter {
     } else {
       text_centered(r, std::to_string(number), 13.0f, col, b.active ? 700 : 400);
     }
+    if (b.attention) {
+      attention_dot(r.x + r.width * 0.5f + 9.0f, r.y + r.height * 0.5f - 7.0f);
+    }
     if (b.active) {
       const RectF mark =
           g.collapsed
@@ -1022,6 +1077,7 @@ struct ShellSurfaceContent::Painter {
     std::string id, name, state, app_id;
     bool focused = false;
     bool dim = false;
+    bool attention = false;
   };
 
   RowInfo row_info(const RailRow &row) const {
@@ -1052,13 +1108,16 @@ struct ShellSurfaceContent::Painter {
       }
       if (o.id.empty()) o.id = "launch-" + pin->app_id;
     }
+    o.attention = win && win->attention;
     if (win && win->group != 0 && m.rail_collapsed) {
       o.name.clear(); // one icon stands for the whole group
       for (const auto &d : m.dock) {
         if (d.group != win->group) continue;
+        o.attention = o.attention || d.attention;
         o.name += (o.name.empty() ? "" : ", ") + (d.title.empty() ? d.app_id : d.title);
       }
     }
+    if (o.attention) o.state += " (Needs attention)";
     o.focused = win && win->focused;
     o.dim = win == nullptr || win->minimized;
     return o;
@@ -1067,7 +1126,7 @@ struct ShellSurfaceContent::Painter {
   void program_row(RectF r, const RailRow &row, bool joined_below, float bar) {
     const ShellAppLauncher *pin = row.pin ? &m.launchers[*row.pin] : nullptr;
     const ShellDockItem *win = row.window ? &m.dock[*row.window] : nullptr;
-    const auto [id, name, state, app_id, focused, dim] = row_info(row);
+    const auto [id, name, state, app_id, focused, dim, attention] = row_info(row);
     const float a =
         is_down(id) ? 0.16f : (focused ? 0.09f : (is_hover(id) ? 0.06f : 0.0f));
     if (a > 0.0f) c.fill_rect(r, {}, with_alpha(st.fg, a));
@@ -1088,6 +1147,7 @@ struct ShellSurfaceContent::Painter {
     } else {
       icon_named(ir, "", name, icol, false);
     }
+    if (attention) attention_dot(ir.x + ir.width, ir.y + 1.0f);
     if (row.joined || joined_below) { // the line that ties a tab group together
       const float y0 = row.joined ? r.y - (RailLayout::kRowStride - r.height) * 0.5f
                                   : r.y + 9.0f;
@@ -1250,6 +1310,12 @@ struct ShellSurfaceContent::Painter {
       bar_button(more, "btn-overview", "Show all windows");
       text_centered(more, "+" + std::to_string(rows.size() - shown), 12.0f,
                     st.muted_fg, 400);
+      for (std::size_t i = shown; i < rows.size(); ++i) {
+        if (row_info(rows[i]).attention) {
+          attention_dot(more.x + g.top * 0.5f + 11.0f, more.y + more.height * 0.5f - 7.0f);
+          break;
+        }
+      }
     }
 
     system_row(g);

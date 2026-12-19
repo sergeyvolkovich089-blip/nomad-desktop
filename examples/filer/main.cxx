@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -1092,11 +1093,6 @@ int main(int argc, char **argv) {
     new_dir.label = "+Dir";
     titlebar_actions.push_back(std::move(new_dir));
 
-    objects::LiveWidget refresh;
-    refresh.widget_id = "filer-refresh";
-    refresh.slot = 0;
-    refresh.label = "Sync";
-    titlebar_actions.push_back(std::move(refresh));
   }
   (void)surface.set_titlebar_widgets(titlebar_actions);
 
@@ -1174,6 +1170,18 @@ int main(int argc, char **argv) {
     (void)surface.set_title(fname.empty() ? "Filer — /" : ("Filer — " + fname));
   };
 
+  // What the folder on screen looked like when it was listed. The main loop
+  // compares, so changes made by other programs show up by themselves.
+  auto listing_signature = [](const std::vector<vfs::DirEntry> &entries) {
+    std::size_t sum = entries.size(); // order does not matter
+    for (const auto &e : entries) {
+      sum += std::hash<std::string>{}(e.name + '\0' + std::to_string(e.size_bytes) +
+                                      (e.kind == vfs::EntryKind::Directory ? "d" : "f"));
+    }
+    return sum;
+  };
+  std::size_t listed_signature = 0;
+
   auto reload_and_commit = [&]() {
     std::string html;
     if (state.apps_mode) {
@@ -1181,7 +1189,9 @@ int main(int argc, char **argv) {
       html = apps_render.html;
     } else {
       all_visible.clear();
-      for (auto &e : vfs_backend->list_dir(state.current_dir)) {
+      auto listing = vfs_backend->list_dir(state.current_dir);
+      listed_signature = listing_signature(listing);
+      for (auto &e : listing) {
         if (trash_policy->is_trashed(e.full_path)) {
           continue;
         }
@@ -1323,9 +1333,6 @@ int main(int argc, char **argv) {
           } else {
             running = false;
           }
-        } else if (ev.widget_id == "filer-refresh") {
-          state.status_note = "Refreshed";
-          reload_and_commit();
         } else if (ev.widget_id == "filer-new-dir") {
           std::size_t n = 1;
           std::filesystem::path new_path;
@@ -1600,6 +1607,7 @@ int main(int argc, char **argv) {
 
   reload_and_commit();
   const auto start_tp = std::chrono::steady_clock::now();
+  auto next_check = start_tp + std::chrono::seconds(2);
 
   while (running && conn.is_open()) {
     const auto st = conn.poll_once(16);
@@ -1608,6 +1616,18 @@ int main(int argc, char **argv) {
       break;
     }
     (void)conn.dispatch_pending();
+
+    if (const auto now = std::chrono::steady_clock::now();
+        !state.apps_mode && now >= next_check) {
+      if (listing_signature(vfs_backend->list_dir(state.current_dir)) !=
+          listed_signature) {
+        reload_and_commit();
+      }
+      // Huge or slow folders are checked less often (at most 2% of the time).
+      const auto done = std::chrono::steady_clock::now();
+      next_check = done + std::max<std::chrono::steady_clock::duration>(
+                              std::chrono::seconds(2), (done - now) * 50);
+    }
 
     if (run_once) {
       if (got_frame_done) {

@@ -277,6 +277,7 @@ int main(int argc, char **argv) {
                " built raster, wm_core, window_manager");
     append_log("[" + profile + "] ctest: 12/12 suites passed");
     repaint();
+    (void)surface.request_attention(); // started from the tray: come and look
   };
 
   display::EventCallbacks cb;

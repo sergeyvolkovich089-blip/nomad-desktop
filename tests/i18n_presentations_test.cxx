@@ -254,6 +254,7 @@ void test_titlebar_save_widget_drag_to_desktop_thread() {
   };
   const objects::LiveWidget widgets[] = {save_widget};
   CHECK(editor_surf->set_titlebar_widgets(widgets) == ipc::TransportStatus::Ok);
+  CHECK(editor_surf->request_attention() == ipc::TransportStatus::Ok);
   CHECK(editor_surf->load_document("<p>Draft document body</p>") ==
         ipc::TransportStatus::Ok);
   CHECK(editor_surf->commit(1) == ipc::TransportStatus::Ok);

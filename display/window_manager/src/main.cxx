@@ -1081,6 +1081,9 @@ int main(int argc, char **argv) {
             notes.push_back({1, t->id, t->title, {}});
           } else if (const auto *u = std::get_if<wayland::ToplevelUnmapped>(&ev)) {
             notes.push_back({2, u->id, {}, {}});
+          } else if (const auto *a =
+                         std::get_if<wayland::ToplevelAttentionRequested>(&ev)) {
+            notes.push_back({3, a->id, {}, {}});
           }
         }
         // Scene first, so session actions posted below find the windows.
@@ -1109,6 +1112,8 @@ int main(int argc, char **argv) {
                   n.id, n.title.empty() ? "Wayland app" : n.title, n.app_id, false));
             } else if (n.kind == 1) {
               session.on_window_title_changed(n.id, n.title);
+            } else if (n.kind == 3) {
+              (void)session.set_attention(n.id, true);
             } else {
               dispatch_actions_locked(session.on_window_destroyed(n.id));
             }
@@ -1185,6 +1190,13 @@ int main(int argc, char **argv) {
                           st_msg->title()) {
                         session.on_window_title_changed(st_msg->surface_id(),
                                                         st_msg->title()->str());
+                        shell_dirty = true;
+                      }
+                    } else if (env->payload_type() ==
+                               protocol::ClientMessage::RequestAttention) {
+                      if (const auto *at = env->payload_as_RequestAttention();
+                          at && raster::client_of_surface(at->surface_id()) == cid &&
+                          session.set_attention(at->surface_id(), at->active())) {
                         shell_dirty = true;
                       }
                     } else if (env->payload_type() ==

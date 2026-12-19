@@ -1,5 +1,6 @@
 #pragma once
 
+#include <giraffa/objects/presentations.hxx>
 #include <giraffa/config/session_config.hxx>
 #include <giraffa/raster/font_engine.hxx>
 #include <giraffa/raster/resource_store.hxx>
@@ -43,6 +44,8 @@ struct ShellBoard {
   bool editing = false;
   std::string edit_text;
   std::uint32_t window_count = 0;
+  /// A window here wants the user to look (only for other workspaces).
+  bool attention = false;
 };
 
 struct ShellInfoCard {
@@ -64,6 +67,7 @@ struct ShellDockItem {
   /// Tab group (id of its first tab), 0 when the window stands alone.
   std::uint64_t group = 0;
   bool active_tab = true;
+  bool attention = false; // wants the user to look
 };
 
 struct ShellAppLauncher {
@@ -122,6 +126,9 @@ struct MergedHeader {
   Color primary_bg, primary_fg, slash_bg, secondary_bg, secondary_fg;
   /// Tabs of the maximized window; empty = one tab with `title`.
   std::vector<ShellTab> tabs;
+  /// The maximized window's own titlebar widgets.
+  std::uint64_t surface_id = 0;
+  std::vector<objects::LiveWidget> widgets;
 };
 
 /// The shell's own Quick Settings state. Only toggles the shell really

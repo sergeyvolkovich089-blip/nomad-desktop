@@ -44,6 +44,8 @@ giraffa_wl_protocol(xdg-decoration
 giraffa_wl_protocol(tablet-v2 "${WL_PROTOS_DIR}/stable/tablet/tablet-v2.xml")
 giraffa_wl_protocol(cursor-shape-v1
     "${WL_PROTOS_DIR}/staging/cursor-shape/cursor-shape-v1.xml")
+giraffa_wl_protocol(xdg-activation-v1
+    "${WL_PROTOS_DIR}/staging/xdg-activation/xdg-activation-v1.xml")
 set(WL_XDG_CODE "${WL_GEN}/xdg-shell-protocol.c")
 
 giraffa_add_module(wayland_frontend
@@ -63,7 +65,8 @@ set(WL_CLIENT_HEADERS)
 foreach(pair
         "xdg-shell|${WL_XDG_XML}"
         "xdg-decoration|${WL_PROTOS_DIR}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
-        "cursor-shape-v1|${WL_PROTOS_DIR}/staging/cursor-shape/cursor-shape-v1.xml")
+        "cursor-shape-v1|${WL_PROTOS_DIR}/staging/cursor-shape/cursor-shape-v1.xml"
+        "xdg-activation-v1|${WL_PROTOS_DIR}/staging/xdg-activation/xdg-activation-v1.xml")
     string(REPLACE "|" ";" parts "${pair}")
     list(GET parts 0 name)
     list(GET parts 1 xml)

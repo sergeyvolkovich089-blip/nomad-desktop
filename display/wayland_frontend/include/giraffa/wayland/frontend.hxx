@@ -75,6 +75,11 @@ struct ToplevelTitleChanged {
   raster::SurfaceId id = 0;
   std::string title;
 };
+/// xdg_activation_v1.activate: the app would like this window in front. The
+/// focus is the user's: the shell only marks the window.
+struct ToplevelAttentionRequested {
+  raster::SurfaceId id = 0;
+};
 struct ToplevelAppIdChanged {
   raster::SurfaceId id = 0;
   std::string app_id;
@@ -86,7 +91,8 @@ struct ToplevelUnmapped {
 
 using FrontendEvent = std::variant<ToplevelMapped, ToplevelCommitted,
                                    ToplevelTitleChanged, ToplevelAppIdChanged,
-                                   ToplevelUnmapped, PopupMapped, CursorChanged>;
+                                   ToplevelUnmapped, PopupMapped, CursorChanged,
+                                   ToplevelAttentionRequested>;
 
 // ---- Host -> frontend (thread-safe, see WaylandFrontend::post) -------------
 
