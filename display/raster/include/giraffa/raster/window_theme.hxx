@@ -5,6 +5,7 @@
 #include <giraffa/raster/canvas.hxx>
 #include <giraffa/raster/document_surface.hxx>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -27,6 +28,19 @@ struct WindowTabInfo {
   bool active = false;
   std::optional<config::AppHeaderColors> color_override;
 };
+
+/// Quiet tabs: only the active tab spells out its title, the others are an icon
+/// on their app's colour. Two tabs of one app look the same that way, so those
+/// keep their titles. `Tabs` elements need `active` and `app_id`.
+template <class Tabs>
+[[nodiscard]] bool tab_shows_title(const Tabs &tabs, std::size_t i) {
+  if (tabs.size() < 2 || tabs[i].active) return true;
+  std::size_t same = 0;
+  for (const auto &t : tabs) {
+    if (t.app_id == tabs[i].app_id) ++same;
+  }
+  return same > 1;
+}
 
 /// Visual/WM state flags exposed as CSS classes on `#wm-window` in HTML+CSS themes.
 struct WindowFrameState {

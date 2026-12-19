@@ -30,12 +30,16 @@ enum class ShellHookKind : std::uint8_t {
   /// The maximized active tab closed and `surface_id` (the next tab) took its
   /// place, still maximized: the session must treat it as the maximized window.
   MaximizedHandoff = 8,
+  /// A tab group changed: `surface_id` is its active tab, `members` all tabs in
+  /// order. Fewer than two members: that window is not in a group any more.
+  TabGroupChanged = 9,
 };
 
 struct ShellHookEvent {
   ShellHookKind kind = ShellHookKind::ToggleMaximize;
   raster::SurfaceId surface_id = 0;
   WorkspaceId workspace_id = 0;
+  std::vector<raster::SurfaceId> members{};
 };
 
 /// OS-agnostic Window Manager operating over a CompositorScene.
@@ -157,6 +161,15 @@ public:
     m_TopmostOverlay = std::move(fn);
   }
 
+  /// Pointer events at points `captures` accepts go straight to the native
+  /// content of `surface`, past any window in between. For shell overlays,
+  /// which are painted above the windows but belong to the desktop surface.
+  void set_overlay_input(raster::SurfaceId surface,
+                         std::function<bool(float, float)> captures) {
+    m_OverlaySurface = surface;
+    m_OverlayCaptures = std::move(captures);
+  }
+
   /// Drains WM-initiated shell hooks (workspace switch via Super+Tab/gesture, focus, overview).
   [[nodiscard]] std::vector<ShellHookEvent> drain_shell_hooks();
 
@@ -239,6 +252,13 @@ private:
   std::unordered_map<raster::SurfaceId, SnapZone> m_SnappedZones;
   std::vector<ShellHookEvent> m_PendingShellHooks;
   std::function<void(raster::ICanvas2D &)> m_TopmostOverlay;
+  raster::SurfaceId m_OverlaySurface = 0;
+  std::function<bool(float, float)> m_OverlayCaptures;
+  bool m_OverlayHover = false; // last pointer event went to the overlay
+  bool m_OverlayPress = false; // a press went there: so does its release
+  /// Nullopt: not an overlay event, route it normally.
+  std::optional<std::vector<raster::SceneEvent>>
+  route_overlay_input(const input::InputEvent &event);
 
   bool m_OverviewActive = false;
   bool m_Animating = false;

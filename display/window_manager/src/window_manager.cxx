@@ -915,6 +915,15 @@ bool WindowManager::handle_wm_shortcut(
     const WorkspaceId ws_id = static_cast<WorkspaceId>(
         static_cast<std::uint16_t>(key.key) -
         static_cast<std::uint16_t>(input::KeyCode::Digit1));
+    if (shift) { // take the focused window along to that workspace
+      const auto focused = m_Scene.focused_window();
+      const auto *w = m_Scene.find_window(focused);
+      if (w != nullptr && w->role == protocol::SurfaceRole::Toplevel &&
+          !w->morphed_widget && !w->maximized) {
+        (void)move_window_to_workspace(focused, ws_id);
+      }
+      return true;
+    }
     if (switch_workspace(ws_id)) {
       m_PendingShellHooks.push_back(
           ShellHookEvent{ShellHookKind::WorkspaceSwitched, ws_id, ws_id});
@@ -1182,6 +1191,54 @@ bool WindowManager::handle_overview_pointer(const input::InputEvent &event) {
   return true;
 }
 
+std::optional<std::vector<raster::SceneEvent>>
+WindowManager::route_overlay_input(const input::InputEvent &event) {
+  if (!m_OverlayCaptures) {
+    return std::nullopt;
+  }
+  const auto *pm = std::get_if<input::PointerMoveEvent>(&event);
+  const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
+  const auto *ps = std::get_if<input::PointerScrollEvent>(&event);
+  if (pm == nullptr && pb == nullptr && ps == nullptr) {
+    return std::nullopt;
+  }
+  auto *win = m_Scene.find_window(m_OverlaySurface);
+  if (win == nullptr || !win->content || m_Scene.moving_window().has_value() ||
+      m_Scene.is_dragging()) {
+    return std::nullopt;
+  }
+  const bool release =
+      pb != nullptr && pb->action == input::ButtonAction::Released;
+  const bool captured =
+      m_OverlayPress || m_OverlayCaptures(m_LastPointerX, m_LastPointerY);
+  if (release && !m_OverlayPress) {
+    return std::nullopt; // the press went to a window: let it finish there
+  }
+  if (!captured) {
+    if (m_OverlayHover) {
+      m_OverlayHover = false;
+      (void)win->content->on_pointer_leave();
+    }
+    return std::nullopt;
+  }
+  m_OverlayHover = true;
+  const float x = m_LastPointerX - win->geometry.x;
+  const float y = m_LastPointerY - win->geometry.y;
+  std::vector<raster::SemanticUiEvent> ui;
+  if (pm != nullptr) {
+    ui = win->content->on_pointer_move(x, y, pm->modifiers);
+  } else if (pb != nullptr) {
+    m_OverlayPress = !release;
+    ui = win->content->on_pointer_button(pb->button, !release, x, y, pb->modifiers);
+  }
+  std::vector<raster::SceneEvent> out;
+  for (auto &ev : ui) {
+    out.emplace_back(raster::SceneUiEvent{m_OverlaySurface, std::move(ev)});
+  }
+  m_Animating = true;
+  return out;
+}
+
 std::vector<raster::SceneEvent>
 WindowManager::process_input(const input::InputEvent &event) {
   if (const auto *key = std::get_if<input::KeyInputEvent>(&event)) {
@@ -1225,6 +1282,10 @@ WindowManager::process_input(const input::InputEvent &event) {
       m_SwitcherActive = false;
       m_SwitcherOrder.clear();
     }
+  }
+
+  if (auto routed = route_overlay_input(event)) {
+    return std::move(*routed);
   }
 
   if (m_OverviewActive && handle_overview_pointer(event)) {
@@ -1466,7 +1527,9 @@ bool WindowManager::tick(float dt_sec) {
     if (!vis.closing && !vis.lifted) {
       if (const auto *w = m_Scene.find_window(id)) {
         vis.elevation.set_target(w->focused ? 18.0f : 6.0f);
-        vis.opacity.set_target((w->focused || m_OverviewActive) ? 1.0f : 0.88f);
+        // Inactive windows recede by shadow, never by transparency: text of the
+        // window behind must not show through.
+        vis.opacity.set_target(1.0f);
       }
     }
     if (vis.step(dt_sec)) {
@@ -2145,6 +2208,8 @@ void WindowManager::sync_group_chrome(const TabGroup &group) {
     m_Scene.set_window_tabs(mid, (mid == group.active) ? tabs
                                                        : std::vector<raster::WindowTabInfo>{});
   }
+  m_PendingShellHooks.push_back(ShellHookEvent{
+      ShellHookKind::TabGroupChanged, group.active, 0, group.members});
 }
 
 bool WindowManager::group_window_into(raster::SurfaceId incoming,
@@ -2343,6 +2408,8 @@ void WindowManager::remove_from_tab_group(raster::SurfaceId id) {
     }
 
     git->members.erase(mit);
+    m_PendingShellHooks.push_back(
+        ShellHookEvent{ShellHookKind::TabGroupChanged, id, 0, {id}});
     if (auto *ow = m_Scene.find_window(id)) {
       ow->grouped_hidden = false;
       m_Scene.set_window_tabs(id, {});

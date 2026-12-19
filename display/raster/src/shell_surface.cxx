@@ -1,5 +1,6 @@
 #include <giraffa/raster/rail_layout.hxx>
 #include <giraffa/raster/shell_surface.hxx>
+#include <giraffa/raster/window_theme.hxx>
 
 #include <giraffa/input/events.hxx>
 
@@ -130,7 +131,6 @@ struct ShellSurfaceContent::Painter {
   std::optional<std::pair<RectF, std::string>> active_tooltip;
 
   Color on_accent() const noexcept { return contrast_ink(st.accent); }
-  Color ok_col() const noexcept { return Color{0x4A, 0xB8, 0x7E, 255}; }
 
   FontId font(float size, int weight = 400) {
     const int key = static_cast<int>(size * 10) * 1000 + weight;
@@ -475,15 +475,6 @@ struct ShellSurfaceContent::Painter {
     return r;
   }
 
-  void kbd_pill(float x, float cy, std::string_view label) {
-    const float w = text_width(label, 9.5f, 700) + 10.0f;
-    const RectF r{x, cy - 8.5f, w, 17.0f};
-    const Radii rad{3.5f, 3.5f, 3.5f, 3.5f};
-    c.fill_rect(r, rad, st.surface_low_bg);
-    c.draw_borders(r, uniform_border(1.0f, st.border, rad));
-    text_centered(r, label, 9.5f, st.muted_fg, 700);
-  }
-
   void card_frame(RectF r, Color border_col) {
     const Radii rad{6.0f, 6.0f, 6.0f, 6.0f};
     c.draw_box_shadow(BoxShadow{r, rad, 0, 1, 5, 0, Color{0, 0, 0, 38}, false});
@@ -593,73 +584,77 @@ struct ShellSurfaceContent::Painter {
       }
     }
 
-    // Left: Apps and search, then the maximized window's own header.
+    // Left: the launcher, then the maximized window's own header.
     {
       const RectF ar{0.0f, 0.0f, bar, bar};
-      bar_button(ar, "btn-apps-menu", "Apps");
-      icon_apps_grid(ar.x + (bar - 11.0f) * 0.5f, cy, st.fg);
-      const RectF sr{bar, 0.0f, bar, bar};
-      bar_button(sr, "btn-global-search", "Search (Ctrl+K)", m.search_open);
-      icon_search(sr.x + bar * 0.5f, cy, m.search_open ? st.accent : st.fg);
+      bar_button(ar, "btn-apps-menu", "Apps and search (Ctrl+K)", m.search_open);
+      icon_apps_grid(ar.x + (bar - 11.0f) * 0.5f, cy,
+                     m.search_open ? st.accent : st.fg);
     }
     if (m.merged.active) {
-      const float x = 2.0f * bar + 4.0f;
+      const float x = bar + 4.0f;
       (void)merged_header(x, std::max(0.0f, rx - x - 12.0f), cy);
     }
   }
 
   float merged_header(float x, float avail, float cy) {
     const auto &mh = m.merged;
-    const float h = std::min(st.header_height, std::max(24.0f, m.top_height - 10.0f));
+    const float h = m.top_height;
     const float y = cy - h * 0.5f;
-    const float slant = h * 0.36f;
     const bool aqua = st.aqua_buttons;
-    const float btn_w = aqua ? 20.0f : (h + 4.0f);
+    const float btn_w = aqua ? 20.0f : 32.0f;
     const float btn_pad = aqua ? 6.0f : 0.0f;
     const float btns_total = btn_w * 3.0f + btn_pad * 2.0f;
-    const float pad_w = 18.0f;
-    const float title_w = std::min(text_width(mh.title, 11.5f, 700) + 24.0f,
-                                   std::max(60.0f, avail - btns_total - slant - pad_w));
-    const float total = title_w + slant + pad_w + btns_total;
+
+    std::vector<ShellTab> tabs = mh.tabs;
+    if (tabs.empty()) tabs.push_back(ShellTab{0, mh.title, {}, true, mh.primary_bg});
+    constexpr float kIconTab = 36.0f;
+    std::vector<float> widths;
+    float tabs_w = 0.0f;
+    for (std::size_t i = 0; i < tabs.size(); ++i) {
+      widths.push_back(tab_shows_title(tabs, i)
+                           ? std::min(220.0f, text_width(tabs[i].title, 12.0f, 500) + 46.0f)
+                           : kIconTab);
+      tabs_w += widths.back();
+    }
+    if (btns_total + tabs_w > avail) {
+      const float scale = std::max(0.0f, avail - btns_total) / tabs_w;
+      tabs_w = 0.0f;
+      for (float &w : widths) {
+        w = std::max(kIconTab, w * scale);
+        tabs_w += w;
+      }
+    }
+    const float total = btns_total + tabs_w;
     if (total > avail) return 0.0f;
     if (!mh.align_left) {
       x += (avail - total) * 0.5f;
     }
-    const float R = aqua ? 7.0f : 5.0f;
-    const RectF pill{x, y, total, h};
-    const Radii pill_r{R, R, R, R};
-
-    const float bx = mh.buttons_left ? (x + btn_pad) : (x + total - btn_w * 3.0f - btn_pad);
-    const float tab_x = mh.buttons_left ? (x + btns_total + 1.0f) : x;
-
-    c.save();
-    c.clip_rect(pill, pill_r);
-    c.fill_rect(pill, pill_r, st.card_bg);
-    auto para = [&](float left, float w, Color col) {
-      if (w <= 0.0f) return;
-      c.save();
-      c.concat_transform(Transform2D{1, 0, slant / h, 1, left, y});
-      c.fill_rect(RectF{0, 0, w, h}, {}, col);
-      c.restore();
-    };
-    const Color s_col = mh.slash_bg.is_transparent()
-                            ? mix(mh.primary_bg, Color{0, 0, 0, 255}, 0.14f)
-                            : mh.slash_bg;
-    if (mh.buttons_left) {
-      para(tab_x, title_w + 1.5f, s_col);
-      para(tab_x, title_w, mh.primary_bg);
-      c.fill_rect(RectF{tab_x, y, std::min(title_w, slant + 2.0f), h}, {},
-                  mh.primary_bg);
-    } else {
-      const float inner_left = x + R;
-      para(inner_left, std::max(0.0f, title_w - R) + 1.5f, s_col);
-      para(inner_left, std::max(0.0f, title_w - R), mh.primary_bg);
-      c.fill_rect(RectF{x, y, std::min(title_w, R + slant + 2.0f), h},
-                  Radii{R, 0.0f, 0.0f, R}, mh.primary_bg);
+    const float bx = mh.buttons_left ? (x + btn_pad) : (x + tabs_w + btn_pad);
+    float tx = mh.buttons_left ? (x + btns_total) : x;
+    for (std::size_t i = 0; i < tabs.size(); ++i) {
+      const ShellTab &t = tabs[i];
+      const RectF r{tx, y, widths[i], h};
+      const std::string id = "merged-tab-" + std::to_string(t.surface_id);
+      if (t.active) {
+        c.fill_rect(r, {}, st.card_bg);
+        c.fill_rect(RectF{r.x, r.y, r.width, 2.0f}, {}, t.color);
+      } else {
+        c.fill_rect(r, {}, mix(st.shell_bg, t.color, is_hover(id) ? 0.26f : 0.14f));
+      }
+      const RectF ir{r.x + 9.0f, cy - 9.0f, 18.0f, 18.0f};
+      if (const ImageId ic = load_app_icon(t.app_id, 18, t.active); ic != 0) {
+        c.draw_image(ic, ir, Radii{3, 3, 3, 3}, t.active ? 1.0f : 0.72f);
+      } else {
+        icon_named(ir, "", t.title, t.active ? st.fg : st.muted_fg, false);
+      }
+      if (tab_shows_title(tabs, i)) {
+        text(r.x + 34.0f, cy, t.title, 12.0f, t.active ? st.fg : st.muted_fg,
+             t.active ? 500 : 400, r.width - 42.0f);
+      }
+      if (!t.active) add_hit(r, id, t.title, false, true);
+      tx += widths[i];
     }
-    paint_gloss_overlay(pill, pill_r, 0.9f);
-    c.restore();
-    text(tab_x + 11.0f, cy, mh.title, 11.5f, mh.primary_fg, 700, title_w - 18.0f);
 
     const bool any_btn_hov = is_hover("btn-merged-close") ||
                              is_hover("btn-merged-min") ||
@@ -692,10 +687,7 @@ struct ShellSurfaceContent::Painter {
           }
         }
       } else {
-        const Radii btn_r = is_close
-                                ? (mh.buttons_left ? Radii{R, 0.0f, 0.0f, R}
-                                                   : Radii{0.0f, R, R, 0.0f})
-                                : Radii{};
+        const Radii btn_r{};
         Color fg_col = st.muted_fg;
         if (down || hov) {
           Color bg = is_min ? with_alpha(st.fg, 0.10f)
@@ -710,11 +702,6 @@ struct ShellSurfaceContent::Painter {
       }
       add_hit(r, id, aria, false);
     }
-    if (mh.buttons_left) {
-      c.fill_rect(RectF{x + btns_total, y + 3.0f, 1.0f, std::max(1.0f, h - 6.0f)},
-                  {}, st.border);
-    }
-    c.draw_borders(pill, uniform_border(1.0f, st.border, pill_r));
     return total;
   }
 
@@ -1019,7 +1006,7 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
-  void program_row(RectF r, const RailRow &row, float bar) {
+  void program_row(RectF r, const RailRow &row, bool joined_below, float bar) {
     const ShellAppLauncher *pin = row.pin ? &m.launchers[*row.pin] : nullptr;
     const ShellDockItem *win = row.window ? &m.dock[*row.window] : nullptr;
     const std::string app_id = win ? win->app_id : pin->app_id;
@@ -1050,6 +1037,14 @@ struct ShellSurfaceContent::Painter {
       if (id.empty()) id = "launch-" + pin->app_id;
     }
 
+    if (win && win->group != 0 && m.rail_collapsed) {
+      name.clear(); // one icon stands for the whole group
+      for (const auto &d : m.dock) {
+        if (d.group != win->group) continue;
+        name += (name.empty() ? "" : ", ") + (d.title.empty() ? d.app_id : d.title);
+      }
+    }
+
     const bool focused = win && win->focused;
     const bool dim = win == nullptr || win->minimized;
     const float a =
@@ -1071,6 +1066,14 @@ struct ShellSurfaceContent::Painter {
       icon_file_mini(ir, icol);
     } else {
       icon_named(ir, "", name, icol, false);
+    }
+    if (row.joined || joined_below) { // the line that ties a tab group together
+      const float y0 = row.joined ? r.y - (RailLayout::kRowStride - r.height) * 0.5f
+                                  : r.y + 9.0f;
+      const float y1 = joined_below
+                           ? r.y + r.height + (RailLayout::kRowStride - r.height) * 0.5f
+                           : r.y + r.height - 9.0f;
+      c.fill_rect(RectF{r.x + 5.0f, y0, 1.0f, y1 - y0}, {}, st.border);
     }
     if (!m.rail_collapsed) {
       text(r.x + bar, cy, name, 12.5f, dim ? st.muted_fg : st.fg,
@@ -1211,7 +1214,8 @@ struct ShellSurfaceContent::Painter {
       snap->entries.push_back(std::move(de));
     }
     for (std::size_t i = 0; i < shown; ++i) {
-      program_row(g.row_rect(i), rows[i], g.top);
+      program_row(g.row_rect(i), rows[i],
+                  i + 1 < shown && rows[i + 1].joined, g.top);
     }
     if (overflow) {
       const RectF more = g.row_rect(shown);
@@ -1300,127 +1304,83 @@ struct ShellSurfaceContent::Painter {
 
   // ---- Topmost Global Search & Launcher Overlay (Ctrl+K) ------------------
 
+  /// The launcher: a grid of programs, or a plain list once a query is typed.
   void search_overlay(float W, float H) {
-    // Translucent dark backdrop scrim (click outside closes)
     const RectF full{0.0f, 0.0f, W, H};
-    c.fill_rect(full, {}, Color{6, 9, 14, 150});
-    add_hit(full, "search-scrim", "Close search");
+    c.fill_rect(full, {}, Color{0, 0, 0, 56});
+    add_hit(full, "search-scrim", "Close");
 
-    const float mw = std::min(540.0f, std::max(300.0f, W - 40.0f));
-    const std::size_t n_res = m.search_results.size();
-    const float row_h = 42.0f;
-    const float body_h =
-        n_res == 0 ? 64.0f : (static_cast<float>(n_res) * row_h + 10.0f);
-    const float mh = 54.0f + body_h + 32.0f;
-    const float mx = (W - mw) * 0.5f;
-    const float my = std::max(52.0f, H * 0.16f);
-    const RectF modal{mx, my, mw, mh};
-    const Radii mrad{12.0f, 12.0f, 12.0f, 12.0f};
+    const bool grid = m.search_query.empty();
+    const std::size_t n = m.search_results.size();
+    constexpr float kHead = 52.0f;
+    constexpr float kCellH = 92.0f;
+    constexpr float kRowH = 36.0f;
+    const float mw = std::min(560.0f, std::max(300.0f, W - 40.0f));
+    const float body =
+        n == 0 ? 56.0f
+               : (grid ? static_cast<float>((n + kLauncherColumns - 1) / kLauncherColumns) * kCellH
+                       : static_cast<float>(n) * kRowH);
+    const RectF box{(W - mw) * 0.5f, std::max(m.top_height + 12.0f, H * 0.14f), mw,
+                    kHead + body + 20.0f};
+    const Radii rad{10.0f, 10.0f, 10.0f, 10.0f};
+    c.draw_box_shadow(BoxShadow{box, rad, 0, 14, 38, 0, Color{0, 0, 0, 120}, false});
+    c.fill_rect(box, rad, st.shell_bg);
+    c.draw_borders(box, uniform_border(1.0f, st.border, rad));
+    add_hit(box, "search-modal-card", "Launcher");
 
-    c.draw_box_shadow(
-        BoxShadow{modal, mrad, 0, 14, 38, 0, Color{0, 0, 0, 175}, false});
-    c.fill_rect(modal, mrad, st.shell_bg);
-    c.draw_borders(modal, uniform_border(1.5f, with_alpha(st.accent, 0.75f), mrad));
-    // Block scrim clicks inside modal card
-    add_hit(modal, "search-modal-card", "Global Search");
+    const float icy = box.y + 26.0f;
+    icon_search(box.x + 24.0f, icy, st.muted_fg);
+    text(box.x + 44.0f, icy,
+         grid ? std::string("Search apps and actions") : (m.search_query + "|"), 14.0f,
+         grid ? st.muted_fg : st.fg, 400, box.width - 64.0f);
+    c.fill_rect(RectF{box.x + 16.0f, box.y + kHead - 1.0f, box.width - 32.0f, 1.0f},
+                {}, st.border);
 
-    // Input header
-    const float icy = modal.y + 27.0f;
-    icon_search(modal.x + 22.0f, icy, st.accent);
-    const std::string q_display =
-        m.search_query.empty() ? "Type an app, widget, workspace, or action…"
-                               : (m.search_query + "|");
-    text(modal.x + 40.0f, icy, q_display, 13.0f,
-         m.search_query.empty() ? st.muted_fg : st.fg,
-         m.search_query.empty() ? 500 : 700, modal.width - 110.0f);
-
-    if (!m.search_query.empty()) {
-      chip(modal.x + modal.width - 78.0f, icy, 22.0f, 20.0f, "search-clear",
-           "x", st.card_bg, st.muted_fg, true, 700, "Clear query");
+    const float top = box.y + kHead + 10.0f;
+    if (n == 0) {
+      text_centered(RectF{box.x, top, box.width, 40.0f}, "Nothing found", 12.5f,
+                    st.muted_fg);
+      return;
     }
-    kbd_pill(modal.x + modal.width - 46.0f, icy, "Esc");
-    c.fill_rect(RectF{modal.x, modal.y + 53.0f, modal.width, 1.0f}, {}, st.border);
-
-    // Results list
-    float ry = modal.y + 59.0f;
-    if (m.search_results.empty()) {
-      text_centered(RectF{modal.x, ry, modal.width, 54.0f},
-                    "No matching apps or commands", 12.0f, st.muted_fg, 600);
-    } else {
-      for (std::size_t i = 0; i < n_res; ++i) {
-        const auto &res = m.search_results[i];
-        const bool sel = (i == m.search_selected);
-        const std::string hid = "search-hit-" + std::to_string(i);
-        const RectF rr{modal.x + 8.0f, ry, modal.width - 16.0f, row_h - 3.0f};
-        const Radii rrad{7.0f, 7.0f, 7.0f, 7.0f};
-        Color rbg = sel ? mix(st.card_bg, st.accent, 0.16f)
-                        : (is_hover(hid) ? st.card_bg : Color{0, 0, 0, 0});
-        if (!rbg.is_transparent()) c.fill_rect(rr, rrad, rbg);
-        if (sel) {
-          c.draw_borders(rr, uniform_border(1.0f, with_alpha(st.accent, 0.7f), rrad));
-        }
-
-        float tx = rr.x + 12.0f;
-        const float rcy = rr.y + rr.height * 0.5f;
-        if (const ImageId ic = load_app_icon(res.app_id, 18); ic != 0) {
-          c.draw_image(ic, RectF{tx, rcy - 9.0f, 18.0f, 18.0f},
-                       Radii{3, 3, 3, 3}, 1.0f);
-          tx += 26.0f;
-        } else {
-          c.fill_rect(RectF{tx + 3.0f, rcy - 3.5f, 7.0f, 7.0f},
-                      Radii{3.5f, 3.5f, 3.5f, 3.5f},
-                      sel ? st.accent : st.muted_fg);
-          tx += 20.0f;
-        }
-
-        text(tx, rr.y + 13.0f, res.title, 12.0f, st.fg, 700, rr.width - 160.0f);
-        text(tx, rr.y + 27.0f, res.subtitle, 10.0f, st.muted_fg, 500,
-             rr.width - 160.0f);
-
-        float bx = rr.x + rr.width - 10.0f;
-        {
-          const float bw = text_width(res.badge, 9.0f, 700) + 12.0f;
-          bx -= bw;
-          const RectF br{bx, rcy - 8.5f, bw, 17.0f};
-          c.fill_rect(br, Radii{3.5f, 3.5f, 3.5f, 3.5f}, st.surface_low_bg);
-          c.draw_borders(br, uniform_border(1.0f, st.border,
-                                            Radii{3.5f, 3.5f, 3.5f, 3.5f}));
-          text_centered(br, res.badge, 9.0f, st.muted_fg, 700);
-          bx -= 6.0f;
-        }
-        if (res.running || res.on_desktop) {
-          const std::string st_lbl = res.running ? "Running" : "On desktop";
-          const Color scol = res.running ? ok_col() : st.accent;
-          const float sw = text_width(st_lbl, 9.0f, 700) + 12.0f;
-          bx -= sw;
-          const RectF sr{bx, rcy - 8.5f, sw, 17.0f};
-          c.fill_rect(sr, Radii{8.5f, 8.5f, 8.5f, 8.5f}, with_alpha(scol, 0.16f));
-          text_centered(sr, st_lbl, 9.0f, scol, 700);
-        }
-
-        add_hit(rr, hid, res.title, sel);
-        ry += row_h;
+    const float cw = (box.width - 20.0f) / static_cast<float>(kLauncherColumns);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto &res = m.search_results[i];
+      const bool sel = i == m.search_selected;
+      const std::string id = "search-hit-" + std::to_string(i);
+      const RectF r =
+          grid ? RectF{box.x + 10.0f + static_cast<float>(i % kLauncherColumns) * cw,
+                       top + static_cast<float>(i / kLauncherColumns) * kCellH, cw,
+                       kCellH - 4.0f}
+               : RectF{box.x + 10.0f, top + static_cast<float>(i) * kRowH,
+                       box.width - 20.0f, kRowH - 2.0f};
+      if (sel || is_hover(id)) {
+        c.fill_rect(r, Radii{6, 6, 6, 6}, with_alpha(st.fg, sel ? 0.09f : 0.05f));
       }
+      const float isz = grid ? 34.0f : 18.0f;
+      const RectF ir = grid ? RectF{r.x + (r.width - isz) * 0.5f, r.y + 12.0f, isz, isz}
+                            : RectF{r.x + 12.0f, r.y + (r.height - isz) * 0.5f, isz, isz};
+      if (const ImageId ic = load_app_icon(res.app_id, static_cast<std::uint32_t>(isz));
+          ic != 0) {
+        c.draw_image(ic, ir, Radii{3, 3, 3, 3}, 1.0f);
+      } else if (grid || !res.app_id.empty()) {
+        icon_named(ir, "", res.title, st.fg, false);
+      }
+      if (grid) {
+        text_centered(RectF{r.x + 2.0f, r.y + 52.0f, r.width - 4.0f, 20.0f}, res.title,
+                      12.0f, st.fg);
+        if (res.running) {
+          c.fill_rect(RectF{r.x + r.width * 0.5f - 2.0f, r.y + 77.0f, 4.0f, 4.0f},
+                      Radii{2, 2, 2, 2}, st.accent);
+        }
+      } else {
+        const float cy = r.y + r.height * 0.5f;
+        const float sw = std::min(text_width(res.subtitle, 11.0f), r.width * 0.45f);
+        text(r.x + 42.0f, cy, res.title, 12.5f, st.fg, 400, r.width - sw - 66.0f);
+        text(r.x + r.width - sw - 12.0f, cy, res.subtitle, 11.0f, st.muted_fg, 400,
+             sw + 1.0f);
+      }
+      add_hit(r, id, res.title + (res.running ? " (Running)" : ""), sel);
     }
-
-    // Shortcut footer
-    const float fy = modal.y + modal.height - 30.0f;
-    c.fill_rect(RectF{modal.x, fy, modal.width, 1.0f}, {}, st.border);
-    const float fcy = fy + 15.0f;
-    float fx = modal.x + 14.0f;
-    kbd_pill(fx, fcy, "↑↓");
-    fx += text_width("↑↓", 9.5f, 700) + 15.0f;
-    text(fx, fcy, "Select", 10.0f, st.muted_fg, 600);
-    fx += text_width("Select", 10.0f, 600) + 14.0f;
-
-    kbd_pill(fx, fcy, "Enter");
-    fx += text_width("Enter", 9.5f, 700) + 15.0f;
-    text(fx, fcy, "Open", 10.0f, st.muted_fg, 600);
-    fx += text_width("Open", 10.0f, 600) + 14.0f;
-
-    kbd_pill(fx, fcy, "Alt+Enter");
-    fx += text_width("Alt+Enter", 9.5f, 700) + 15.0f;
-    text(fx, fcy, "Pin to desktop", 10.0f, st.muted_fg, 600);
   }
 };
 

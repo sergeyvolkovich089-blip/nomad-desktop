@@ -396,8 +396,7 @@ void test_native_shell_surface() {
       CHECK(h.rect.x >= 0 && h.rect.x + h.rect.width <= 1280.0f);
       CHECK(h.rect.y >= 0 && h.rect.y + h.rect.height <= 720.0f);
       if (h.rect.y < q->top_height) {
-        CHECK(h.id == "btn-toggle-rail" || h.id == "btn-apps-menu" ||
-              h.id == "btn-global-search");
+        CHECK(h.id == "btn-toggle-rail" || h.id == "btn-apps-menu");
       } else {
         CHECK(h.rect.x >= rail_x); // the empty desktop has no controls
       }

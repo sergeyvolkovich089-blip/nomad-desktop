@@ -3,6 +3,7 @@
 #include <giraffa/raster/shell_surface.hxx> // parse_hex_color / ShellStyle
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace giraffa::raster {
@@ -300,26 +301,28 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
           WindowTabInfo{0, m_Title, m_AppId, true, m_State.color_override});
     }
 
-    const float slant = th * 0.36f;
     const std::size_t n_tabs = effective_tabs.size();
     const float single_cap = (n_tabs == 1) ? 220.0f : 168.0f;
     const float min_tab_w = (n_tabs == 1) ? 56.0f : 48.0f;
     const float reserve_drag = (n_tabs == 1) ? 16.0f : 28.0f;
     const float avail_tabs =
-        std::max(min_tab_w, rx - tabs_start_x - slant - reserve_drag);
+        std::max(min_tab_w, rx - tabs_start_x - reserve_drag);
 
     std::vector<float> widths(n_tabs, min_tab_w);
     float total_w = 0.0f;
     for (std::size_t i = 0; i < n_tabs; ++i) {
-      const float tw = text_w(effective_tabs[i].title, 11.5f, 700);
-      const float nat = 8.0f + hs + 6.0f + tw + 12.0f;
-      widths[i] = std::clamp(nat, min_tab_w, single_cap);
+      if (tab_shows_title(effective_tabs, i)) {
+        const float tw = text_w(effective_tabs[i].title, 12.0f, 500);
+        widths[i] = std::clamp(8.0f + hs + 6.0f + tw + 14.0f, min_tab_w, single_cap);
+      } else {
+        widths[i] = 8.0f + hs + 8.0f;
+      }
       total_w += widths[i];
     }
     if (total_w > avail_tabs && total_w > 0.0f) {
       const float scale = avail_tabs / total_w;
       for (float &w : widths) {
-        w = std::max(36.0f, w * scale);
+        w = std::max(8.0f + hs + 8.0f, w * scale);
       }
     }
 
@@ -331,7 +334,9 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
       tb.rect = RectF{tx, bw, widths[i], th};
       tb.icon_rect = RectF{tx + 8.0f, cy - hs * 0.5f, hs, hs};
       tb.title_x = tb.icon_rect.x + tb.icon_rect.width + 6.0f;
-      tb.title_max_w = std::max(8.0f, (tx + widths[i] - 8.0f) - tb.title_x);
+      tb.title_max_w = tab_shows_title(effective_tabs, i)
+                           ? std::max(0.0f, (tx + widths[i] - 8.0f) - tb.title_x)
+                           : 0.0f;
       if (tb.info.active || !set_handle) {
         m_Handle = tb.icon_rect;
         m_TitleX = tb.title_x;
@@ -343,8 +348,8 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
     }
     m_PrimaryW = tx - tabs_start_x;
 
-    // Slot 0 & slot 1 widgets sit quietly in the neutral bar right after the last tab slant.
-    float lx = tx + slant + 8.0f;
+    // Slot 0 & slot 1 widgets sit quietly in the neutral bar right after the last tab.
+    float lx = tx + 8.0f;
     for (int slot : {0, 1}) {
       for (auto &b : m_Widgets) {
         if (b.w.slot != slot) continue;
@@ -431,7 +436,7 @@ void WindowChrome::paint(ICanvas2D &c) const {
   const Color tab_accent = parse_hex_color(ac.primary_bg, {0xEA, 0xD3, 0x9C, 255});
   const Color tab_accent_fg = parse_hex_color(ac.primary_fg, {0x24, 0x1D, 0x0E, 255});
 
-  const Color bar_bg = focus ? st.card_bg : st.surface_low_bg;
+  const Color bar_bg = st.surface_low_bg;
   const Color tab_fg = show_accent ? tab_accent_fg : st.muted_fg;
 
   const float R = max ? 0.0f : m_Theme.frame_radius;
@@ -647,7 +652,6 @@ void WindowChrome::paint(ICanvas2D &c) const {
     c.restore();
   } else {
     const float th = m_Titlebar.height;
-    const float slant = th * 0.36f;
     c.save();
     c.clip_rect(m_Titlebar, Radii{top_r, top_r, 0, 0});
 
@@ -667,81 +671,32 @@ void WindowChrome::paint(ICanvas2D &c) const {
     };
     paint_gloss(m_Titlebar, Radii{top_r, top_r, 0, 0}, focus ? 1.0f : 0.6f);
 
-    // Signature Neo-Haiku slanted accent tab(s), each tinted with its own app color.
-    auto para = [&](float left, float w, Color col) {
-      if (w <= 0.0f) return;
-      c.save();
-      c.concat_transform(Transform2D{1, 0, slant / th, 1, left, m_Titlebar.y});
-      c.fill_rect(RectF{0, 0, w, th}, {}, col);
-      c.restore();
-    };
-
+    // Flat tabs. The active one lies on the window's own surface under a thin
+    // line of its app's colour; the others are a faint field of theirs.
     const bool multi = m_Tabs.size() > 1;
-    // Paint inactive tabs first, then active tab on top so slanted edges overlap cleanly.
     auto paint_one_tab = [&](std::size_t i) {
       const auto &tb = m_Tabs[i];
       const config::AppHeaderColors &tac = tb.info.color_override.has_value()
                                                ? *tb.info.color_override
                                                : tk.colors_for_app(tb.info.app_id);
       const Color t_acc = parse_hex_color(tac.primary_bg, {0xEA, 0xD3, 0x9C, 255});
-      const Color t_acc_fg = parse_hex_color(tac.primary_fg, {0x24, 0x1D, 0x0E, 255});
-      const Color t_slash = tac.slash_bg.empty()
-                                ? mix(t_acc, Color{0, 0, 0, 255}, 0.14f)
-                                : parse_hex_color(tac.slash_bg, t_acc);
       const bool is_active = tb.info.active || !multi;
       const bool is_hov = multi && (m_HoverId == "wm-tab-" + std::to_string(i));
-
-      Color fill = mix(st.card_bg, st.surface_low_bg, 0.35f);
-      Color fg_col = st.muted_fg;
-      Color edge_col = st.border;
-      if (show_accent) {
-        if (is_active) {
-          fill = t_acc;
-          fg_col = t_acc_fg;
-          edge_col = t_slash;
-        } else {
-          fill = mix(bar_bg, t_acc, is_hov ? 0.58f : 0.36f);
-          fg_col = is_hov ? st.fg : mix(st.fg, st.muted_fg, 0.18f);
-          edge_col = mix(st.border, t_acc, 0.45f);
-        }
-      }
-
-      const float lx = tb.rect.x;
-      const float tw = tb.rect.width;
-      const bool flush_left_corner = (!btns_left && i == 0);
-      if (flush_left_corner) {
-        const float inner_left = m_Titlebar.x + top_r;
-        para(inner_left, std::max(0.0f, tw - top_r) + 1.5f, edge_col);
-        para(inner_left, std::max(0.0f, tw - top_r), fill);
-        c.fill_rect(RectF{m_Titlebar.x, m_Titlebar.y,
-                          std::min(tw, top_r + slant + 2.0f), th},
-                    Radii{top_r, 0, 0, 0}, fill);
-      } else if (i > 0) {
-        para(lx, tw + 1.5f, edge_col);
-        para(lx, tw, fill);
+      const bool corner = !btns_left && i == 0;
+      const Radii rad = corner ? Radii{top_r, 0, 0, 0} : Radii{};
+      const RectF r{tb.rect.x, m_Titlebar.y, tb.rect.width, th};
+      if (is_active) {
+        c.fill_rect(r, rad, st.card_bg);
+        c.fill_rect(RectF{r.x, r.y, r.width, 2.0f}, {},
+                    show_accent ? t_acc : alpha(t_acc, 0.4f));
       } else {
-        para(lx, tw + 1.5f, edge_col);
-        para(lx, tw, fill);
-        c.fill_rect(RectF{lx, m_Titlebar.y, std::min(tw, slant + 2.0f), th},
-                    {}, fill);
+        c.fill_rect(r, rad, mix(bar_bg, t_acc, is_hov ? 0.26f : 0.14f));
       }
-
-      // Crisp top accent stripe on inactive/unfocused tabs so each app's color stays unmistakable.
-      if (!is_active || !show_accent) {
-        const float stripe_h = is_active ? 2.5f : 3.0f;
-        const float sx = (i > 0) ? (lx + 1.0f) : lx;
-        c.fill_rect(RectF{sx, m_Titlebar.y, std::max(4.0f, tw - 1.0f), stripe_h},
-                    {}, show_accent ? t_acc : alpha(t_acc, 0.72f));
-      }
-      if (!show_accent && !btns_left && i == 0) {
-        c.fill_rect(RectF{m_Titlebar.x, m_Titlebar.y, 3.0f, th}, {},
-                    alpha(t_acc, 0.72f));
-      }
-
-      paint_gloss(RectF{lx, m_Titlebar.y, tw + slant, th}, {}, is_active ? 0.72f : 0.45f);
-      handle_icon_for(tb.icon_rect, fg_col, tb.info.app_id, is_active);
-      draw_text(c, tb.title_x, m_Titlebar.y + th * 0.5f, tb.info.title, 11.5f,
-                fg_col, is_active ? 700 : 600, tb.title_max_w);
+      const Color fg_col = is_active && focus ? st.fg : st.muted_fg;
+      handle_icon_for(tb.icon_rect, show_accent ? mix(st.fg, t_acc, 0.6f) : fg_col,
+                      tb.info.app_id, is_active);
+      draw_text(c, tb.title_x, m_Titlebar.y + th * 0.5f, tb.info.title, 12.0f,
+                fg_col, is_active ? 500 : 400, tb.title_max_w);
     };
 
     for (std::size_t i = m_Tabs.size(); i > 0; --i) {
@@ -757,16 +712,20 @@ void WindowChrome::paint(ICanvas2D &c) const {
 
     paint_widgets();
     buttons(m_Titlebar.y, th, false);
-    if (btns_left) {
-      const float div_x = m_Max.x + m_Max.width + (aqua_btns ? 7.0f : 0.0f);
-      c.fill_rect(RectF{div_x, m_Titlebar.y + 4.0f, 1.0f,
-                        std::max(1.0f, th - 8.0f)},
-                  {}, st.border);
+    // Hairline between titlebar and content; the active tab runs into it.
+    for (const RectF &part : [&] {
+           RectF act{};
+           for (const auto &tb : m_Tabs) {
+             if (tb.info.active || !multi) act = tb.rect;
+           }
+           const float y = m_Titlebar.y + th - 1.0f;
+           const float end = m_Titlebar.x + m_Titlebar.width;
+           return std::array<RectF, 2>{
+               RectF{m_Titlebar.x, y, act.x - m_Titlebar.x, 1.0f},
+               RectF{act.x + act.width, y, end - act.x - act.width, 1.0f}};
+         }()) {
+      if (!part.empty()) c.fill_rect(part, {}, st.border);
     }
-
-    // Crisp 1px hairline separating titlebar from client content.
-    c.fill_rect(RectF{m_Titlebar.x, m_Titlebar.y + th - 1.0f, m_Titlebar.width, 1.0f},
-                {}, st.border);
     c.restore();
   }
 }
@@ -777,15 +736,10 @@ void WindowChrome::paint_border(ICanvas2D &c) const {
   }
   const auto &tk = m_Theme.tokens;
   const ShellStyle st = ShellStyle::from_tokens(tk);
-  const config::AppHeaderColors &ac = m_State.color_override.has_value()
-                                          ? *m_State.color_override
-                                          : tk.colors_for_app(m_AppId);
-  const Color tab_accent = parse_hex_color(ac.primary_bg, st.accent);
   const float R = m_Theme.frame_radius;
   const RectF frame{0, 0, m_W, m_H};
   if (m_State.focused) {
-    const Color outline = alpha(mix(tab_accent, st.accent, 0.35f), 0.86f);
-    c.draw_borders(frame, uniform_border(1.5f, outline, rr(R)));
+    c.draw_borders(frame, uniform_border(1.0f, mix(st.border, st.fg, 0.28f), rr(R)));
   } else {
     c.draw_borders(frame, uniform_border(1.0f, alpha(st.border, 0.68f), rr(R)));
   }

@@ -13,32 +13,53 @@ namespace giraffa::raster {
 struct RailRow {
   std::optional<std::size_t> pin;    // index into ShellModel::launchers
   std::optional<std::size_t> window; // index into ShellModel::dock
+  bool joined = false; // a tab of the same group as the row above
 };
 
 /// Pinned programs keep their place whether or not they run; their windows on
-/// the active workspace take that place. Other windows follow in order.
+/// the active workspace take that place. Other windows follow in order. A tab
+/// group stays together: all tabs in the open panel, the active one otherwise.
 [[nodiscard]] inline std::vector<RailRow> rail_rows(const ShellModel &m) {
   std::vector<RailRow> rows;
   std::vector<bool> claimed(m.dock.size(), false);
+  auto pin_of = [&](const std::string &app_id) -> std::optional<std::size_t> {
+    for (std::size_t p = 0; p < m.launchers.size(); ++p) {
+      const auto &l = m.launchers[p];
+      if (l.uri.empty() && !l.app_id.empty() && l.app_id == app_id) return p;
+    }
+    return std::nullopt;
+  };
+  auto add = [&](std::size_t d) {
+    if (claimed[d] || !m.dock[d].on_active_board) return;
+    const std::uint64_t g = m.dock[d].group;
+    if (g == 0) {
+      claimed[d] = true;
+      rows.push_back(RailRow{pin_of(m.dock[d].app_id), d, false});
+      return;
+    }
+    bool first = true;
+    for (std::size_t k = 0; k < m.dock.size(); ++k) {
+      if (m.dock[k].group != g || claimed[k]) continue;
+      claimed[k] = true;
+      if (m.rail_collapsed && !m.dock[k].active_tab) continue;
+      rows.push_back(RailRow{pin_of(m.dock[k].app_id), k, !first});
+      first = false;
+    }
+  };
   for (std::size_t p = 0; p < m.launchers.size(); ++p) {
     const auto &l = m.launchers[p];
     bool any = false;
     if (l.uri.empty() && !l.app_id.empty()) {
       for (std::size_t d = 0; d < m.dock.size(); ++d) {
         if (m.dock[d].on_active_board && m.dock[d].app_id == l.app_id) {
-          rows.push_back(RailRow{p, d});
-          claimed[d] = true;
+          add(d);
           any = true;
         }
       }
     }
-    if (!any) rows.push_back(RailRow{p, std::nullopt});
+    if (!any) rows.push_back(RailRow{p, std::nullopt, false});
   }
-  for (std::size_t d = 0; d < m.dock.size(); ++d) {
-    if (m.dock[d].on_active_board && !claimed[d]) {
-      rows.push_back(RailRow{std::nullopt, d});
-    }
-  }
+  for (std::size_t d = 0; d < m.dock.size(); ++d) add(d);
   return rows;
 }
 

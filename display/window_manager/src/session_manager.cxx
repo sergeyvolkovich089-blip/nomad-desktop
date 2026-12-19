@@ -263,9 +263,13 @@ SessionManager::build_shell_model() const {
   m->widget_picker_open = m_WidgetPickerOpen;
   for (const auto &w : m_Windows) {
     if (!w.is_widget) {
-      m->dock.push_back(
-          ShellDockItem{w.id, w.title, w.app_id, w.focused, w.minimized,
-                        w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)});
+      ShellDockItem item{w.id, w.title, w.app_id, w.focused, w.minimized,
+                         w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)};
+      if (const auto *g = tab_group_of(w.id)) {
+        item.group = g->members.front();
+        item.active_tab = g->active == w.id;
+      }
+      m->dock.push_back(std::move(item));
     }
   }
 
@@ -345,6 +349,21 @@ SessionManager::build_shell_model() const {
     m->merged.slash_bg = color_or(ac.slash_bg);
     m->merged.secondary_bg = color_or(ac.secondary_bg);
     m->merged.secondary_fg = color_or(ac.secondary_fg);
+    std::vector<raster::SurfaceId> tab_ids{m_MaximizedSurface};
+    if (const auto *g = tab_group_of(m_MaximizedSurface)) {
+      tab_ids = g->members;
+    }
+    for (const auto id : tab_ids) {
+      const auto *w = find_window(id);
+      const std::string tab_app = w != nullptr ? w->app_id : std::string{};
+      m->merged.tabs.push_back(ShellTab{
+          id,
+          w != nullptr && !w->title.empty() ? w->title
+                                            : "Window #" + std::to_string(id),
+          tab_app, id == m_MaximizedSurface,
+          color_or(m_Theme.tokens.colors_for_app(tab_app).primary_bg,
+                   m->style.accent)});
+    }
   }
 
   m->quick = m_Quick;
@@ -495,9 +514,28 @@ void SessionManager::on_window_title_changed(raster::SurfaceId id,
   }
 }
 
+const SessionManager::TabGroupInfo *
+SessionManager::tab_group_of(raster::SurfaceId id) const noexcept {
+  for (const auto &g : m_TabGroups) {
+    if (std::find(g.members.begin(), g.members.end(), id) != g.members.end()) {
+      return &g;
+    }
+  }
+  return nullptr;
+}
+
+void SessionManager::forget_tab(raster::SurfaceId id) {
+  for (auto &g : m_TabGroups) {
+    std::erase(g.members, id);
+  }
+  std::erase_if(m_TabGroups,
+                [](const TabGroupInfo &g) { return g.members.size() < 2; });
+}
+
 std::vector<SessionAction>
 SessionManager::on_window_destroyed(raster::SurfaceId id) {
   std::vector<SessionAction> actions;
+  forget_tab(id);
   if (const auto *w = find_window(id); w && !w->app_id.empty()) {
     m_PendingWidgetLaunches.erase(w->app_id);
   }
@@ -532,7 +570,7 @@ SessionManager::handle_shell_click(std::string_view tid,
                                    std::uint32_t modifiers) {
   std::vector<SessionAction> actions;
 
-  if (tid == "btn-global-search") {
+  if (tid == "btn-global-search" || tid == "btn-apps-menu") {
     toggle_search();
     return actions;
   }
@@ -902,13 +940,23 @@ SessionManager::handle_shell_click(std::string_view tid,
     return actions;
   }
 
-  if (tid == "btn-apps-menu") {
+  if (tid == "btn-apps-window") {
     actions.push_back(SessionActionLaunchApp{"giraffa-filer", apps_window_args()});
     return actions;
   }
 
+  if (tid.starts_with("merged-tab-")) {
+    return handle_shell_click("dock-win-" + std::string(tid.substr(11)));
+  }
+
   if (tid.starts_with("dock-win-")) {
     if (const auto sid = parse_u64(tid.substr(9))) {
+      // Another tab of the maximized group: it takes over the merged header.
+      if (const auto *g = tab_group_of(*sid);
+          g != nullptr && m_MaximizedSurface != 0 &&
+          g == tab_group_of(m_MaximizedSurface)) {
+        m_MaximizedSurface = *sid;
+      }
       for (auto &w : m_Windows) {
         if (w.id == *sid) {
           const bool here =
@@ -1224,6 +1272,16 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     append_redock_actions(actions);
     actions.push_back(SessionActionNotifyPresentationMode{
         sid, protocol::SurfacePresentationMode::Widget});
+    return actions;
+  }
+
+  if (ev.kind == ShellHookKind::TabGroupChanged) {
+    for (const auto id : ev.members) {
+      forget_tab(id);
+    }
+    if (ev.members.size() > 1) {
+      m_TabGroups.push_back(TabGroupInfo{ev.members, sid});
+    }
     return actions;
   }
 
@@ -1901,6 +1959,36 @@ SessionManager::compute_search_results() const {
   std::vector<raster::ShellSearchResult> all;
   const std::string q = to_lower_copy(m_SearchQuery);
 
+  if (q.empty()) {
+    // The launcher grid: programs only, most recently used first.
+    if (!m_InstalledApps.empty()) {
+      for (const auto &app : m_InstalledApps) {
+        if (app.is_widget) continue;
+        all.push_back(raster::ShellSearchResult{
+            "app:" + app.app_id, app.name.empty() ? app.app_id : app.name,
+            app.category, "APP", app.app_id, false, is_app_running(app.app_id),
+            is_on_desktop(app.app_id)});
+      }
+    } else {
+      for (const auto &l : m_Launchers) {
+        if (l.app_id.empty() || !l.uri.empty()) continue;
+        all.push_back(raster::ShellSearchResult{
+            "app:" + l.app_id, l.name.empty() ? l.app_id : l.name, l.app_id, "APP",
+            l.app_id, false, is_app_running(l.app_id), is_on_desktop(l.app_id)});
+      }
+    }
+    auto rank = [this](const raster::ShellSearchResult &res) {
+      return std::find(m_RecentApps.begin(), m_RecentApps.end(), res.app_id) -
+             m_RecentApps.begin();
+    };
+    std::stable_sort(all.begin(), all.end(),
+                     [&](const auto &a, const auto &b) { return rank(a) < rank(b); });
+    if (all.size() > 4 * raster::kLauncherColumns) {
+      all.resize(4 * raster::kLauncherColumns); // the rest: type, or All Apps
+    }
+    return all;
+  }
+
   auto matches = [&](std::string_view title, std::string_view sub,
                      std::string_view badge) {
     if (q.empty()) {
@@ -1986,7 +2074,7 @@ SessionManager::compute_search_results() const {
     const char *sub;
   };
   static constexpr CmdDef kCommands[] = {
-      {"cmd:apps", "Open Installed Apps", "Browse apps & widgets"},
+      {"cmd:apps", "All Apps and Widgets", "Browse, pin and place widgets"},
       {"cmd:overview", "Workspace Overview", "Thumbnails & window grid (Super+O)"},
       {"cmd:tiling", "Toggle Tiling Layout", "Master-stack window tiling (Super+T)"},
       {"cmd:night-light", "Toggle Night Light", "Warm screen filter"},
@@ -2046,7 +2134,7 @@ SessionManager::execute_search_result(const raster::ShellSearchResult &res,
   } else if (res.id == "cmd:settings") {
     return handle_shell_click("btn-open-settings");
   } else if (res.id == "cmd:apps") {
-    return handle_shell_click("btn-apps-menu");
+    return handle_shell_click("btn-apps-window");
   } else if (res.id == "cmd:overview") {
     return handle_shell_click("btn-overview");
   } else if (res.id == "cmd:tiling") {
@@ -2121,6 +2209,23 @@ bool SessionManager::handle_global_input(
       return true;
     }
     const auto results = compute_search_results();
+    if (m_SearchQuery.empty() && !results.empty()) { // grid: move by cell
+      const auto n = static_cast<std::ptrdiff_t>(results.size());
+      const auto cols = static_cast<std::ptrdiff_t>(raster::kLauncherColumns);
+      const auto at = static_cast<std::ptrdiff_t>(
+          std::min(m_SearchSelected, results.size() - 1));
+      std::ptrdiff_t to = at;
+      if (ki->key == input::KeyCode::Left) to = at - 1;
+      else if (ki->key == input::KeyCode::Right) to = at + 1;
+      else if (ki->key == input::KeyCode::Up) to = at - cols;
+      else if (ki->key == input::KeyCode::Down) to = at + cols;
+      if (to != at) {
+        if (to >= 0 && to < n) {
+          m_SearchSelected = static_cast<std::size_t>(to);
+        }
+        return true;
+      }
+    }
     if (ki->key == input::KeyCode::Down ||
         (ki->key == input::KeyCode::Tab &&
          (ki->modifiers & input::ModShift) == 0)) {

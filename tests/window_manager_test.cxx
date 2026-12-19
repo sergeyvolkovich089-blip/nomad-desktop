@@ -139,7 +139,9 @@ void test_wm_animations_snap_workspaces_and_effects() {
   manager.manage_window(11);
 
   // (A) Magnetic Edge Snap: drag window 10 by empty titlebar to left screen edge!
-  const float tb_x = wl_win->geometry.x + 260.0f;
+  const auto snap_rc = wl_win->chrome->element_rect("wm-widget-wm-wl-snapshot");
+  CHECK(snap_rc.width > 0.0f);
+  const float tb_x = wl_win->geometry.x + snap_rc.x + snap_rc.width + 20.0f;
   const float tb_y = wl_win->geometry.y + 18.0f;
   (void)manager.process_input(input::PointerButtonEvent{
       0, input::ButtonAction::Pressed, tb_x, tb_y, 0, 1});

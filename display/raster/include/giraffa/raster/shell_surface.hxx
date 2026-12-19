@@ -59,6 +59,9 @@ struct ShellDockItem {
   bool minimized = false;
   /// The panel lists only windows of the active workspace.
   bool on_active_board = true;
+  /// Tab group (id of its first tab), 0 when the window stands alone.
+  std::uint64_t group = 0;
+  bool active_tab = true;
 };
 
 struct ShellAppLauncher {
@@ -100,6 +103,14 @@ struct RailCard {
   std::vector<std::string> accepts;
 };
 
+struct ShellTab {
+  std::uint64_t surface_id = 0;
+  std::string title;
+  std::string app_id;
+  bool active = false;
+  Color color;
+};
+
 /// Header merged into the top branch of the `┐` panel while a window is maximized.
 struct MergedHeader {
   bool active = false;
@@ -107,6 +118,8 @@ struct MergedHeader {
   bool align_left = true;
   std::string title;
   Color primary_bg, primary_fg, slash_bg, secondary_bg, secondary_fg;
+  /// Tabs of the maximized window; empty = one tab with `title`.
+  std::vector<ShellTab> tabs;
 };
 
 /// The shell's own Quick Settings state. Only toggles the shell really
@@ -136,6 +149,9 @@ struct ShellSearchResult {
   bool running = false;
   bool on_desktop = false;
 };
+
+/// With an empty query the launcher is a grid of programs this many wide.
+inline constexpr std::size_t kLauncherColumns = 5;
 
 struct ShellDesktopPin {
   std::string app_id;

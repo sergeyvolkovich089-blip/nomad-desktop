@@ -707,6 +707,9 @@ int main(int argc, char **argv) {
         wm.set_topmost_overlay([shell_surface](raster::ICanvas2D &canvas) {
           shell_surface->paint_topmost_overlay(canvas);
         });
+        wm.set_overlay_input(kDesktopSurfaceId, [shell_surface](float, float) {
+          return shell_surface->has_modal_overlay();
+        });
         engine.register_native_surface(
             kDesktopSurfaceId,
             raster::RectF{0.0f, 0.0f,
@@ -1637,15 +1640,14 @@ int main(int argc, char **argv) {
       bool consumed = false;
       {
         std::lock_guard lock(state_mutex);
-        if (session.is_renaming_workspace()) {
-          std::vector<wm::SessionAction> rename_actions;
-          if (session.handle_rename_input(ev, rename_actions)) {
-            if (!rename_actions.empty()) {
-              dispatch_actions_locked(std::move(rename_actions));
-            }
-            refresh_shell_locked();
-            consumed = true;
+        // Renaming a workspace, the launcher, and Ctrl+K itself.
+        std::vector<wm::SessionAction> input_actions;
+        if (session.handle_global_input(ev, input_actions)) {
+          if (!input_actions.empty()) {
+            dispatch_actions_locked(std::move(input_actions));
           }
+          refresh_shell_locked();
+          consumed = true;
         }
       }
       if (!consumed) {

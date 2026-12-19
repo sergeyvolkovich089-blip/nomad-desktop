@@ -543,6 +543,13 @@ private:
   std::size_t m_ActiveBoardIndex = 0;
   std::optional<std::size_t> m_RenamingBoardIndex;
   std::string m_RenameBuffer;
+  struct TabGroupInfo {
+    std::vector<raster::SurfaceId> members;
+    raster::SurfaceId active = 0;
+  };
+  std::vector<TabGroupInfo> m_TabGroups; // mirrors the WM (TabGroupChanged)
+  [[nodiscard]] const TabGroupInfo *tab_group_of(raster::SurfaceId id) const noexcept;
+  void forget_tab(raster::SurfaceId id);
   bool m_RailCollapsed = true;
   bool m_RailCollapsedChoice = true;
   bool m_RailCollapsedBeforeMax = false;

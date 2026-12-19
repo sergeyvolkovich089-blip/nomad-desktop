@@ -413,8 +413,12 @@ void test_system_board_actions_and_flow_transformers() {
   auto wp_m3 = sm.build_shell_model();
   assert(wp_m3->wallpaper_uri.empty());
 
-  // Always-present dock Apps button launches Filer in Start Menu (--apps) mode
-  const auto apps_acts = sm.handle_shell_click("btn-apps-menu");
+  // "All Apps and Widgets" launches Filer in Start Menu (--apps) mode
+  (void)sm.handle_shell_click("btn-apps-menu"); // the launcher
+  assert(sm.build_shell_model()->search_open);
+  (void)sm.handle_shell_click("btn-apps-menu");
+  assert(!sm.build_shell_model()->search_open);
+  const auto apps_acts = sm.handle_shell_click("btn-apps-window");
   assert(apps_acts.size() == 1);
   auto *apps_la = std::get_if<wm::SessionActionLaunchApp>(&apps_acts[0]);
   assert(apps_la != nullptr);
@@ -550,6 +554,112 @@ void test_panel_programs_follow_the_workspace() {
   low.bottom = 480.0f;
   CHECK_W(!low.widget_visible(0) && low.widget_visible(1));
   CHECK_W(low.row_capacity() >= raster::RailLayout::kMinRows);
+}
+
+void test_tab_groups_and_launcher_grid() {
+  auto sm = make_test_session();
+  for (const auto &[id, app] : std::vector<std::pair<raster::SurfaceId, std::string>>{
+           {1, "a"}, {2, "b"}, {3, "c"}}) {
+    (void)sm.on_window_created(id, app, app);
+  }
+  (void)sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::TabGroupChanged, 3, 0, {1, 3}});
+
+  // Collapsed: one row per group (its active tab). Open: every tab, together.
+  auto rows = raster::rail_rows(*sm.build_shell_model());
+  CHECK_W(rows.size() == 2 && rows[0].window == 2u && rows[1].window == 1u);
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  rows = raster::rail_rows(*sm.build_shell_model());
+  CHECK_W(rows.size() == 3 && rows[0].window == 0u && rows[1].window == 2u);
+  CHECK_W(!rows[0].joined && rows[1].joined && !rows[2].joined);
+
+  // A maximized group shows its tabs in the top bar; clicking one switches.
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 3});
+  auto m = sm.build_shell_model();
+  CHECK_W(m->merged.tabs.size() == 2 && m->merged.tabs[1].active);
+  const auto acts = sm.handle_shell_click("merged-tab-1");
+  CHECK_W(acts.size() == 1 &&
+          std::get_if<wm::SessionActionFocusWindow>(&acts[0])->surface_id == 1);
+  m = sm.build_shell_model();
+  CHECK_W(m->merged.tabs[0].active && !m->merged.tabs[1].active);
+
+  // Closing a tab dissolves a group of two.
+  (void)sm.on_window_destroyed(3);
+  for (const auto &d : sm.build_shell_model()->dock) CHECK_W(d.group == 0);
+
+  // Launcher: programs only, recent first, arrows move by cell.
+  std::vector<wm::SessionAppEntry> apps;
+  for (int i = 0; i < 7; ++i) {
+    const std::string id = "app" + std::to_string(i);
+    apps.push_back({id, id, "Test", false, {}, {}});
+  }
+  apps.push_back({"wdg", "wdg", "Test", true, {}, {}});
+  sm.set_installed_apps(apps);
+  sm.set_recent_apps({"app4"});
+  std::vector<wm::SessionAction> out;
+  auto key = [&](input::KeyCode k, std::uint32_t mods = 0) {
+    return sm.handle_global_input(
+        input::KeyInputEvent{k, 0, 0, input::KeyAction::Pressed, mods, 0}, out);
+  };
+  CHECK_W(key(input::KeyCode::K, input::ModControl));
+  m = sm.build_shell_model();
+  CHECK_W(m->search_open && m->search_results.size() == 7);
+  CHECK_W(m->search_results[0].app_id == "app4");
+  (void)key(input::KeyCode::Down);
+  CHECK_W(sm.build_shell_model()->search_selected == raster::kLauncherColumns);
+  (void)key(input::KeyCode::Down); // no row below: stays
+  CHECK_W(sm.build_shell_model()->search_selected == raster::kLauncherColumns);
+  (void)key(input::KeyCode::Enter);
+  CHECK_W(out.size() == 1 && !sm.build_shell_model()->search_open);
+}
+
+void test_overlay_input_goes_past_windows() {
+  raster::RasterEngine engine;
+  wm::WindowManager wm_inst(engine.scene(), raster::RectF{0, 40, 1240, 680});
+  CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
+                                            std::string(GIRAFFA_PROJECT_ROOT) +
+                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+  auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
+  auto m = std::make_shared<raster::ShellModel>();
+  m->search_open = true;
+  m->search_results = {{"app:x", "X", "", "APP", "x", false, false, false}};
+  shell->set_model(m);
+  CHECK_W(engine.register_native_surface(9000, raster::RectF{0, 0, 1280, 720}, shell,
+                                         protocol::SurfaceRole::Desktop));
+  raster::WindowCreateParams wp;
+  wp.id = 5;
+  wp.role = protocol::SurfaceRole::Toplevel;
+  wp.geometry = raster::RectF{0, 40, 1240, 680}; // covers the launcher
+  (void)engine.scene().create_window(wp, nullptr);
+  wm_inst.manage_window(5);
+  wm_inst.set_overlay_input(9000, [&](float, float) { return shell->has_modal_overlay(); });
+  raster::DisplayList dl;
+  shell->paint(dl, raster::RectF{0, 0, 1280, 720});
+  shell->paint_topmost_overlay(dl);
+  raster::RectF hit{};
+  for (const auto &h : shell->hits()) {
+    if (h.id == "search-hit-0") hit = h.rect;
+  }
+  CHECK_W(hit.width > 0);
+  const float x = hit.x + 5, y = hit.y + 5;
+  auto clicked = [&] {
+    std::vector<std::string> ids;
+    for (const auto action : {input::ButtonAction::Pressed, input::ButtonAction::Released}) {
+      for (const auto &ev :
+           wm_inst.process_input(input::PointerButtonEvent{0, action, x, y, 0, 0})) {
+        if (const auto *ui = std::get_if<raster::SceneUiEvent>(&ev)) {
+          CHECK_W(ui->surface_id == 9000);
+          ids.push_back(ui->event.target_id);
+        }
+      }
+    }
+    return ids;
+  };
+  CHECK_W(clicked() == std::vector<std::string>{"search-hit-0"});
+  auto closed = std::make_shared<raster::ShellModel>(*m);
+  closed->search_open = false;
+  shell->set_model(closed);
+  CHECK_W(clicked().empty()); // closed: the window gets the click
 }
 
 void test_pluggable_wallpaper_backend_and_config() {
@@ -966,6 +1076,8 @@ void test_widget_registry_slots_and_builtins() {
 
   // Ctrl+K lists built-in widgets.
   sm.open_search();
+  std::vector<wm::SessionAction> typed;
+  (void)sm.handle_global_input(input::TextInputEvent{"filer sync", 0}, typed);
   bool found = false;
   const auto search_model = sm.build_shell_model();
   for (const auto &r : search_model->search_results) {
@@ -1287,6 +1399,8 @@ int main() {
   test_system_board_actions_and_flow_transformers();
   test_dock_pinning_reordering_and_widget_drag();
   test_panel_programs_follow_the_workspace();
+  test_tab_groups_and_launcher_grid();
+  test_overlay_input_goes_past_windows();
   test_pluggable_wallpaper_backend_and_config();
   test_left_buttons_and_pluggable_tab_grouping();
   test_action_registry_downscaler_and_datatypes();
