@@ -41,6 +41,13 @@ public:
 /// posix_spawnp-based launcher; nullptr on platforms without it.
 [[nodiscard]] std::unique_ptr<IAppLauncher> create_posix_launcher();
 
+/// Wraps `inner` so every launched app also gets `env` (e.g. the session's
+/// WAYLAND_DISPLAY). A variable the request sets itself wins. The session
+/// process's own environment is never touched. nullptr in, nullptr out.
+[[nodiscard]] std::unique_ptr<IAppLauncher>
+with_session_env(std::unique_ptr<IAppLauncher> inner,
+                 std::vector<std::pair<std::string, std::string>> env);
+
 /// What reopening a `.giraffa-project` will start.
 struct ProjectOpenPlan {
   std::vector<LaunchRequest> launches;
@@ -55,5 +62,12 @@ struct ProjectOpenPlan {
 [[nodiscard]] ProjectOpenPlan plan_project_open(const vfs::ProjectSnapshot &snap,
                                                 const AppRegistry &registry,
                                                 std::string_view display_socket);
+
+/// Resolves a trusted launch for an OpenObject request (by preferred_app_id, or
+/// the first registered app accepting `mime_type`). Never executes untrusted paths.
+[[nodiscard]] std::optional<LaunchRequest>
+plan_object_open(std::string_view target_uri, std::string_view mime_type,
+                 std::string_view preferred_app_id, const AppRegistry &registry,
+                 std::string_view display_socket);
 
 } // namespace giraffa::apps

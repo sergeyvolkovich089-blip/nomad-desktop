@@ -127,7 +127,8 @@ endfunction()
 #     [ICON <icon>]
 #     [ACCEPTS <type>...]
 #     [STATE_PERSISTENCE]
-#     [SINGLE_INSTANCE])
+#     [SINGLE_INSTANCE]
+#     [WIDGET [SLOTS <rail|desktop|tray|quick-settings>...] [SIZE small|medium|large]])
 #
 # Генерирует ${GIRAFFA_APPS_DIR}/<app_id>.giraffa-app с exec = путь к собранному
 # <target> (свой для каждого каталога сборки: build/, build-asan/, ...).
@@ -135,7 +136,7 @@ endfunction()
 set(GIRAFFA_APPS_DIR "${CMAKE_BINARY_DIR}/apps" CACHE INTERNAL "Generated .giraffa-app dir")
 
 function(giraffa_add_app_manifest target)
-    cmake_parse_arguments(ARG "STATE_PERSISTENCE;SINGLE_INSTANCE" "ID;NAME;ICON" "ACCEPTS" ${ARGN})
+    cmake_parse_arguments(ARG "STATE_PERSISTENCE;SINGLE_INSTANCE;WIDGET" "ID;NAME;ICON;CATEGORY;SIZE" "ACCEPTS;SLOTS" ${ARGN})
     if(NOT ARG_ID OR NOT ARG_NAME)
         message(FATAL_ERROR "giraffa_add_app_manifest(${target}): ID and NAME are required")
     endif()
@@ -155,6 +156,33 @@ function(giraffa_add_app_manifest target)
     if(ARG_SINGLE_INSTANCE)
         set(single true)
     endif()
+    set(role "app")
+    if(ARG_WIDGET)
+        set(role "widget")
+    endif()
+    set(widget_section "")
+    if(ARG_WIDGET)
+        set(slots "")
+        foreach(sl ${ARG_SLOTS})
+            if(slots)
+                string(APPEND slots ", ")
+            endif()
+            string(APPEND slots "\"${sl}\"")
+        endforeach()
+        set(size "${ARG_SIZE}")
+        if(NOT size)
+            set(size "medium")
+        endif()
+        set(widget_section "\n[widget]\nslots = [${slots}]\nsize = \"${size}\"\n")
+    endif()
+    set(category "${ARG_CATEGORY}")
+    if(NOT category)
+        if(ARG_WIDGET)
+            set(category "Widgets")
+        else()
+            set(category "Utilities")
+        endif()
+    endif()
 
     file(GENERATE
         OUTPUT "${GIRAFFA_APPS_DIR}/${ARG_ID}.giraffa-app"
@@ -163,9 +191,31 @@ function(giraffa_add_app_manifest target)
 id = \"${ARG_ID}\"
 name = \"${ARG_NAME}\"
 icon = \"${ARG_ICON}\"
+category = \"${category}\"
+role = \"${role}\"
 exec = [\"$<TARGET_FILE:${target}>\"]
 accepts = [${accepts}]
 state_persistence = ${persist}
 single_instance = ${single}
-")
+${widget_section}")
+endfunction()
+
+# giraffa_add_app_settings(
+#     ID <app_id>
+#     FILE <schema_file>)
+#
+# Копирует декларативную схему настроек <schema_file> в
+# ${GIRAFFA_APPS_DIR}/<app_id>.giraffa-settings, чтобы приложение Settings
+# автоматически подхватило её даже когда само приложение не запущено.
+function(giraffa_add_app_settings)
+    cmake_parse_arguments(ARG "" "ID;FILE" "" ${ARGN})
+    if(NOT ARG_ID OR NOT ARG_FILE)
+        message(FATAL_ERROR "giraffa_add_app_settings: ID and FILE are required")
+    endif()
+    set(src_file "${ARG_FILE}")
+    if(NOT IS_ABSOLUTE "${src_file}")
+        set(src_file "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
+    endif()
+    file(MAKE_DIRECTORY "${GIRAFFA_APPS_DIR}")
+    configure_file("${src_file}" "${GIRAFFA_APPS_DIR}/${ARG_ID}.giraffa-settings" COPYONLY)
 endfunction()

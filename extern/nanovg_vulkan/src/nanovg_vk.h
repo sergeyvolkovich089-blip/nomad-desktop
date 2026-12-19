@@ -22,6 +22,12 @@ typedef struct VKNVGCreateInfo {
   uint32_t *currentFrame;
 
   const VkAllocationCallbacks *allocator; //Allocator for vulkan. can be null
+
+  // Giraffa: a command buffer used only for texture layout transitions.
+  // Texture creation can happen in the middle of a frame (nvgText grows the
+  // font atlas); doing it on cmdBuffer[currentFrame] would reset the frame
+  // being recorded. Null keeps the old behaviour.
+  VkCommandBuffer uploadCmdBuffer;
 } VKNVGCreateInfo;
 #ifdef __cplusplus
 extern "C" {
@@ -166,6 +172,14 @@ typedef struct VKNVGcontext {
   VKNVGtexture *textures;
   int ntextures;
   int ctextures;
+
+  // Giraffa: textures deleted while the current frame may still use them
+  // (nvgEndFrame drops old font atlases after recording, before submit).
+  // Destroyed at the next nvgBeginFrame, after the caller waited for the
+  // previous frame's fence.
+  VKNVGtexture *deferred;
+  int ndeferred;
+  int cdeferred;
 
   VkDescriptorSetLayout descLayout;
   VkPipelineLayout pipelineLayout;
@@ -1441,18 +1455,44 @@ static int vknvg_renderCreateTexture(void *uptr, int type, int w, int h, int ima
     free(generated_texture);
   }
 
-  uint32_t currentFrame = *vk->createInfo.currentFrame;
-  vknvg_InitTexture(vk->createInfo.cmdBuffer[currentFrame], vk->queue, tex);
+  if (vk->createInfo.uploadCmdBuffer != VK_NULL_HANDLE) {
+    vknvg_InitTexture(vk->createInfo.uploadCmdBuffer, vk->queue, tex);
+  } else {
+    uint32_t currentFrame = *vk->createInfo.currentFrame;
+    vknvg_InitTexture(vk->createInfo.cmdBuffer[currentFrame], vk->queue, tex);
+  }
 
   return vknvg_textureId(vk, tex);
 }
+static void vknvg_flushDeferredTextures(VKNVGcontext *vk) {
+  for (int i = 0; i < vk->ndeferred; i++) {
+    vknvg_deleteTexture(vk, &vk->deferred[i]);
+  }
+  vk->ndeferred = 0;
+}
+
 static int vknvg_renderDeleteTexture(void *uptr, int image) {
 
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
 
   VKNVGtexture *tex = vknvg_findTexture(vk, image);
-
-  return vknvg_deleteTexture(vk, tex);
+  if (tex == nullptr) {
+    return 0;
+  }
+  // Keep the Vulkan objects alive until the frame that may reference them
+  // has completed; free the slot (id) right away.
+  if (vk->ndeferred + 1 > vk->cdeferred) {
+    int cdeferred = vknvg_maxi(vk->ndeferred + 1, 8) * 2;
+    VKNVGtexture *d = (VKNVGtexture *)realloc(vk->deferred, sizeof(VKNVGtexture) * cdeferred);
+    if (d == nullptr) {
+      return vknvg_deleteTexture(vk, tex); // out of memory: old behaviour
+    }
+    vk->deferred = d;
+    vk->cdeferred = cdeferred;
+  }
+  vk->deferred[vk->ndeferred++] = *tex;
+  memset(tex, 0, sizeof(*tex));
+  return 1;
 }
 static int vknvg_renderUpdateTexture(void *uptr, int image, int x, int y, int w, int h, const unsigned char *data) {
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
@@ -1473,6 +1513,8 @@ static int vknvg_renderGetTextureSize(void *uptr, int image, int *w, int *h) {
 }
 static void vknvg_renderViewport(void *uptr, float width, float height, float devicePixelRatio) {
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
+  // nvgBeginFrame: the caller has waited for the previous frame.
+  vknvg_flushDeferredTextures(vk);
   vk->view[0] = width;
   vk->view[1] = height;
 }
@@ -1762,6 +1804,10 @@ static void vknvg_renderDelete(void *uptr) {
       vknvg_deleteTexture(vk, &vk->textures[i]);
     }
   }
+  vknvg_flushDeferredTextures(vk);
+  free(vk->deferred);
+  vk->deferred = nullptr;
+  vk->cdeferred = 0;
 
   for (int i = 0; i < vk->createInfo.swapchainImageCount; i++) {
     vknvg_destroyBuffer(device, allocator, &vk->vertexBuffer[i]);

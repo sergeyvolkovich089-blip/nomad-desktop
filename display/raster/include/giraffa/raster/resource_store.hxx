@@ -4,6 +4,8 @@
 #include <giraffa/raster/canvas.hxx>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <memory>
 #include <span>
 #include <string>
@@ -55,6 +57,15 @@ public:
                  std::uint32_t target_h = 0,
                  std::string_view svg_override_css = {});
 
+  /// Loads bytes for URIs nobody registered (e.g. `app://giraffa-filer/icon/active`).
+  using UriLoader = std::function<std::optional<std::vector<std::uint8_t>>(
+      std::string_view uri)>;
+
+  /// Installs the platform URI loader used by resolve_image() on a miss.
+  /// Results (including misses) are cached per URI, so the loader's I/O runs
+  /// at most once per URI on the calling (WM / raster) thread.
+  void set_uri_loader(UriLoader loader);
+
   /// Resolves a relative `uri` against `base_uri`.
   [[nodiscard]] static std::string resolve_uri(std::string_view uri,
                                                std::string_view base_uri);
@@ -67,12 +78,14 @@ private:
     std::uint32_t intrinsic_h = 0;
     std::unique_ptr<lunasvg::Document> svg_doc;
     ImageBitmap bitmap;
+    ImageBitmap scaled_bitmap;
     std::string last_svg_css;
   };
 
+  UriLoader m_UriLoader;
+  std::unordered_map<std::string, bool> m_LoaderMisses;
   std::unordered_map<std::string, std::string> m_Stylesheets;
   std::unordered_map<std::string, std::vector<std::uint8_t>> m_RawImages;
-  std::unordered_map<std::string, bool> m_RawIsSvg;
   std::unordered_map<std::string, ImageId> m_UriToImageId;
   std::unordered_map<ImageId, ImageEntry> m_Images;
   ImageId m_NextImageId = 1;

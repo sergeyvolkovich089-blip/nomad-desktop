@@ -44,4 +44,34 @@ ProjectOpenPlan plan_project_open(const vfs::ProjectSnapshot &snap,
   return plan;
 }
 
+std::optional<LaunchRequest>
+plan_object_open(std::string_view target_uri, std::string_view mime_type,
+                 std::string_view preferred_app_id, const AppRegistry &registry,
+                 std::string_view display_socket) {
+  if (target_uri.empty()) {
+    return std::nullopt;
+  }
+  const AppManifest *manifest = nullptr;
+  if (!preferred_app_id.empty()) {
+    manifest = registry.find(preferred_app_id);
+  }
+  if (manifest == nullptr && !mime_type.empty()) {
+    const auto matches = registry.apps_for_type(mime_type);
+    if (!matches.empty()) {
+      manifest = matches.front();
+    }
+  }
+  if (manifest == nullptr || manifest->exec.empty()) {
+    return std::nullopt;
+  }
+
+  LaunchRequest rq;
+  rq.app_id = manifest->id;
+  rq.argv = manifest->exec;
+  if (!display_socket.empty()) {
+    rq.env.emplace_back("GIRAFFA_DISPLAY", std::string(display_socket));
+  }
+  return rq;
+}
+
 } // namespace giraffa::apps

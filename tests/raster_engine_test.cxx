@@ -372,6 +372,32 @@ void test_native_shell_surface() {
   CHECK(click_scan(12, 300, "board-work"));
 
 
+  // App-published items: a tray chip and a Quick Settings tile get hit regions.
+  {
+    auto m2 = std::make_shared<raster::ShellModel>(*model);
+    m2->tray_items = {{"ext-item:1", "build", "Build", "12/12 OK", true}};
+    m2->quick_items = {{"ext-item:2", "nonexistent", "Profile", "Debug", false},
+                       {"ext-item:3", "sun", "Lamp", "", true}};
+    raster::ShellSurfaceContent sh2(fonts);
+    sh2.set_viewport(1280, 900, 1.0f);
+    sh2.set_model(m2);
+    raster::DisplayList dl2;
+    sh2.paint(dl2, raster::RectF{0, 0, 1280, 900});
+    bool tray = false, qs1 = false, qs2 = false;
+    raster::RectF tray_r{}, clock_r{};
+    for (const auto &h : sh2.hits()) {
+      if (h.id == "ext-item:1") { tray = true; tray_r = h.rect; CHECK(h.aria_label == "Build: 12/12 OK"); }
+      if (h.id == "ext-item:2") qs1 = true;
+      if (h.id == "ext-item:3") qs2 = true;
+      if (h.id == "tray-notifications") clock_r = h.rect;
+    }
+    CHECK(tray && qs1 && qs2);
+    bool settings_btn = false;
+    for (const auto &h : sh2.hits()) settings_btn = settings_btn || h.id == "btn-open-settings";
+    CHECK(settings_btn);
+    CHECK(tray_r.y < 40.0f && tray_r.x + tray_r.width <= clock_r.x); // left of built-ins
+  }
+
   // Same click through the full RasterEngine pointer path (what main.cxx sees).
   {
     auto shm = ipc::create_in_memory_shm_allocator();
@@ -410,19 +436,46 @@ void test_native_shell_surface() {
   }
 
   auto snap = shell.presentation_snapshot();
-  CHECK(snap != nullptr && snap->entries.size() == 1);
-  const auto &e = snap->entries[0];
-  CHECK(e.element_id == "shelf-drop");
-  CHECK(snap->hit_test_drop_target(e.bounds.x + 5, e.bounds.y + 5) != nullptr);
+  CHECK(snap != nullptr && snap->entries.size() >= 4);
+  const objects::PresentationHitEntry *shelf_e = nullptr;
+  const objects::PresentationHitEntry *wp_e = nullptr;
+  const objects::PresentationHitEntry *dock_e = nullptr;
+  const objects::PresentationHitEntry *rail_e = nullptr;
+  for (const auto &entry : snap->entries) {
+    if (entry.element_id == "shelf-drop") shelf_e = &entry;
+    if (entry.element_id == "stage-wallpaper") wp_e = &entry;
+    if (entry.element_id == "dock-drop") dock_e = &entry;
+    if (entry.element_id == "rail-drop") rail_e = &entry;
+  }
+  CHECK(shelf_e != nullptr);
+  CHECK(wp_e != nullptr);
+  CHECK(dock_e != nullptr);
+  CHECK(rail_e != nullptr);
+  const auto *shelf_hit =
+      snap->hit_test_drop_target(shelf_e->bounds.x + 5, shelf_e->bounds.y + 5);
+  CHECK(shelf_hit != nullptr && shelf_hit->element_id == "shelf-drop");
+  const auto *dock_hit =
+      snap->hit_test_drop_target(dock_e->bounds.x + 10, dock_e->bounds.y + 10);
+  CHECK(dock_hit != nullptr && dock_hit->element_id == "dock-drop");
 
-  // Maximized-window header merged into the top branch.
+  // Maximized-window header merged at the very start (left) of the top branch by default.
   auto m2 = std::make_shared<raster::ShellModel>(*model);
   m2->merged.active = true;
+  m2->merged.align_left = true;
+  m2->merged.buttons_left = true;
   m2->merged.title = "Filer";
   shell.set_model(m2);
   dl.clear();
   shell.paint(dl, raster::RectF{0, 0, 1280, 720});
-  CHECK(click_scan(300, 1000, "btn-merged-close"));
+  CHECK(click_scan(0, 200, "btn-merged-close"));
+
+  // Optional center alignment remains supported via align_left = false.
+  auto m3 = std::make_shared<raster::ShellModel>(*m2);
+  m3->merged.align_left = false;
+  shell.set_model(m3);
+  dl.clear();
+  shell.paint(dl, raster::RectF{0, 0, 1280, 720});
+  CHECK(click_scan(250, 1000, "btn-merged-close"));
   std::cout << "   [PASS] native shell: clicks, drop targets, merged header\n";
 }
 

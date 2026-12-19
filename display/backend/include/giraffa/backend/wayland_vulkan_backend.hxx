@@ -31,6 +31,8 @@ public:
 
   void set_cursor(input::CursorShape shape) override;
 
+  void set_keymap_service(std::shared_ptr<input::IKeymapService> keymap) override;
+
   bool present_display_list(const raster::DisplayList &display_list) override;
 
   [[nodiscard]] std::uint32_t width() const noexcept override;

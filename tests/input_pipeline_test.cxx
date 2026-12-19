@@ -1,4 +1,5 @@
 #include <giraffa/input/events.hxx>
+#include <giraffa/input/evdev_keymap.hxx>
 #include <giraffa/input/input_source.hxx>
 #include <giraffa/raster.hxx>
 
@@ -185,8 +186,8 @@ void test_click_vs_drag_move_resize_and_wayland_grab() {
   CHECK(got_drop);
   CHECK(!scene.is_dragging());
 
-  // (C) Interactive Window Move via empty titlebar center
-  const float tb_x = ed_win->geometry.x + 250.0f;
+  // (C) Interactive Window Move via empty titlebar area (right of left-side controls + tab + Save)
+  const float tb_x = ed_win->geometry.x + ed_win->geometry.width - 30.0f;
   const float tb_y = ed_win->geometry.y + 18.0f;
   (void)scene.process_input(input::PointerButtonEvent{
       0, input::ButtonAction::Pressed, tb_x, tb_y, 0, 30});
@@ -286,11 +287,69 @@ void test_click_vs_drag_move_resize_and_wayland_grab() {
   std::cout << "   [PASS] Click-vs-Drag, Move/Resize, ResizeSE cursor, Wayland capture & Escape\n";
 }
 
+void test_keymap_service() {
+  std::cout << "3) System keymap service (one layout state for every app)...\n";
+  using input::KeyAction;
+  using input::KeyCode;
+  // HID <-> evdev table round trip.
+  CHECK(input::keycode_to_evdev(KeyCode::A) == 30);
+  CHECK(input::keycode_to_evdev(KeyCode::Escape) == 1);
+  CHECK(input::evdev_key_to_keycode(input::keycode_to_evdev(KeyCode::Down)) == KeyCode::Down);
+
+  // Built-in table service (any OS): state lives in the service.
+  input::BasicKeymap basic;
+  CHECK(basic.process_key(KeyCode::LeftShift, 0, KeyAction::Pressed).modifiers ==
+        input::ModShift);
+  CHECK(basic.process_key(KeyCode::A, 0, KeyAction::Pressed).utf8 == "A");
+  basic.release_all_keys();
+  CHECK(basic.modifiers() == 0);
+  CHECK(basic.process_key(KeyCode::A, 0, KeyAction::Pressed).utf8 == "a");
+
+  const auto xkb = input::create_xkb_keymap_service({"us,ua", "", "grp:alt_shift_toggle"});
+  if (!xkb) {
+    std::cout << "   [SKIP] xkbcommon not available\n";
+    return;
+  }
+  CHECK(xkb->layout_names().size() == 2);
+  CHECK(xkb->keymap_text().find("xkb_keymap") != std::string::npos);
+  auto tap = [&](KeyCode kc, std::uint32_t ev) {
+    auto t = xkb->process_key(kc, ev, KeyAction::Pressed);
+    (void)xkb->process_key(kc, ev, KeyAction::Released);
+    return t;
+  };
+  CHECK(tap(KeyCode::Q, 16).utf8 == "q");
+  CHECK(tap(KeyCode::Q, 0).utf8 == "q"); // no scancode: HID -> evdev
+  // Ctrl+C is a shortcut, not text.
+  (void)xkb->process_key(KeyCode::LeftControl, 29, KeyAction::Pressed);
+  const auto ctrl_c = xkb->process_key(KeyCode::C, 46, KeyAction::Pressed);
+  CHECK(ctrl_c.utf8.empty() && (ctrl_c.modifiers & input::ModControl) != 0);
+  (void)xkb->process_key(KeyCode::C, 46, KeyAction::Released);
+  (void)xkb->process_key(KeyCode::LeftControl, 29, KeyAction::Released);
+  // Alt+Shift: second layout for everyone.
+  (void)xkb->process_key(KeyCode::LeftAlt, 56, KeyAction::Pressed);
+  (void)xkb->process_key(KeyCode::LeftShift, 42, KeyAction::Pressed);
+  (void)xkb->process_key(KeyCode::LeftShift, 42, KeyAction::Released);
+  const auto alt_up = xkb->process_key(KeyCode::LeftAlt, 56, KeyAction::Released);
+  CHECK(alt_up.layout_group == 1 && xkb->layout_group() == 1);
+  CHECK(tap(KeyCode::Q, 16).utf8 == "\xD0\xB9"); // й
+  // Caps Lock + a held Shift that never got released (window lost focus).
+  (void)tap(KeyCode::CapsLock, 58);
+  (void)xkb->process_key(KeyCode::LeftShift, 42, KeyAction::Pressed);
+  CHECK((xkb->modifiers() & input::ModShift) != 0);
+  xkb->release_all_keys();
+  CHECK((xkb->modifiers() & input::ModShift) == 0);       // held keys forgotten
+  CHECK((xkb->modifiers() & input::ModCapsLock) != 0);    // locks kept
+  CHECK(xkb->layout_group() == 1);                         // layout kept
+  CHECK(tap(KeyCode::Q, 16).utf8 == "\xD0\x99");           // Й (Caps)
+  std::cout << "   [PASS] table + xkb service, shared group, Cyrillic, release_all\n";
+}
+
 } // namespace
 
 int main() {
   test_input_queue_and_keymap();
   test_click_vs_drag_move_resize_and_wayland_grab();
+  test_keymap_service();
   std::cout << "All OS-agnostic input pipeline tests passed.\n";
   return 0;
 }

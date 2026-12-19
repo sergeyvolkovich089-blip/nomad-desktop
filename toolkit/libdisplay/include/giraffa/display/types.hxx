@@ -134,6 +134,27 @@ struct StateRestoreInfo {
   ipc::OsHandle state_handle;
 };
 
+/// An item shown by the shell in its tray or Quick Settings on the app's
+/// behalf (Connection::publish_shell_item). The shell draws it; the app gets
+/// `on_shell_item_activated` when the user clicks it.
+struct ShellItemDesc {
+  std::string item_id;
+  bool quick_settings = false; // false: tray chip
+  /// Shell icon name (wifi, bluetooth, moon, sun, bell, sync, build, folder,
+  /// file); anything else shows the label's first letter.
+  std::string icon;
+  std::string label;
+  std::string value;
+  bool active = false;
+};
+
+struct AppStatusInfo {
+  SurfaceId surface_id = 0;
+  std::vector<std::string> running;
+  std::vector<std::string> on_desktop;
+  std::vector<std::string> recent; // most recent first
+};
+
 struct PresentationModeChangedInfo {
   SurfaceId surface_id = 0;
   protocol::SurfacePresentationMode mode =
@@ -152,6 +173,10 @@ struct SurfaceCreateDesc {
   std::string app_id;
   /// Opt into the Native State Snapshot API for this surface.
   bool state_persistence = false;
+  /// Deliver raw KeyEvent / TextInput / Pointer events to Mode 2 Document surfaces.
+  bool want_raw_input = false;
+  /// Receive `on_app_status_changed` (session running / on-desktop / recent apps).
+  bool want_app_status = false;
 };
 
 struct EventCallbacks {
@@ -183,6 +208,14 @@ struct EventCallbacks {
   std::function<void(StateRestoreInfo &&)> on_state_restore;
   std::function<void(const PresentationModeChangedInfo &)>
       on_presentation_mode_changed;
+  std::function<void(const AppStatusInfo &)> on_app_status_changed;
+  /// One of this connection's shell items (publish_shell_item) was clicked.
+  std::function<void(const std::string &item_id)> on_shell_item_activated;
+  /// The Settings app saved this app's settings (`page_id` is the app id):
+  /// re-read config::app_settings_path(page_id).
+  std::function<void(const std::string &page_id)> on_settings_changed;
+  /// Answer to Connection::request_file_pick: file:// URI, empty = cancelled.
+  std::function<void(std::uint64_t request_id, const std::string &uri)> on_file_picked;
 };
 
 [[nodiscard]] constexpr std::uint32_t

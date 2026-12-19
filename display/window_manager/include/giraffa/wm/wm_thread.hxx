@@ -46,6 +46,10 @@ public:
   /// Submits a normalized OS-agnostic InputEvent (thread-safe, coalesced).
   void post_input(input::InputEvent event);
 
+  /// Updates the full display bounds used to clamp pointer coordinates
+  /// (must cover the entire viewport including top bar, right `┐`-panel and dock).
+  void set_screen_bounds(float width, float height);
+
   /// Submits an incoming Giraffa IPC client packet (thread-safe).
   /// `client` is the sending connection (0 = trusted in-process client);
   /// it limits which surfaces the packet may reference.
@@ -55,6 +59,18 @@ public:
   /// (e.g. registering a Desktop RasterWorker, Wayland window, or loading a theme/font).
   void post_command(
       std::function<void(raster::RasterEngine &, WindowManager &)> fn);
+
+  /// Runs `hook` on the WM thread at the end of every iteration, after input,
+  /// commands and animation (e.g. to tell Wayland clients their new sizes).
+  /// Call before start(); replaces any previous hook.
+  void set_iteration_hook(
+      std::function<void(raster::RasterEngine &, WindowManager &)> hook);
+
+  /// Sees each input event with the scene events it produced, on the WM
+  /// thread (e.g. raw input for Wayland windows). Call before start().
+  using SceneEventHook = std::function<void(const input::InputEvent &,
+                                            const std::vector<raster::SceneEvent> &)>;
+  void set_scene_event_hook(SceneEventHook hook);
 
   /// Requests an explicit animation tick + frame publish (useful in tests or VSync-driven loops).
   void post_tick(float dt_sec);
@@ -68,6 +84,18 @@ public:
   /// Drains outgoing server packets (ConfigureSurface, UiEvent, PresentationDropped, etc.).
   [[nodiscard]] std::vector<raster::RoutedPacket> drain_outgoing_packets();
 
+  /// Drains typed shell hooks emitted by window chrome / WM gestures
+  /// (ToggleMaximize, MorphToWidget).
+  [[nodiscard]] std::vector<ShellHookEvent> drain_shell_events();
+
+  /// Drains client OpenObject requests for the session host to resolve via AppRegistry.
+  [[nodiscard]] std::vector<raster::ObjectOpenRequest>
+  drain_object_open_requests();
+
+  /// Apps' tray / Quick Settings item updates (PublishShellItem).
+  [[nodiscard]] std::vector<raster::ShellItemUpdate> drain_shell_item_updates();
+  [[nodiscard]] std::vector<raster::FilePickMessage> drain_file_pick_messages();
+
 private:
   void thread_main();
   void publish_frame(WindowManager &wm);
@@ -80,6 +108,8 @@ private:
   std::mutex m_Mutex;
   std::condition_variable m_Cv;
   std::condition_variable m_IdleCv;
+  SceneEventHook m_SceneEventHook;
+  std::function<void(raster::RasterEngine &, WindowManager &)> m_IterationHook;
   std::deque<std::function<void(raster::RasterEngine &, WindowManager &)>>
       m_Commands;
   struct IncomingPacket {
@@ -96,6 +126,10 @@ private:
   mutable std::mutex m_OutMutex;
   std::shared_ptr<const WmFrameSnapshot> m_LatestFrame;
   std::vector<raster::RoutedPacket> m_OutgoingPackets;
+  std::vector<ShellHookEvent> m_ShellEvents;
+  std::vector<raster::ObjectOpenRequest> m_ObjectOpenRequests;
+  std::vector<raster::ShellItemUpdate> m_ShellItemUpdates;
+  std::vector<raster::FilePickMessage> m_FilePickMessages;
   std::uint64_t m_FrameSeq = 0;
 
   std::thread m_Thread;

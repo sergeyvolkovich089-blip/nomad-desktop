@@ -164,3 +164,127 @@ endif()
 if(NOT MSVC AND TARGET harfbuzz)
     target_compile_options(harfbuzz PRIVATE -w)
 endif()
+
+# ---------------------------------------------------------------------------
+# libwebp (extern/libwebp) — декодирование WebP (подключается в ImageDecoderRegistry).
+#   WebP::webpdecoder — #include <webp/decode.h>
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libwebp/CMakeLists.txt")
+    set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
+    set(WEBP_USE_THREAD ON CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(libwebp EXCLUDE_FROM_ALL SYSTEM)
+    foreach(_t webpdecoder webp webpdspdecode webputilsdecode sharpyuv)
+        if(TARGET ${_t} AND NOT MSVC)
+            target_compile_options(${_t} PRIVATE -w)
+        endif()
+    endforeach()
+    if(TARGET webpdecoder AND NOT TARGET WebP::webpdecoder)
+        add_library(WebP::webpdecoder ALIAS webpdecoder)
+    endif()
+    message(STATUS "extern: libwebp available (WebP::webpdecoder)")
+endif()
+
+# ---------------------------------------------------------------------------
+# SQLite3 amalgamation (extern/sqlite) — опциональный бэкенд индекса/кэша/брокера.
+#   sqlite::sqlite3 — #include <sqlite3.h>
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
+    add_library(sqlite3_lib STATIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
+    add_library(sqlite::sqlite3 ALIAS sqlite3_lib)
+    target_include_directories(sqlite3_lib SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite")
+    set_target_properties(sqlite3_lib PROPERTIES
+        C_STANDARD 99
+        POSITION_INDEPENDENT_CODE ON
+        EXCLUDE_FROM_ALL ON)
+    target_compile_definitions(sqlite3_lib PRIVATE
+        SQLITE_THREADSAFE=1
+        SQLITE_OMIT_LOAD_EXTENSION=1)
+    if(NOT MSVC)
+        target_compile_options(sqlite3_lib PRIVATE -w)
+        find_package(Threads QUIET)
+        if(Threads_FOUND)
+            target_link_libraries(sqlite3_lib PUBLIC Threads::Threads)
+        endif()
+    endif()
+    message(STATUS "extern: SQLite3 amalgamation available (sqlite::sqlite3)")
+endif()
+
+# ---------------------------------------------------------------------------
+# libvterm (extern/libvterm) — эмулятор VT100/ANSI без GUI (для терминала/Listener).
+#   vterm::vterm — #include <vterm.h>
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/src/vterm.c")
+    add_library(vterm_lib STATIC
+        libvterm/src/encoding.c
+        libvterm/src/keyboard.c
+        libvterm/src/mouse.c
+        libvterm/src/parser.c
+        libvterm/src/pen.c
+        libvterm/src/screen.c
+        libvterm/src/state.c
+        libvterm/src/unicode.c
+        libvterm/src/vterm.c
+    )
+    add_library(vterm::vterm ALIAS vterm_lib)
+    target_include_directories(vterm_lib SYSTEM
+        PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/include"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/src")
+    set_target_properties(vterm_lib PROPERTIES
+        C_STANDARD 99
+        POSITION_INDEPENDENT_CODE ON
+        EXCLUDE_FROM_ALL ON)
+    if(NOT MSVC)
+        target_compile_options(vterm_lib PRIVATE -w)
+    endif()
+    message(STATUS "extern: libvterm available (vterm::vterm)")
+endif()
+
+# ---------------------------------------------------------------------------
+# libarchive (extern/libarchive) — чтение/запись архивов (под ArchiveVfsBackend).
+#   archive_static — #include <archive.h>, <archive_entry.h>
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libarchive/CMakeLists.txt")
+    set(ENABLE_TEST OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TAR OFF CACHE BOOL "" FORCE)
+    set(ENABLE_CPIO OFF CACHE BOOL "" FORCE)
+    set(ENABLE_CAT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_UNZIP OFF CACHE BOOL "" FORCE)
+    set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_CNG OFF CACHE BOOL "" FORCE)
+    set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_NETTLE OFF CACHE BOOL "" FORCE)
+    set(ENABLE_LIBXML2 OFF CACHE BOOL "" FORCE)
+    set(ENABLE_EXPAT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCREPOSIX OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCRE2POSIX OFF CACHE BOOL "" FORCE)
+    set(ENABLE_LibGCC OFF CACHE BOOL "" FORCE)
+    set(ENABLE_ACL OFF CACHE BOOL "" FORCE)
+    set(ENABLE_XATTR OFF CACHE BOOL "" FORCE)
+    set(ENABLE_ICONV OFF CACHE BOOL "" FORCE)
+    set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF)
+    add_subdirectory(libarchive EXCLUDE_FROM_ALL SYSTEM)
+    if(TARGET archive_static)
+        set_target_properties(archive_static PROPERTIES EXCLUDE_FROM_ALL ON)
+        if(NOT MSVC)
+            target_compile_options(archive_static PRIVATE -w)
+        endif()
+        if(NOT TARGET LibArchive::LibArchive)
+            add_library(LibArchive::LibArchive ALIAS archive_static)
+        endif()
+    endif()
+    message(STATUS "extern: libarchive available (LibArchive::LibArchive)")
+endif()

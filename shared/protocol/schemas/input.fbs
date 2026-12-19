@@ -49,6 +49,9 @@ table KeyEvent {
   keysym: uint32;
   state: KeyState = Pressed;
   modifiers: uint32 = 0;
+  /// Backend-independent logical key (`giraffa::input::KeyCode`, USB HID usage).
+  /// 0 = Unknown. Use this rather than scancode/keysym, which differ per backend.
+  key: uint16 = 0;
 }
 
 table TextInput {

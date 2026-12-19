@@ -5,13 +5,16 @@
 #include <giraffa/protocol/common_generated.h>
 #include <giraffa/raster/canvas.hxx>
 #include <giraffa/raster/font_engine.hxx>
+#include <giraffa/raster/resource_store.hxx>
 #include <giraffa/raster/window_theme.hxx>
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace giraffa::raster {
@@ -21,7 +24,8 @@ namespace giraffa::raster {
 /// hit-testable PresentationSnapshot all come from one pass (`relayout`).
 class WindowChrome {
 public:
-  explicit WindowChrome(FontEngine &fonts);
+  explicit WindowChrome(FontEngine &fonts,
+                        ResourceStore *shared_resources = nullptr);
 
   void set_locale(const i18n::LocaleId &locale);
   bool register_catalog(std::string_view uri, std::span<const std::uint8_t> bytes);
@@ -34,10 +38,23 @@ public:
                         std::uint32_t width, std::uint32_t height);
 
   void paint(ICanvas2D &canvas) const;
+  /// Paints the crisp 1px outer frame outline on top of client content.
+  void paint_border(ICanvas2D &canvas) const;
 
-  /// Named rects: "wm-app-handle", "wm-btn-maximize", "wm-btn-close",
-  /// "wm-titlebar", "client-viewport", "wm-widget-<id>". Empty if unknown.
+  /// Updates hover/pressed state for chrome controls and titlebar widgets.
+  /// Returns true when visual highlight state changed.
+  bool on_pointer_move(float x, float y);
+  bool on_pointer_button(bool pressed, float x, float y);
+  bool on_pointer_leave();
+
+  /// Named rects: "wm-app-handle", "wm-btn-minimize", "wm-btn-maximize",
+  /// "wm-btn-close", "wm-titlebar", "client-viewport", "wm-widget-<id>",
+  /// "wm-tab-<index>". Empty if unknown.
   [[nodiscard]] RectF element_rect(std::string_view id) const;
+
+  /// Returns `(tab_index, surface_id)` if `(x, y)` lies inside a titlebar tab.
+  [[nodiscard]] std::optional<std::pair<std::size_t, std::uint64_t>>
+  hit_test_tab(float x, float y) const noexcept;
 
   [[nodiscard]] std::shared_ptr<const objects::PresentationSnapshot>
   presentation_snapshot() const noexcept {
@@ -59,6 +76,16 @@ private:
     bool stale = false;
   };
 
+  struct TabBox {
+    WindowTabInfo info;
+    RectF rect;
+    RectF icon_rect;
+    float title_x = 0.0f;
+    float title_max_w = 0.0f;
+  };
+
+  [[nodiscard]] FontId resolve_cached_font(float size, int weight) const;
+  [[nodiscard]] std::string hit_test_control(float x, float y) const;
   [[nodiscard]] float text_w(std::string_view t, float size, int weight) const;
   void draw_text(ICanvas2D &c, float x, float cy, std::string_view t, float size,
                  Color col, int weight, float max_w, bool strike = false) const;
@@ -66,6 +93,7 @@ private:
   void rerun_layout();
 
   FontEngine &m_Fonts;
+  ResourceStore *m_SharedResources = nullptr;
   i18n::Translator m_Translator;
 
   // layout results
@@ -73,11 +101,17 @@ private:
   WindowFrameState m_State; // title views point into m_Title/m_AppId below
   std::string m_Title, m_AppId, m_Classes;
   float m_W = 0, m_H = 0;
-  RectF m_Titlebar, m_Handle, m_Max, m_Close, m_Client;
+  RectF m_Titlebar, m_Handle, m_Min, m_Max, m_Close, m_Client;
   float m_PrimaryW = 0;
   float m_TitleX = 0;
+  float m_TitleMaxW = 0;
+  std::string m_HoverId;
+  std::string m_PressedId;
+  mutable std::unordered_map<int, FontId> m_FontCache;
   std::vector<WidgetBox> m_Widgets;
   std::vector<objects::LiveWidget> m_SrcWidgets;
+  std::vector<TabBox> m_Tabs;
+  std::vector<WindowTabInfo> m_SrcTabs;
   std::shared_ptr<objects::PresentationSnapshot> m_Snapshot;
   std::uint64_t m_Gen = 0;
 };

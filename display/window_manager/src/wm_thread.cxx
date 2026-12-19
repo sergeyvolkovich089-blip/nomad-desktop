@@ -10,7 +10,8 @@ WindowManagerThread::WindowManagerThread(
     raster::RectF workarea,
     std::shared_ptr<ipc::ISharedMemoryAllocator> shm_allocator)
     : m_InitialWorkarea(workarea), m_ShmAllocator(std::move(shm_allocator)),
-      m_InputQueue(workarea.width, workarea.height) {}
+      m_InputQueue(std::max(1280.0f, workarea.x + workarea.width),
+                   std::max(720.0f, workarea.y + workarea.height)) {}
 
 WindowManagerThread::~WindowManagerThread() { stop(); }
 
@@ -49,6 +50,10 @@ void WindowManagerThread::post_input(input::InputEvent event) {
     m_HasPendingWork = true;
   }
   m_Cv.notify_one();
+}
+
+void WindowManagerThread::set_screen_bounds(float width, float height) {
+  m_InputQueue.set_screen_bounds(width, height);
 }
 
 void WindowManagerThread::post_client_packet(ipc::Packet packet,
@@ -101,6 +106,45 @@ std::vector<raster::RoutedPacket> WindowManagerThread::drain_outgoing_packets() 
   return out;
 }
 
+void WindowManagerThread::set_iteration_hook(
+    std::function<void(raster::RasterEngine &, WindowManager &)> hook) {
+  m_IterationHook = std::move(hook);
+}
+
+void WindowManagerThread::set_scene_event_hook(SceneEventHook hook) {
+  m_SceneEventHook = std::move(hook);
+}
+
+std::vector<ShellHookEvent> WindowManagerThread::drain_shell_events() {
+  std::lock_guard lock(m_OutMutex);
+  std::vector<ShellHookEvent> out;
+  out.swap(m_ShellEvents);
+  return out;
+}
+
+std::vector<raster::ObjectOpenRequest>
+WindowManagerThread::drain_object_open_requests() {
+  std::lock_guard lock(m_OutMutex);
+  std::vector<raster::ObjectOpenRequest> out;
+  out.swap(m_ObjectOpenRequests);
+  return out;
+}
+
+std::vector<raster::FilePickMessage> WindowManagerThread::drain_file_pick_messages() {
+  std::lock_guard lock(m_OutMutex);
+  std::vector<raster::FilePickMessage> out;
+  out.swap(m_FilePickMessages);
+  return out;
+}
+
+std::vector<raster::ShellItemUpdate>
+WindowManagerThread::drain_shell_item_updates() {
+  std::lock_guard lock(m_OutMutex);
+  std::vector<raster::ShellItemUpdate> out;
+  out.swap(m_ShellItemUpdates);
+  return out;
+}
+
 void WindowManagerThread::publish_frame(WindowManager &wm) {
   auto dl = std::make_shared<raster::DisplayList>();
   wm.render_frame(*dl);
@@ -143,15 +187,35 @@ void WindowManagerThread::thread_main() {
     }
 
     std::vector<raster::RoutedPacket> out_packets;
+    std::vector<ShellHookEvent> shell_events;
+    std::vector<raster::ObjectOpenRequest> open_requests;
+    std::vector<raster::ShellItemUpdate> item_updates;
+    std::vector<raster::FilePickMessage> pick_messages;
 
     // 1) Process incoming Giraffa IPC packets
+    std::vector<std::pair<raster::SurfaceId, raster::RectF>> pre_pkt_geoms;
+    if (!pkts.empty()) {
+      for (const auto wid : engine.scene().z_order()) {
+        if (const auto *w = engine.scene().find_window(wid);
+            w && w->role == protocol::SurfaceRole::Toplevel) {
+          pre_pkt_geoms.emplace_back(wid, w->geometry);
+        }
+      }
+    }
     for (auto &[client, pkt] : pkts) {
-      // Capture surface creation so WM manages new Giraffa windows automatically
+      // Capture surface creation & title updates so WM manages grouping and tab labels
       std::optional<raster::SurfaceId> maybe_created;
-      if (const auto *env = protocol::decode_client_envelope(pkt.payload);
-          env && env->payload_type() == protocol::ClientMessage::CreateSurface) {
-        if (const auto *cs = env->payload_as_CreateSurface()) {
-          maybe_created = cs->surface_id();
+      std::optional<raster::SurfaceId> maybe_retitled;
+      if (const auto *env = protocol::decode_client_envelope(pkt.payload)) {
+        if (env->payload_type() == protocol::ClientMessage::CreateSurface) {
+          if (const auto *cs = env->payload_as_CreateSurface()) {
+            maybe_created = cs->surface_id();
+          }
+        } else if (env->payload_type() ==
+                   protocol::ClientMessage::SetSurfaceTitle) {
+          if (const auto *st = env->payload_as_SetSurfaceTitle()) {
+            maybe_retitled = st->surface_id();
+          }
         }
       }
 
@@ -159,7 +223,66 @@ void WindowManagerThread::thread_main() {
           std::move(pkt), out_packets, 0, client);
       if (ok && maybe_created.has_value()) {
         wm.manage_window(*maybe_created);
+        if (const auto *nw = engine.scene().find_window(*maybe_created)) {
+          pre_pkt_geoms.emplace_back(*maybe_created, nw->geometry);
+          if (wm.is_window_grouped(*maybe_created) && nw->maximized) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::TabActivated, *maybe_created});
+          }
+        }
       }
+      if (ok && maybe_retitled.has_value()) {
+        wm.refresh_group_tabs(*maybe_retitled);
+      }
+    }
+    for (const auto &[wid, old_g] : pre_pkt_geoms) {
+      const auto *w = engine.scene().find_window(wid);
+      if (w == nullptr || w->maximized || w->morphed_widget) {
+        continue;
+      }
+      if (engine.scene().moving_window() == wid ||
+          engine.scene().resizing_window() == wid) {
+        continue;
+      }
+      const auto &ng = w->geometry;
+      if (ng.x != old_g.x || ng.y != old_g.y || ng.width != old_g.width ||
+          ng.height != old_g.height) {
+        // Keep a grouped window locked to its tab group's existing frame size/pos
+        // when a newly launched client sends its default SetWindowGeometry.
+        if (wm.is_window_grouped(wid)) {
+          engine.scene().set_window_geometry(wid, old_g);
+          wm.sync_window_visual(wid, /*snap=*/true,
+                                /*update_saved_floating=*/false);
+          continue;
+        }
+        const auto clamped = wm.clamp_to_workarea(ng, /*full_fit=*/true);
+        if (clamped.x != ng.x || clamped.y != ng.y) {
+          engine.scene().set_window_geometry(wid, clamped);
+        }
+        wm.sync_window_visual(wid, /*snap=*/true,
+                              /*update_saved_floating=*/true);
+      }
+    }
+    for (const auto &act : engine.take_pending_chrome_actions()) {
+      if (act.action == raster::WindowChromeAction::ToggleMaximize) {
+        shell_events.push_back(
+            ShellHookEvent{ShellHookKind::ToggleMaximize, act.surface_id});
+      } else if (act.action == raster::WindowChromeAction::MorphToWidget) {
+        shell_events.push_back(
+            ShellHookEvent{ShellHookKind::MorphToWidget, act.surface_id});
+      } else if (act.action == raster::WindowChromeAction::Minimize) {
+        shell_events.push_back(
+            ShellHookEvent{ShellHookKind::Minimize, act.surface_id});
+      }
+    }
+    for (auto &rq : engine.take_object_open_requests()) {
+      open_requests.push_back(std::move(rq));
+    }
+    for (auto &pm : engine.take_file_pick_messages()) {
+      pick_messages.push_back(std::move(pm));
+    }
+    for (auto &up : engine.take_shell_item_updates()) {
+      item_updates.push_back(std::move(up));
     }
 
     // 2) Execute custom WM commands
@@ -176,20 +299,69 @@ void WindowManagerThread::thread_main() {
     const auto inputs = m_InputQueue.drain();
     for (const auto &ev : inputs) {
       const auto scene_evs = wm.process_input(ev);
+      if (m_SceneEventHook) {
+        m_SceneEventHook(ev, scene_evs);
+      }
+      for (const auto &se : scene_evs) {
+        if (const auto *act = std::get_if<raster::SceneWindowAction>(&se)) {
+          if (act->action == raster::WindowChromeAction::ToggleMaximize) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::ToggleMaximize, act->surface_id});
+          } else if (act->action == raster::WindowChromeAction::MorphToWidget) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::MorphToWidget, act->surface_id});
+          } else if (act->action == raster::WindowChromeAction::Minimize) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::Minimize, act->surface_id});
+          } else if (act->action == raster::WindowChromeAction::SelectTab) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::TabActivated, act->surface_id});
+          }
+        } else if (const auto *fc = std::get_if<raster::SceneFocusChanged>(&se)) {
+          if (fc->focused) {
+            shell_events.push_back(
+                ShellHookEvent{ShellHookKind::FocusChanged, fc->surface_id});
+          }
+        }
+      }
+      for (const auto &hk : wm.drain_shell_hooks()) {
+        shell_events.push_back(hk);
+      }
       engine.emit_scene_events(scene_evs, out_packets);
     }
 
     // 4) Step spring animations & effects
     if (tick_dt > 0.0f) {
       (void)wm.tick(tick_dt);
+      for (const auto &hk : wm.drain_shell_hooks()) {
+        shell_events.push_back(hk);
+      }
     }
 
-    // 5) Publish immutable frame snapshot & outgoing packets
+    // 4b) Per-iteration observers (Wayland configure sync, ...)
+    if (m_IterationHook) {
+      m_IterationHook(engine, wm);
+    }
+
+    // 5) Publish immutable frame snapshot, outgoing packets & typed shell hooks
     publish_frame(wm);
-    if (!out_packets.empty()) {
+    if (!out_packets.empty() || !shell_events.empty() ||
+        !open_requests.empty() || !item_updates.empty() || !pick_messages.empty()) {
       std::lock_guard olock(m_OutMutex);
       for (auto &rp : out_packets) {
         m_OutgoingPackets.push_back(std::move(rp));
+      }
+      for (const auto &sh : shell_events) {
+        m_ShellEvents.push_back(sh);
+      }
+      for (auto &rq : open_requests) {
+        m_ObjectOpenRequests.push_back(std::move(rq));
+      }
+      for (auto &up : item_updates) {
+        m_ShellItemUpdates.push_back(std::move(up));
+      }
+      for (auto &pm : pick_messages) {
+        m_FilePickMessages.push_back(std::move(pm));
       }
     }
 

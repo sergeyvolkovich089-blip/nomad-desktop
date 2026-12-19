@@ -1,0 +1,590 @@
+#pragma once
+
+#include <giraffa/config/session_config.hxx>
+#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/input/events.hxx>
+#include <giraffa/protocol/common_generated.h>
+#include <giraffa/raster/canvas.hxx>
+#include <giraffa/raster/shell_surface.hxx>
+#include <giraffa/raster/window_theme.hxx>
+#include <giraffa/vfs/launch_memory.hxx>
+#include <giraffa/wm/widget_registry.hxx>
+#include <giraffa/wm/wm_thread.hxx>
+#include <giraffa/wm/workspace.hxx>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace giraffa::raster {
+class RasterEngine;
+}
+
+namespace giraffa::wm {
+
+class WindowManager;
+
+/// Tracked client window metadata kept by the session shell.
+struct SessionWindowInfo {
+  raster::SurfaceId id = 0;
+  std::string title;
+  std::string app_id;
+  bool is_widget = false;
+  bool minimized = false;
+  bool focused = false;
+  WorkspaceId workspace = 0;
+};
+
+/// Filer: the file manager, also the system's Powerbox file picker.
+inline constexpr std::string_view kFilerAppId = "giraffa-filer";
+
+/// The Settings app (examples/settings), opened from the top bar and Ctrl+K.
+inline constexpr std::string_view kSettingsAppId = "giraffa-settings";
+
+struct SessionAppEntry {
+  std::string app_id;
+  std::string name;
+  std::string category;
+  bool is_widget = false;
+  /// Widgets: manifest `[widget] slots` / `size` (see WidgetRegistry).
+  std::vector<std::string> slots;
+  std::string size;
+};
+
+/// Which apps are running, on the desktop, and recently used: what the Apps
+/// window shows on its cards.
+struct AppStatusSnapshot {
+  std::vector<std::string> running;
+  std::vector<std::string> on_desktop;
+  std::vector<std::string> recent; // most recent first
+  bool operator==(const AppStatusSnapshot &) const = default;
+};
+
+// ---- Typed actions emitted by SessionManager for the WM thread / host ----
+
+struct SessionActionSwitchBoard {
+  WorkspaceId workspace = 0;
+};
+
+struct SessionActionSetWorkarea {
+  raster::RectF workarea;
+};
+
+struct SessionActionSetWindowTheme {
+  raster::WindowTheme theme;
+};
+
+/// Pushes app status to a surface that asked for it (`want_app_status`).
+struct SessionActionNotifyAppStatus {
+  raster::SurfaceId surface_id = 0;
+  AppStatusSnapshot status;
+};
+
+/// The user clicked an app-published tray / Quick Settings item: tell the
+/// owning connection (and only it).
+struct SessionActionActivateShellItem {
+  std::uint64_t client = 0;
+  std::string item_id;
+};
+
+/// Powerbox answer for connection `client`'s RequestFilePick.
+struct SessionActionFilePicked {
+  std::uint64_t client = 0;
+  std::uint64_t request_id = 0;
+  std::string uri; // file://..., empty = cancelled
+};
+
+/// Settings saved for an app's page: tell that app's connections.
+struct SessionActionNotifySettingsChanged {
+  std::vector<std::uint64_t> clients;
+  std::string page_id;
+};
+
+struct SessionActionNotifyPresentationMode {
+  raster::SurfaceId surface_id = 0;
+  protocol::SurfacePresentationMode mode =
+      protocol::SurfacePresentationMode::Window;
+};
+
+struct SessionActionSetWindowMaximized {
+  raster::SurfaceId surface_id = 0;
+  bool maximized = false;
+  bool merge_header = true;
+  raster::RectF workarea;
+};
+
+struct SessionActionCloseWindow {
+  raster::SurfaceId surface_id = 0;
+};
+
+struct SessionActionMinimizeWindow {
+  raster::SurfaceId surface_id = 0;
+};
+
+struct SessionActionSetWindowVisibility {
+  raster::SurfaceId surface_id = 0;
+  bool visible = true;
+  bool focus = false;
+};
+
+/// Docks a live client surface framelessly inside its `┐`-panel widget slot.
+struct SessionActionDockWidget {
+  raster::SurfaceId surface_id = 0;
+  raster::RectF slot_rect;
+  bool visible = true;
+};
+
+/// Restores a morphed widget back to a framed floating window.
+struct SessionActionUndockWidget {
+  raster::SurfaceId surface_id = 0;
+  raster::RectF restore_rect{80.0f, 60.0f, 560.0f, 420.0f};
+};
+
+struct SessionActionResizeDesktop {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+};
+
+struct SessionActionSaveProject {
+  WorkspaceId workspace = 0;
+  std::string board_id;
+  vfs::ProjectSnapshot base_snapshot;
+};
+
+struct SessionActionOpenProjectFile {
+  std::string filename;
+};
+
+struct SessionActionFocusWindow {
+  raster::SurfaceId surface_id = 0;
+};
+
+struct SessionActionLaunchApp {
+  std::string app_id;
+  std::vector<std::string> extra_args;
+  /// Extra environment for this launch only (secrets go here, not in argv,
+  /// which every local process can read).
+  std::vector<std::pair<std::string, std::string>> extra_env;
+  /// Set for a Powerbox picker launch: if the launch fails, the pick is
+  /// cancelled so the asking app is not left waiting.
+  std::string pick_token;
+};
+
+struct SessionActionOpenUri {
+  std::string uri;
+  std::string mime_type;
+  bool is_dir = false;
+};
+
+struct SessionActionConfigureBoards {
+  std::vector<config::BoardConfig> boards;
+};
+
+/// Moves a native `SurfaceRole::Widget` from the right rail onto the active Project Board.
+struct SessionActionPinWidgetToBoard {
+  raster::SurfaceId surface_id = 0;
+  raster::RectF board_rect;
+};
+
+struct SessionActionToggleOverview {};
+
+struct SessionActionToggleTiling {};
+
+struct SessionActionTriggerFilerSync {
+  std::uint64_t epoch = 0;
+};
+
+using SessionAction = std::variant<
+    SessionActionSwitchBoard, SessionActionSetWorkarea,
+    SessionActionSetWindowTheme, SessionActionNotifyPresentationMode,
+    SessionActionSetWindowMaximized, SessionActionCloseWindow,
+    SessionActionMinimizeWindow, SessionActionSetWindowVisibility, SessionActionDockWidget,
+    SessionActionUndockWidget, SessionActionPinWidgetToBoard,
+    SessionActionResizeDesktop, SessionActionSaveProject,
+    SessionActionOpenProjectFile, SessionActionFocusWindow,
+    SessionActionLaunchApp, SessionActionOpenUri, SessionActionConfigureBoards,
+    SessionActionToggleOverview, SessionActionToggleTiling,
+    SessionActionTriggerFilerSync, SessionActionNotifyAppStatus,
+    SessionActionActivateShellItem, SessionActionNotifySettingsChanged,
+    SessionActionFilePicked>;
+
+/// Pure, OS- and transport-agnostic state machine for the GiraffaOS desktop
+/// session shell (boards, monolithic `┐`-panel, themes, maximized header merge,
+/// morphed widgets, Flow Shelf, and `.giraffa-project` triggers).
+///
+/// Produces immutable `ShellModel` snapshots for `ShellSurfaceContent` and
+/// typed `SessionAction`s to execute on `WindowManager` / host services.
+class SessionManager {
+public:
+  SessionManager(config::SessionConfig cfg, config::ThemePack theme,
+                 std::string themes_dir,
+                 std::vector<std::string> available_themes,
+                 bool native_libinput = false);
+
+  [[nodiscard]] const config::SessionConfig &config() const noexcept {
+    return m_Config;
+  }
+  [[nodiscard]] const config::ThemePack &theme() const noexcept {
+    return m_Theme;
+  }
+  [[nodiscard]] std::uint32_t viewport_width() const noexcept {
+    return m_ViewportW;
+  }
+  [[nodiscard]] std::uint32_t viewport_height() const noexcept {
+    return m_ViewportH;
+  }
+  [[nodiscard]] std::size_t active_board_index() const noexcept {
+    return m_ActiveBoardIndex;
+  }
+  [[nodiscard]] bool rail_collapsed() const noexcept { return m_RailCollapsed; }
+  [[nodiscard]] raster::SurfaceId maximized_surface() const noexcept {
+    return m_MaximizedSurface;
+  }
+  [[nodiscard]] const std::string &status_text() const noexcept {
+    return m_StatusText;
+  }
+  [[nodiscard]] const std::vector<std::string> &shelf_items() const noexcept {
+    return m_ShelfItems;
+  }
+  [[nodiscard]] const std::vector<SessionWindowInfo> &windows() const noexcept {
+    return m_Windows;
+  }
+
+  /// Active workarea (viewport minus top bar and right `┐`-panel rail).
+  [[nodiscard]] raster::RectF compute_workarea() const noexcept;
+
+  /// Screen-space live viewport rect for the `index`-th morphed widget in the `┐`-panel.
+  [[nodiscard]] raster::RectF
+  compute_morphed_widget_slot(std::size_t index) const noexcept;
+
+  /// Builds an immutable `ShellModel` snapshot for `ShellSurfaceContent`.
+  [[nodiscard]] std::shared_ptr<const raster::ShellModel>
+  build_shell_model() const;
+
+  // ---- Viewport & Window lifecycle ----
+
+  std::vector<SessionAction> set_viewport(std::uint32_t width,
+                                          std::uint32_t height);
+  std::vector<SessionAction> on_window_created(raster::SurfaceId id,
+                                               std::string title,
+                                               std::string app_id = {},
+                                               bool is_widget = false);
+  void on_window_title_changed(raster::SurfaceId id, std::string title);
+  std::vector<SessionAction> on_window_destroyed(raster::SurfaceId id);
+
+  // ---- Shell UI & WM Hooks ----
+
+  /// Handles a semantic click on the native `┐`-panel shell surface.
+  std::vector<SessionAction> handle_shell_click(std::string_view target_id,
+                                                std::uint32_t modifiers = 0);
+
+  /// Handles a typed WM/chrome hook (`ToggleMaximize`, `MorphToWidget`, `WorkspaceSwitched`, etc.).
+  std::vector<SessionAction> handle_shell_hook(ShellHookEvent ev);
+
+  // ---- Global Search & Command Launcher (Ctrl+K) ----
+
+  [[nodiscard]] bool is_search_open() const noexcept { return m_SearchOpen; }
+  [[nodiscard]] const std::string &search_query() const noexcept {
+    return m_SearchQuery;
+  }
+  [[nodiscard]] std::size_t search_selected() const noexcept {
+    return m_SearchSelected;
+  }
+  void open_search();
+  void close_search() noexcept;
+  void toggle_search();
+  [[nodiscard]] std::vector<raster::ShellSearchResult>
+  compute_search_results() const;
+
+  /// Intercepts global session shortcuts (`Ctrl+K`) and consumes keyboard/text
+  /// input while Global Search or Workspace Renaming is active.
+  bool handle_global_input(const input::InputEvent &ev,
+                           std::vector<SessionAction> &out_actions);
+
+  // ---- Inline Workspace Renaming ----
+
+  [[nodiscard]] bool is_renaming_workspace() const noexcept {
+    return m_RenamingBoardIndex.has_value();
+  }
+  bool begin_rename_workspace(std::size_t index);
+  std::vector<SessionAction> commit_rename_workspace();
+  void cancel_rename_workspace() noexcept;
+  /// Consumes keyboard/text events while inline workspace renaming is active.
+  /// Returns true if the event was consumed by the rename editor.
+  bool handle_rename_input(const input::InputEvent &ev,
+                           std::vector<SessionAction> &out_actions);
+
+  // ---- Project & Flow Shelf updates ----
+
+  /// Switches to the first non-locked board matching `board_name`.
+  std::optional<WorkspaceId> select_board_by_name(std::string_view board_name);
+
+  void on_project_save_finished(bool ok, std::string_view file_name);
+  void on_flow_transfer_finished(std::uint64_t transfer_id,
+                                 std::string_view target_id);
+  void on_flow_item_received(std::string item_label, std::string status_note);
+
+  void set_launchers(std::vector<raster::ShellAppLauncher> launchers) {
+    m_Launchers = std::move(launchers);
+  }
+  [[nodiscard]] const std::vector<raster::ShellAppLauncher> &
+  launchers() const noexcept {
+    return m_Launchers;
+  }
+  /// Pins (or moves, if already pinned) a launcher onto the bottom dock.
+  /// Returns true if the dock launcher list changed.
+  bool pin_launcher(raster::ShellAppLauncher item,
+                    std::optional<std::size_t> insert_index = std::nullopt);
+  bool unpin_launcher(std::size_t index);
+  bool unpin_launcher_by_ref(std::string_view ref);
+  bool move_launcher(std::size_t from, std::size_t to);
+  [[nodiscard]] std::optional<std::size_t>
+  find_launcher_by_ref(std::string_view ref) const noexcept;
+  [[nodiscard]] std::size_t
+  compute_dock_insert_index(float local_x) const noexcept;
+
+  /// Reorders a docked morphed/native widget inside the right `┐`-panel rail.
+  std::vector<SessionAction> reorder_morphed_widget(raster::SurfaceId sid,
+                                                    std::size_t target_index);
+  /// Pins a native widget (or pops out a morphed window) at desktop `(x, y)`.
+  std::vector<SessionAction> pin_widget_at(raster::SurfaceId sid, float x,
+                                           float y);
+  [[nodiscard]] std::size_t
+  compute_rail_insert_index(float local_y) const noexcept;
+  void set_widget_catalog(std::vector<raster::ShellWidgetCatalogItem> catalog) {
+    m_WidgetCatalog = std::move(catalog);
+  }
+  /// Installed manifests; widget entries also become External providers in
+  /// the widget registry.
+  void set_installed_apps(std::vector<SessionAppEntry> apps);
+
+  // ---- Widgets: slots and providers ----
+  [[nodiscard]] const WidgetRegistry &widgets() const noexcept { return m_Widgets; }
+  /// Puts widget `id` into `slot`. Built-ins change shell state; external
+  /// widgets are launched (and dock on arrival). Unknown ids or slots the
+  /// widget does not support are refused with a status message.
+  std::vector<SessionAction> place_widget(std::string_view id, WidgetSlot slot);
+  /// Removes a built-in widget from `slot`. Returns false if it was not there.
+  bool remove_widget(std::string_view id, WidgetSlot slot);
+  /// Size of a widget card on the desktop for the manifest's `size`.
+  [[nodiscard]] static raster::RectF desktop_widget_size(WidgetSize size) noexcept;
+  /// Where the next desktop widget of `size` goes: a grid left of the
+  /// built-in widget column, top to bottom, not overlapping other widgets.
+  [[nodiscard]] raster::RectF next_desktop_widget_rect(WidgetSize size) const;
+  [[nodiscard]] bool is_widget_placed(std::string_view id,
+                                      WidgetSlot slot) const noexcept;
+  [[nodiscard]] const std::vector<SessionAppEntry> &
+  installed_apps() const noexcept {
+    return m_InstalledApps;
+  }
+
+  // ---- Quick Settings, Tray & Notification Center ----
+  [[nodiscard]] const raster::ShellQuickSettings &
+  quick_settings() const noexcept {
+    return m_Quick;
+  }
+  void push_notification(std::string title, std::string body,
+                         std::string app_id = {});
+  void clear_notifications() noexcept { m_Notifications.clear(); }
+  [[nodiscard]] const std::vector<raster::ShellNotification> &
+  notifications() const noexcept {
+    return m_Notifications;
+  }
+
+  // ---- Desktop Stage Widgets & Pins ----
+  /// Handles a `shell://` request from a client (OpenObject), e.g. the Apps
+  /// window: `shell://pin/<app_id>`, `shell://unpin/<app_id>`,
+  /// `shell://widget/<app_id>`. Only installed app ids are accepted.
+  /// Returns nullopt when `uri` is not a recognised shell request.
+  std::optional<std::vector<SessionAction>> handle_shell_uri(std::string_view uri);
+
+  // ---- Powerbox file picker ----
+  /// Connection `client` asks the user to choose a file / folder. Launches
+  /// Filer in pick mode with the one-time `token`; a pending pick of the same
+  /// connection is cancelled first.
+  [[nodiscard]] std::vector<SessionAction>
+  begin_file_pick(std::uint64_t client, std::uint64_t request_id, std::string title,
+                  std::vector<std::string> accept, bool folder, std::string token);
+  /// The picker reports the choice for `token` (empty uri = cancelled). Only
+  /// file:// URIs are passed on; unknown tokens do nothing.
+  [[nodiscard]] std::vector<SessionAction> complete_file_pick(std::string_view token,
+                                                              std::string uri);
+  /// The connection went away: forget its picks.
+  void forget_client_file_picks(std::uint64_t client);
+  [[nodiscard]] std::size_t pending_file_picks() const noexcept { return m_FilePicks.size(); }
+
+  /// Applies settings saved by the Settings app that work without a restart
+  /// (theme, window buttons, grouping, focus accent, merged header, wallpaper
+  /// fit). Paths, keyboard and file settings keep their startup values.
+  [[nodiscard]] std::vector<SessionAction> apply_settings(const config::SessionConfig &next);
+
+  /// Arguments for `giraffa-filer --apps`: running / on-desktop / recent app ids
+  /// at launch time (live updates follow via `AppStatusChanged`).
+  [[nodiscard]] std::vector<std::string> apps_window_args() const;
+
+  [[nodiscard]] AppStatusSnapshot app_status() const;
+
+  /// `surface` was created with `want_app_status`: it gets the current status
+  /// on the next take_app_status_updates() and every change after that.
+  void subscribe_app_status(raster::SurfaceId surface);
+
+  /// Notify actions for subscribers: everyone when the status changed since the
+  /// last call, plus new subscribers. Call after any state change.
+  [[nodiscard]] std::vector<SessionAction> take_app_status_updates();
+
+  static constexpr std::size_t kMaxRecentApps = 6;
+
+  /// Items one connection may publish (tray + Quick Settings together).
+  static constexpr std::size_t kMaxShellItemsPerClient = 4;
+
+  /// Applies an app's PublishShellItem. Items are keyed by (client, item_id),
+  /// so a client can only change or remove its own. Returns false when the
+  /// item was refused (per-client limit) or a removal matched nothing.
+  bool apply_shell_item(const raster::ShellItemUpdate &update);
+
+  /// Drops every item of a disconnected client.
+  void remove_client_shell_items(std::uint64_t client);
+
+  /// Number of app-published items, for tests and diagnostics.
+  [[nodiscard]] std::size_t shell_item_count() const noexcept {
+    return m_ShellItems.size();
+  }
+
+  /// Records that `app_id` was used, for the Apps window's "Recent" row.
+  void note_app_used(std::string_view app_id);
+  [[nodiscard]] const std::vector<std::string> &recent_apps() const noexcept {
+    return m_RecentApps;
+  }
+  /// Seeds Recent from persisted launch memory (most recent first).
+  void set_recent_apps(std::vector<std::string> ids);
+  /// Bumped by every note_app_used(); the host persists Recent when it changes.
+  [[nodiscard]] std::uint64_t recent_epoch() const noexcept {
+    return m_RecentEpoch;
+  }
+
+  bool pin_to_desktop(raster::ShellDesktopPin item);
+  bool unpin_from_desktop(std::string_view app_id);
+  [[nodiscard]] bool is_on_desktop(std::string_view app_id) const noexcept;
+  [[nodiscard]] bool is_app_running(std::string_view app_id) const noexcept;
+  [[nodiscard]] const std::vector<raster::ShellDesktopPin> &
+  desktop_pins() const noexcept {
+    return m_DesktopPins;
+  }
+  void set_desktop_pins(std::vector<raster::ShellDesktopPin> pins) {
+    m_DesktopPins = std::move(pins);
+  }
+  void set_filer_sync_folder(std::string folder_label) {
+    m_FilerSync.folder_label = std::move(folder_label);
+  }
+  void set_available_wallpapers(std::vector<std::string> paths) {
+    m_AvailableWallpapers = std::move(paths);
+  }
+  /// Appends a wallpaper path/URI to the cycler list if not already present.
+  void add_available_wallpaper(std::string path);
+  /// Sets wallpaper path globally or for the active workspace only (empty = solid).
+  void set_wallpaper(std::string path, bool current_workspace_only = false);
+  /// Restores a persisted wallpaper for a specific board id (or global when empty).
+  void set_board_wallpaper(std::string_view board_id, std::string path);
+  /// The active workspace's wallpaper. While a wallpaper source other than
+  /// "manual" is configured (file / carousel / url), it wins on every
+  /// workspace; hand-picked per-workspace images are kept for "manual".
+  [[nodiscard]] std::string active_wallpaper() const;
+  void set_wallpaper_mode(std::string mode) { m_Config.wallpaper_mode = std::move(mode); }
+  [[nodiscard]] bool widget_picker_open() const noexcept {
+    return m_WidgetPickerOpen;
+  }
+  /// Returns true if a widget with `app_id` is currently active or being launched.
+  [[nodiscard]] bool is_widget_active(std::string_view app_id) const noexcept;
+  void set_status(std::string text) { m_StatusText = std::move(text); }
+  void set_frame_counter(std::uint64_t frames) noexcept {
+    m_FrameCounter = frames;
+  }
+
+private:
+  void append_redock_actions(std::vector<SessionAction> &actions) const;
+  std::vector<SessionAction>
+  execute_search_result(const raster::ShellSearchResult &res, bool pin_only);
+  [[nodiscard]] const SessionWindowInfo *
+  find_window(raster::SurfaceId id) const noexcept;
+  [[nodiscard]] raster::ShellInfoCard
+  os_service_info(std::string_view service_id) const;
+
+  config::SessionConfig m_Config;
+  config::ThemePack m_Theme;
+  std::string m_ThemesDir;
+  std::vector<std::string> m_AvailableThemes;
+  bool m_NativeLibinput = false;
+
+  std::uint32_t m_ViewportW = 1280;
+  std::uint32_t m_ViewportH = 720;
+  std::size_t m_ActiveBoardIndex = 0;
+  std::optional<std::size_t> m_RenamingBoardIndex;
+  std::string m_RenameBuffer;
+  bool m_RailCollapsed = false;
+  bool m_RailCollapsedBeforeMax = false;
+  bool m_OverviewActive = false;
+  bool m_TilingActive = false;
+  raster::SurfaceId m_MaximizedSurface = 0;
+  std::string m_StatusText;
+  std::vector<std::string> m_ShelfItems;
+  std::vector<raster::ShellAppLauncher> m_Launchers;
+  std::vector<raster::ShellWidgetCatalogItem> m_WidgetCatalog;
+  std::vector<SessionAppEntry> m_InstalledApps;
+  /// Widgets being launched, and the slot each will land in when its
+  /// surface arrives (Rail: docked into the panel, Desktop: pinned on it).
+  std::unordered_map<std::string, WidgetSlot> m_PendingWidgetLaunches;
+  /// External widget windows on the desktop and the rect given to each.
+  std::unordered_map<raster::SurfaceId, raster::RectF> m_DesktopWidgetRects;
+  struct PendingFilePick {
+    std::uint64_t client = 0;
+    std::uint64_t request_id = 0;
+    std::string token;
+  };
+  std::vector<PendingFilePick> m_FilePicks;
+  std::vector<std::string> m_AvailableWallpapers;
+  bool m_WidgetPickerOpen = false;
+  std::size_t m_BoardWidgetCount = 0;
+  std::vector<SessionWindowInfo> m_Windows;
+  std::vector<std::pair<raster::SurfaceId, std::string>> m_MorphedWidgets;
+  std::uint64_t m_FrameCounter = 0;
+
+  // Quick Settings, Notifications, Desktop Widgets & Ctrl+K Search
+  raster::ShellQuickSettings m_Quick;
+  std::vector<raster::ShellNotification> m_Notifications;
+  std::uint64_t m_NextNotifId = 1;
+  WidgetRegistry m_Widgets = WidgetRegistry::with_builtins();
+  /// Built-in widgets on the desktop, in display order.
+  std::vector<std::string> m_DesktopBuiltins{std::string(kBuiltinFilerSyncWidget)};
+  raster::ShellFilerSyncWidget m_FilerSync;
+  std::vector<raster::ShellDesktopPin> m_DesktopPins;
+  bool m_SearchOpen = false;
+  std::string m_SearchQuery;
+  std::size_t m_SearchSelected = 0;
+  std::vector<std::string> m_RecentApps; // most recent first
+  std::uint64_t m_RecentEpoch = 0;
+  std::vector<raster::SurfaceId> m_AppStatusSubscribers;
+
+  struct ShellItem {
+    std::uint64_t serial = 0; // stable hit id "ext-item:<serial>"
+    raster::ShellItemUpdate data;
+  };
+  std::vector<ShellItem> m_ShellItems; // publish order
+  std::uint64_t m_NextShellItemSerial = 1;
+  std::vector<raster::SurfaceId> m_AppStatusNewSubscribers;
+  AppStatusSnapshot m_LastAppStatus;
+};
+
+/// Executes a WM/Scene-targeted `SessionAction` on the WM thread.
+/// Returns true if handled; returns false for host-level actions
+/// (`SessionActionSaveProject`, `SessionActionOpenProjectFile`).
+bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
+                     WindowManager &wm, raster::SurfaceId desktop_surface_id);
+
+} // namespace giraffa::wm

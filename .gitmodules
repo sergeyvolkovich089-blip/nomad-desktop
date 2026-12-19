@@ -10,3 +10,15 @@
 [submodule "extern/flatbuffers"]
 	path = extern/flatbuffers
 	url = https://github.com/google/flatbuffers.git
+[submodule "extern/libvterm"]
+	path = extern/libvterm
+	url = https://github.com/neovim/libvterm.git
+[submodule "extern/libwebp"]
+	path = extern/libwebp
+	url = https://github.com/webmproject/libwebp.git
+[submodule "extern/libarchive"]
+	path = extern/libarchive
+	url = https://github.com/libarchive/libarchive.git
+[submodule "extern/sqlite"]
+	path = extern/sqlite
+	url = https://github.com/azadkuh/sqlite-amalgamation.git

@@ -434,7 +434,8 @@ public:
     const FontSpec *spec = m_Owner.m_FontEngine.get_spec(fid);
 
     TextDrawParams params;
-    params.font_id = fid;
+    const FontId face = m_Owner.m_FontEngine.face_id(fid);
+    params.font_id = face != 0 ? face : fid;
     params.font_size = fm.font_size;
     params.bounds = to_rect(opt.pos);
     params.baseline_y = params.bounds.y + fm.ascent;
@@ -1083,8 +1084,75 @@ void DocumentSurface::set_locale(const i18n::LocaleId &locale) {
 
 void DocumentSurface::set_theme_css(std::string css) {
   m_ThemeCss = std::move(css);
+  if (m_Document && m_Document->root() && !m_ThemeCss.empty()) {
+    // Only append the `:root` token block on live theme switches so shared
+    // kit rules do not override app-specific rules already loaded after them.
+    std::string_view live_css = m_ThemeCss;
+    constexpr std::string_view kKitMarker = "/* GIRAFFA_KIT_BEGIN */";
+    if (const auto pos = live_css.find(kKitMarker);
+        pos != std::string_view::npos) {
+      live_css = live_css.substr(0, pos);
+    }
+    if (!live_css.empty()) {
+      const std::string live_str(live_css);
+      m_Document->add_stylesheet(live_str.c_str(), nullptr, nullptr);
+      m_Document->root()->compute_styles(true);
+    }
+  }
   m_LayoutDirty = true;
   mark_dirty();
+}
+
+void DocumentSurface::apply_state_classes() {
+  if (!m_Document || !m_Document->root()) {
+    return;
+  }
+  const bool is_window =
+      (m_PresentationMode == protocol::SurfacePresentationMode::Window);
+  const bool is_widget =
+      (m_PresentationMode == protocol::SurfacePresentationMode::Widget);
+  const bool is_mini =
+      (m_PresentationMode == protocol::SurfacePresentationMode::Mini);
+  auto apply_to = [&](const litehtml::element::ptr &el) {
+    if (!el) return;
+    toggle_class_on_element(el, "giraffa-mode-window", is_window);
+    toggle_class_on_element(el, "giraffa-mode-widget", is_widget);
+    toggle_class_on_element(el, "giraffa-mode-mini", is_mini);
+    toggle_class_on_element(el, "giraffa-focused", m_Focused);
+    toggle_class_on_element(el, "giraffa-inactive", !m_Focused);
+    el->parse_attributes();
+  };
+  apply_to(m_Document->root());
+  if (auto body = m_Document->root()->select_one("body")) {
+    apply_to(body);
+  }
+}
+
+void DocumentSurface::set_presentation_mode(
+    protocol::SurfacePresentationMode mode) {
+  if (m_PresentationMode == mode) {
+    return;
+  }
+  m_PresentationMode = mode;
+  if (m_Document && m_Document->root()) {
+    apply_state_classes();
+    m_Document->root()->compute_styles(true);
+    m_LayoutDirty = true;
+    mark_dirty();
+  }
+}
+
+void DocumentSurface::set_focused(bool focused) {
+  if (m_Focused == focused) {
+    return;
+  }
+  m_Focused = focused;
+  if (m_Document && m_Document->root()) {
+    apply_state_classes();
+    m_Document->root()->compute_styles(true);
+    m_LayoutDirty = true;
+    mark_dirty();
+  }
 }
 
 void DocumentSurface::apply_translations() {
@@ -1227,6 +1295,7 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
     m_Document->root()->set_attr("dir", dir);
     m_Document->root()->set_attr("lang", m_Translator.locale().tag().c_str());
     apply_translations();
+    apply_state_classes();
     m_Document->root()->compute_styles(true);
   }
 

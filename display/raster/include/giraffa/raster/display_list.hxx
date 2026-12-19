@@ -40,6 +40,17 @@ struct CmdDrawBorders {
   RectF rect;
   Borders borders;
 };
+struct CmdDrawGradientBorder {
+  RectF rect;
+  Radii radius;
+  float width = 1.0f;
+  LinearGradient gradient;
+};
+struct CmdFillInvertedCorner {
+  RectF corner_box;
+  Corner corner = Corner::TopRight;
+  Color color;
+};
 struct CmdDrawBoxShadow {
   BoxShadow shadow;
 };
@@ -71,9 +82,10 @@ struct CmdDrawComboboxChevron {
 using DrawCommand =
     std::variant<CmdSave, CmdRestore, CmdClipRect, CmdConcatTransform,
                  CmdMultiplyOpacity, CmdFillRect, CmdFillLinearGradient,
-                 CmdFillRadialGradient, CmdDrawBorders, CmdDrawBoxShadow,
-                 CmdDrawText, CmdDrawImage, CmdDrawScrollbar,
-                 CmdDrawCheckboxMark, CmdDrawComboboxChevron>;
+                 CmdFillRadialGradient, CmdDrawBorders, CmdDrawGradientBorder,
+                 CmdFillInvertedCorner, CmdDrawBoxShadow, CmdDrawText,
+                 CmdDrawImage, CmdDrawScrollbar, CmdDrawCheckboxMark,
+                 CmdDrawComboboxChevron>;
 
 /// Recorded, backend-agnostic sequence of 2D draw commands.
 /// Cached per DocumentSurface so static HTML+CSS frames do not re-run litehtml
@@ -111,6 +123,10 @@ public:
   void fill_radial_gradient(RectF rect, Radii radius,
                             const RadialGradient &gradient) override;
   void draw_borders(RectF rect, const Borders &borders) override;
+  void draw_gradient_border(RectF rect, Radii radius, float width,
+                            const LinearGradient &gradient) override;
+  void fill_inverted_corner(RectF corner_box, Corner corner,
+                            Color color) override;
   void draw_box_shadow(const BoxShadow &shadow) override;
   void draw_text(const TextDrawParams &params) override;
   void draw_image(ImageId image_id, RectF dst_rect, Radii clip_radius = {},

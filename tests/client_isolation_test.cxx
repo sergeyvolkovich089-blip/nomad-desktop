@@ -1,5 +1,6 @@
 // Multi-client isolation: per-connection surface id ranges, ownership checks
 // and direct (non-broadcast) replies.
+#include <algorithm>
 #include <giraffa/display.hxx>
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/ipc/transport.hxx>
@@ -210,10 +211,151 @@ void test_in_process_client_zero_unrestricted() {
 
 } // namespace
 
+void test_shell_items_owned_and_activation_direct() {
+  std::cout << "4) Shell items are stamped with their connection; clicks go back to it only...\n";
+  Server srv;
+  auto &a = srv.connect(1);
+  auto &b = srv.connect(2);
+  srv.hello(a);
+  srv.hello(b);
+  std::vector<std::string> a_got, b_got;
+  a.conn->callbacks().on_shell_item_activated = [&](const std::string &id) {
+    a_got.push_back(id);
+  };
+  b.conn->callbacks().on_shell_item_activated = [&](const std::string &id) {
+    b_got.push_back(id);
+  };
+
+  display::ShellItemDesc item;
+  item.item_id = "status";
+  item.icon = "build";
+  item.label = "Build";
+  item.value = std::string(300, 'x'); // clipped by the engine
+  item.active = true;
+  CHECK(a.conn->publish_shell_item(item) == ipc::TransportStatus::Ok);
+  item.quick_settings = true;
+  item.value = "B";
+  CHECK(b.conn->publish_shell_item(item) == ipc::TransportStatus::Ok); // same id
+  CHECK(b.conn->remove_shell_item("status") == ipc::TransportStatus::Ok);
+  srv.pump();
+  const auto ups = srv.engine.take_shell_item_updates();
+  CHECK(ups.size() == 3);
+  CHECK(ups[0].client == 1 && ups[0].item_id == "status" && !ups[0].quick_settings);
+  CHECK(ups[0].active && ups[0].icon == "build" && ups[0].value.size() <= 96);
+  CHECK(ups[1].client == 2 && ups[1].quick_settings && ups[1].value == "B");
+  CHECK(ups[2].client == 2 && ups[2].remove); // B removes only its own copy
+  CHECK(srv.engine.take_shell_item_updates().empty());
+
+  // Empty id is refused with an error to the sender only.
+  item.item_id.clear();
+  CHECK(a.conn->publish_shell_item(item) == ipc::TransportStatus::Ok);
+  srv.pump();
+  CHECK(srv.engine.take_shell_item_updates().empty());
+  CHECK(a.errors.size() == 1 && b.errors.empty());
+
+  // Activation: delivered to A only, never broadcast.
+  const auto before = srv.broadcasts;
+  srv.engine.notify_shell_item_activated(1, "status");
+  std::vector<raster::RoutedPacket> out;
+  srv.engine.drain_pending_outgoing(out);
+  CHECK(out.size() == 1 && out[0].destination_client == 1);
+  for (auto &rp : out) srv.route(std::move(rp));
+  srv.pump();
+  CHECK(srv.broadcasts == before);
+  CHECK(a_got == std::vector<std::string>{"status"});
+  CHECK(b_got.empty());
+  // In-process publisher (client 0): nothing to notify.
+  srv.engine.notify_shell_item_activated(0, "x");
+  out.clear();
+  srv.engine.drain_pending_outgoing(out);
+  CHECK(out.empty());
+  std::cout << "   [PASS] items keyed per connection, activation direct\n";
+}
+
+void test_settings_changed_direct() {
+  std::cout << "5) SettingsChanged reaches only the app it is for...\n";
+  Server srv;
+  auto &a = srv.connect(1);
+  auto &b = srv.connect(2);
+  srv.hello(a);
+  srv.hello(b);
+  std::vector<std::string> a_got, b_got;
+  a.conn->callbacks().on_settings_changed = [&](const std::string &id) { a_got.push_back(id); };
+  b.conn->callbacks().on_settings_changed = [&](const std::string &id) { b_got.push_back(id); };
+  const auto before = srv.broadcasts;
+  srv.engine.notify_settings_changed(2, "giraffa-widget-clock");
+  srv.engine.notify_settings_changed(0, "x"); // no connection: dropped
+  std::vector<raster::RoutedPacket> out;
+  srv.engine.drain_pending_outgoing(out);
+  CHECK(out.size() == 1 && out[0].destination_client == 2);
+  for (auto &rp : out) srv.route(std::move(rp));
+  srv.pump();
+  CHECK(srv.broadcasts == before);
+  CHECK(a_got.empty());
+  CHECK(b_got == std::vector<std::string>{"giraffa-widget-clock"});
+  std::cout << "   [PASS] direct delivery, no broadcast\n";
+}
+
+void test_file_pick_messages() {
+  std::cout << "6) Powerbox file pick: stamped requests, answer to the asker only...\n";
+  Server srv;
+  auto &app = srv.connect(1);
+  auto &picker = srv.connect(2);
+  srv.hello(app);
+  srv.hello(picker);
+  std::vector<std::pair<std::uint64_t, std::string>> app_got, picker_got;
+  app.conn->callbacks().on_file_picked = [&](std::uint64_t id, const std::string &uri) {
+    app_got.emplace_back(id, uri);
+  };
+  picker.conn->callbacks().on_file_picked = [&](std::uint64_t id, const std::string &uri) {
+    picker_got.emplace_back(id, uri);
+  };
+  CHECK(app.conn->request_file_pick(7, std::string(300, 't'),
+                                    {"image/*", "", std::string(100, 'x')}) ==
+        ipc::TransportStatus::Ok);
+  CHECK(picker.conn->complete_file_pick("tok123", "file:///home/me/a.png") ==
+        ipc::TransportStatus::Ok);
+  // A Cyrillic title is cut on a character boundary (2-byte chars, odd limit).
+  std::string ru = "Ф";
+  for (int i = 0; i < 60; ++i) ru += "я";
+  CHECK(app.conn->request_file_pick(8, "x" + ru, {}) == ipc::TransportStatus::Ok);
+  srv.pump();
+  auto msgs = srv.engine.take_file_pick_messages();
+  CHECK(msgs.size() == 3);
+  const auto ru_it = std::find_if(msgs.begin(), msgs.end(),
+                                  [](const auto &m) { return m.request_id == 8; });
+  CHECK(ru_it != msgs.end());
+  if (ru_it != msgs.end()) {
+    CHECK(ru_it->title.size() == 95 && ru_it->title.substr(1) == ru.substr(0, 94)); // whole chars
+    msgs.erase(ru_it);
+  }
+  CHECK(msgs.size() == 2);
+  CHECK(!msgs[0].complete && msgs[0].client == 1 && msgs[0].request_id == 7);
+  CHECK(msgs[0].title.size() == 96);                                  // clipped
+  CHECK(msgs[0].accept == std::vector<std::string>{"image/*"});       // junk dropped
+  CHECK(msgs[1].complete && msgs[1].client == 2 && msgs[1].token == "tok123" &&
+        msgs[1].uri == "file:///home/me/a.png");
+
+  const auto before = srv.broadcasts;
+  srv.engine.notify_file_picked(1, 7, "file:///home/me/a.png");
+  std::vector<raster::RoutedPacket> out;
+  srv.engine.drain_pending_outgoing(out);
+  CHECK(out.size() == 1 && out[0].destination_client == 1);
+  for (auto &rp : out) srv.route(std::move(rp));
+  srv.pump();
+  CHECK(srv.broadcasts == before);
+  CHECK(app_got.size() == 1 && app_got[0].first == 7 && app_got[0].second == "file:///home/me/a.png");
+  CHECK(picker_got.empty());
+  std::cout << "   [PASS]\n";
+}
+
 int main() {
   test_distinct_ranges_and_direct_welcome();
   test_foreign_surface_rejected();
   test_in_process_client_zero_unrestricted();
+  test_shell_items_owned_and_activation_direct();
+  test_settings_changed_direct();
+  test_file_pick_messages();
   std::cout << "All client isolation tests passed.\n";
   return 0;
 }

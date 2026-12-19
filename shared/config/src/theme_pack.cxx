@@ -106,6 +106,7 @@ bool ThemePack::load(std::string_view themes_dir, std::string_view theme_name,
     pack.tokens.name = std::string(theme_name);
   }
 
+  pack.kit_css = load_with_base_fallback(tdir, bdir, "kit.css");
   pack.window_html_template =
       load_with_base_fallback(tdir, bdir, "window.html");
   pack.window_css_template = load_with_base_fallback(tdir, bdir, "window.css");

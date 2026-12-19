@@ -274,7 +274,22 @@ void test_snapshot_round_trip_and_restore() {
   CHECK(pm && pm->surface_id == notes &&
         pm->mode == protocol::SurfacePresentationMode::Widget);
 
-  std::cout << "   [PASS] request/submit, ephemeral skip, binary payload, restore, mode change\n";
+  // Session app status push (Apps window): lists arrive intact and in order.
+  std::optional<display::AppStatusInfo> as;
+  h.client.callbacks().on_app_status_changed =
+      [&](const display::AppStatusInfo &i) { as = i; };
+  CHECK(h.engine.notify_app_status(notes, {"giraffa-build", "giraffa.notes"},
+                                   {"giraffa-widget-clock"},
+                                   {"giraffa.notes", "giraffa-build"}));
+  CHECK(!h.engine.notify_app_status(500, {}, {}, {})); // Wayland: no-op
+  h.pump_server();
+  h.client.dispatch_pending();
+  CHECK(as && as->surface_id == notes);
+  CHECK(as->running.size() == 2 && as->running[1] == "giraffa.notes");
+  CHECK(as->on_desktop.size() == 1 && as->on_desktop[0] == "giraffa-widget-clock");
+  CHECK(as->recent.size() == 2 && as->recent[0] == "giraffa.notes");
+
+  std::cout << "   [PASS] request/submit, ephemeral skip, binary payload, restore, mode change, app status\n";
 }
 
 void test_no_callback_auto_unsupported() {
@@ -344,6 +359,100 @@ void test_legacy_plain_payload_still_parses() {
   std::cout << "   [PASS] legacy format\n";
 }
 
+void test_restore_maximized_and_widget_modes() {
+  std::cout << "5) Reopening project restores Maximized and Widget modes...\n";
+  Harness h;
+  vfs::ProjectSnapshot snap;
+  snap.project_name = "GiraffaOS";
+
+  vfs::NativeWindowSnapshot w_max;
+  w_max.is_native = true;
+  w_max.app_id = "giraffa-filer";
+  w_max.mode = vfs::SavedWindowMode::Maximized;
+  w_max.x = 10; w_max.y = 40; w_max.width = 800; w_max.height = 600;
+  CHECK(snap.add_window(w_max));
+
+  vfs::NativeWindowSnapshot w_wid;
+  w_wid.is_native = true;
+  w_wid.app_id = "giraffa-demo-editor";
+  w_wid.mode = vfs::SavedWindowMode::Widget;
+  w_wid.x = 20; w_wid.y = 50; w_wid.width = 400; w_wid.height = 300;
+  CHECK(snap.add_window(w_wid));
+
+  CHECK(wm::queue_project_restore(h.engine, snap) == 2);
+
+  const auto sid_max = h.create("giraffa-filer", true, "Filer");
+  const auto sid_wid = h.create("giraffa-demo-editor", true, "Notes");
+
+  const auto actions = h.engine.take_pending_chrome_actions();
+  CHECK(actions.size() == 2);
+  CHECK(actions[0].surface_id == sid_max &&
+        actions[0].action == raster::WindowChromeAction::ToggleMaximize);
+  CHECK(actions[1].surface_id == sid_wid &&
+        actions[1].action == raster::WindowChromeAction::MorphToWidget);
+  CHECK(h.engine.take_pending_chrome_actions().empty());
+  std::cout << "   [PASS] Maximized -> ToggleMaximize, Widget -> MorphToWidget\n";
+}
+
+void test_large_state_shm_and_open_object() {
+  std::cout << "6) Large (>32 KiB) state snapshot round-trips via OsHandle + OpenObject...\n";
+  Harness h;
+  const auto sid = h.create("giraffa.big", true, "BigApp");
+
+  // 100 KiB deterministic binary payload (exceeds 32 KiB inline threshold)
+  std::vector<std::uint8_t> big(100 * 1024);
+  for (std::size_t i = 0; i < big.size(); ++i) {
+    big[i] = static_cast<std::uint8_t>((i * 131 + 17) & 0xFF);
+  }
+
+  h.client.callbacks().on_state_snapshot_requested =
+      [&](const display::StateSnapshotRequestInfo &)
+      -> std::optional<display::StateSnapshotReply> {
+    display::StateSnapshotReply r;
+    r.status = protocol::SnapshotStatus::Ok;
+    r.schema_version = "giraffa.big.v1";
+    r.state_bytes = big;
+    return r;
+  };
+
+  const auto asked = h.engine.request_state_snapshots(77, {sid});
+  CHECK(asked.size() == 1);
+  h.round_trip();
+  const auto subs = h.engine.take_submitted_snapshots();
+  CHECK(subs.size() == 1);
+  CHECK(subs[0].status == protocol::SnapshotStatus::Ok);
+  CHECK(subs[0].state_bytes == big);
+
+  // Restore the same 100 KiB state over OsHandle into a new surface
+  raster::PendingWindowRestore pwr;
+  pwr.app_id = "giraffa.big";
+  pwr.schema_version = "giraffa.big.v1";
+  pwr.state_bytes = big;
+  h.engine.queue_window_restore(std::move(pwr));
+
+  std::optional<display::StateRestoreInfo> restored;
+  h.client.callbacks().on_state_restore = [&](display::StateRestoreInfo &&info) {
+    restored = std::move(info);
+  };
+  (void)h.create("giraffa.big", true, "BigApp (restored)");
+  h.client.dispatch_pending();
+  CHECK(restored.has_value());
+  CHECK(restored->schema_version == "giraffa.big.v1");
+  CHECK(restored->state_handle.valid());
+  CHECK(restored->state_bytes == big);
+
+  // OpenObject protocol round-trip
+  CHECK(h.client.open_object("file:///tmp/demo.giraffa-project",
+                             "giraffa/project.snapshot", "") ==
+        ipc::TransportStatus::Ok);
+  h.pump_server();
+  const auto opens = h.engine.take_object_open_requests();
+  CHECK(opens.size() == 1);
+  CHECK(opens[0].target_uri == "file:///tmp/demo.giraffa-project");
+  CHECK(opens[0].mime_type == "giraffa/project.snapshot");
+  std::cout << "   [PASS] 100 KiB OsHandle snapshot+restore, OpenObject IPC\n";
+}
+
 } // namespace
 
 int main() {
@@ -351,6 +460,8 @@ int main() {
   test_no_callback_auto_unsupported();
   test_collector_timeout_and_destroy();
   test_legacy_plain_payload_still_parses();
+  test_restore_maximized_and_widget_modes();
+  test_large_state_shm_and_open_object();
   std::cout << "All project snapshot tests passed.\n";
   return 0;
 }

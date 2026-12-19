@@ -32,6 +32,10 @@ public:
   /// Updates the visible hardware/host cursor shape.
   virtual void set_cursor(input::CursorShape shape) = 0;
 
+  /// The system keymap service: keys from this backend are translated by it
+  /// instead of any host keymap, so layouts behave the same nested or not.
+  virtual void set_keymap_service(std::shared_ptr<input::IKeymapService> /*keymap*/) {}
+
   /// Renders a DisplayList frame and presents it to the output surface.
   virtual bool present_display_list(const raster::DisplayList &display_list) = 0;
 

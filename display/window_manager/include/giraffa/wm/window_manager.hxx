@@ -4,15 +4,39 @@
 #include <giraffa/raster/canvas.hxx>
 #include <giraffa/raster/scene.hxx>
 #include <giraffa/wm/animation.hxx>
+#include <giraffa/wm/grouping_policy.hxx>
 #include <giraffa/wm/layout.hxx>
 #include <giraffa/wm/workspace.hxx>
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
 namespace giraffa::wm {
+
+/// Typed compositor-to-session shell hook (replaces synthetic broadcast UiEvents).
+enum class ShellHookKind : std::uint8_t {
+  ToggleMaximize = 0,
+  MorphToWidget = 1,
+  Minimize = 2,
+  TabActivated = 3,
+  WorkspaceSwitched = 4,
+  OverviewChanged = 5,
+  FocusChanged = 6,
+  WindowMovedWorkspace = 7,
+  /// The maximized active tab closed and `surface_id` (the next tab) took its
+  /// place, still maximized: the session must treat it as the maximized window.
+  MaximizedHandoff = 8,
+};
+
+struct ShellHookEvent {
+  ShellHookKind kind = ShellHookKind::ToggleMaximize;
+  raster::SurfaceId surface_id = 0;
+  WorkspaceId workspace_id = 0;
+};
 
 /// OS-agnostic Window Manager operating over a CompositorScene.
 /// Manages workspaces, Floating/Snap/Tiling/Overview layouts, critically-damped
@@ -50,6 +74,28 @@ public:
   /// Starts smooth spring close animation; removes window from scene once settled.
   void request_close_window(raster::SurfaceId id);
 
+  /// Minimizes a window (hides from stage and focuses next visible window).
+  void minimize_window(raster::SurfaceId id);
+
+  /// Restores a minimized/hidden window with a spring pop-in and focuses it.
+  void restore_window(raster::SurfaceId id);
+
+  /// Records the window's current geometry as its saved floating rect (if not maximized).
+  void save_floating_rect(raster::SurfaceId id);
+
+  /// Returns the saved floating rect for `id`, if recorded.
+  [[nodiscard]] std::optional<raster::RectF>
+  saved_floating_rect(raster::SurfaceId id) const noexcept;
+
+  /// Synchronizes `m_Visuals[id].rect` with the window's current scene geometry
+  /// (and optionally updates `m_SavedFloatingRects` when floating).
+  void sync_window_visual(raster::SurfaceId id, bool snap = false,
+                          bool update_saved_floating = false);
+
+  /// Clamps a window rect so its titlebar stays reachable inside `m_Workarea`.
+  [[nodiscard]] raster::RectF
+  clamp_to_workarea(raster::RectF r, bool full_fit = false) const noexcept;
+
   /// Immediately unmanages a window already destroyed in CompositorScene.
   void unmanage_window(raster::SurfaceId id);
 
@@ -57,18 +103,66 @@ public:
   /// to a Wayland client window when it uses Themed decorations.
   void attach_default_wayland_widgets(raster::SurfaceId id);
 
+  // ---- Pluggable Tabbed Window Grouping ----
+  void set_grouping_policy(std::unique_ptr<IWindowGroupingPolicy> policy);
+  [[nodiscard]] const IWindowGroupingPolicy *grouping_policy() const noexcept {
+    return m_GroupingPolicy.get();
+  }
+  bool group_window_into(raster::SurfaceId incoming, raster::SurfaceId target,
+                         bool activate = true);
+  bool activate_tab(raster::SurfaceId id);
+  bool detach_tab(raster::SurfaceId id);
+  void refresh_group_tabs(raster::SurfaceId any_member);
+  [[nodiscard]] bool is_window_grouped(raster::SurfaceId id) const noexcept;
+  [[nodiscard]] std::optional<raster::RectF>
+  group_rect_of(raster::SurfaceId id) const noexcept;
+  [[nodiscard]] std::vector<raster::SurfaceId>
+  group_members_of(raster::SurfaceId id) const;
+
   // ---- Layout & Workspace policies ----
   void set_workspace_layout(WorkspaceId ws_id, LayoutMode mode);
   void toggle_tiling();
   void toggle_overview();
   [[nodiscard]] bool in_overview() const noexcept { return m_OverviewActive; }
 
+  /// One workspace card of the overview strip. `windows` are live previews:
+  /// each window's real geometry mapped into `stage`, back-to-front.
+  struct OverviewCard {
+    WorkspaceId workspace = 0;
+    raster::RectF card;
+    raster::RectF stage;
+    struct Item {
+      raster::SurfaceId id = 0;
+      raster::RectF rect;
+    };
+    std::vector<Item> windows;
+    std::size_t window_count = 0; // toplevels incl. minimized (label)
+  };
+  /// Strip layout shared by painting and hit-testing. Empty outside overview.
+  [[nodiscard]] std::vector<OverviewCard> overview_cards() const;
+  /// Window being dragged in overview (past the drag threshold), if any.
+  [[nodiscard]] std::optional<raster::SurfaceId> overview_drag_window() const noexcept;
+  /// Workspace card under the dragged window that would receive it, if any.
+  [[nodiscard]] std::optional<WorkspaceId> overview_drop_target() const noexcept;
+
   bool switch_workspace(WorkspaceId ws_id);
+  bool cycle_workspace(bool forward = true);
+  /// Moves `id` (with all tabs of its group) to `ws_id` and queues a
+  /// `WindowMovedWorkspace` shell hook for each moved window.
   bool move_window_to_workspace(raster::SurfaceId id, WorkspaceId ws_id);
   void cycle_focus(bool forward = true);
 
+  /// Optional topmost shell overlay callback (e.g. Ctrl+K launcher, Night Light filter).
+  void set_topmost_overlay(std::function<void(raster::ICanvas2D &)> fn) {
+    m_TopmostOverlay = std::move(fn);
+  }
+
+  /// Drains WM-initiated shell hooks (workspace switch via Super+Tab/gesture, focus, overview).
+  [[nodiscard]] std::vector<ShellHookEvent> drain_shell_hooks();
+
   /// Applies current workspace layout (Tiling or Overview) smoothly via springs.
-  void relayout_workspace(WorkspaceId ws_id);
+  /// In Floating mode, saved rects are restored only when `restore_floating` is true.
+  void relayout_workspace(WorkspaceId ws_id, bool restore_floating = false);
 
   // ---- Effects ----
   /// Spawns an expanding confirmation ring around `target_rect` (e.g. on TransferFinished::Ok).
@@ -94,6 +188,10 @@ public:
   [[nodiscard]] SnapZone active_snap_preview() const noexcept {
     return m_SnapPreviewZone;
   }
+  /// While a window is Shift-dragged: the window it would join as a tab.
+  [[nodiscard]] raster::SurfaceId group_drop_target() const noexcept {
+    return m_GroupDropTarget;
+  }
   [[nodiscard]] const DragGhostEffect &drag_ghost() const noexcept {
     return m_DragGhost;
   }
@@ -101,25 +199,82 @@ public:
     return m_DropPulses.size();
   }
   [[nodiscard]] bool is_animating() const noexcept { return m_Animating; }
+  [[nodiscard]] bool switcher_active() const noexcept { return m_SwitcherActive; }
 
 private:
   void sync_workspace_interactivity();
   void apply_snap(raster::SurfaceId id, SnapZone zone);
-  bool handle_wm_shortcut(const input::KeyInputEvent &key);
+  void render_switcher_hud(raster::ICanvas2D &canvas);
+  void render_overview_strip(raster::ICanvas2D &canvas);
+  void render_overview_drag_ghost(raster::ICanvas2D &canvas);
+  /// Overview click / drag-to-workspace. Returns true if the event was consumed.
+  bool handle_overview_pointer(const input::InputEvent &event);
+  struct OverviewHit {
+    std::optional<WorkspaceId> workspace; // card under the pointer
+    raster::SurfaceId window = 0;         // preview (in a card) or expose window
+  };
+  [[nodiscard]] OverviewHit overview_hit(float x, float y) const;
+  bool handle_wm_shortcut(const input::KeyInputEvent &key,
+                          std::vector<raster::SceneEvent> &out_events);
+  bool handle_touchpad_gesture(const input::TouchpadSwipeEvent &ev);
+
+  struct TabGroup {
+    std::vector<raster::SurfaceId> members;
+    raster::SurfaceId active = 0;
+  };
+  [[nodiscard]] TabGroup *find_tab_group(raster::SurfaceId id) noexcept;
+  [[nodiscard]] const TabGroup *find_tab_group(raster::SurfaceId id) const noexcept;
+  void remove_from_tab_group(raster::SurfaceId id);
+  void sync_group_chrome(const TabGroup &group);
 
   raster::CompositorScene &m_Scene;
   raster::RectF m_Workarea;
   LayoutConfig m_LayoutCfg;
   WorkspaceManager m_Workspaces;
+  std::unique_ptr<IWindowGroupingPolicy> m_GroupingPolicy;
+  std::vector<TabGroup> m_TabGroups;
 
   std::unordered_map<raster::SurfaceId, WindowVisualState> m_Visuals;
   std::unordered_map<raster::SurfaceId, raster::RectF> m_SavedFloatingRects;
+  std::unordered_map<raster::SurfaceId, SnapZone> m_SnappedZones;
+  std::vector<ShellHookEvent> m_PendingShellHooks;
+  std::function<void(raster::ICanvas2D &)> m_TopmostOverlay;
 
   bool m_OverviewActive = false;
   bool m_Animating = false;
 
+  // Overview: press on a window, drag it onto another workspace card.
+  struct OverviewDrag {
+    raster::SurfaceId window = 0;
+    WorkspaceId from_workspace = 0;
+    bool from_strip = false; // pressed on a card preview, not the expose grid
+    float press_x = 0.0f;
+    float press_y = 0.0f;
+    bool dragging = false;
+    std::optional<WorkspaceId> hover;
+  };
+  std::optional<OverviewDrag> m_OverviewDrag;
+  void end_overview_drag();
+
+  // Touchpad swipe & Super+Scroll workspace gesture state
+  float m_GestureDx = 0.0f;
+  float m_GestureDy = 0.0f;
+  bool m_GestureTriggered = false;
+  float m_ScrollWsAccum = 0.0f;
+
+  // Visual Alt+Tab window switcher HUD
+  bool m_SwitcherActive = false;
+  std::vector<raster::SurfaceId> m_SwitcherOrder;
+  std::size_t m_SwitcherIndex = 0;
+
   // Magnetic edge snap state while interactively moving a window
   raster::SurfaceId m_TrackedMoveWin = 0;
+  // Shift + drag a window onto another one: they become a tab group.
+  raster::SurfaceId m_GroupDropTarget = 0;
+  [[nodiscard]] raster::SurfaceId group_target_at(float x, float y,
+                                                  raster::SurfaceId moving) const;
+  void render_group_drop_target(raster::ICanvas2D &canvas);
+  [[nodiscard]] raster::SceneEvent configured_event(raster::SurfaceId id) const;
   SnapZone m_SnapPreviewZone = SnapZone::None;
   raster::RectF m_SnapPreviewRect;
   SpringFloat m_SnapPreviewAlpha{0.0f, 260.0f, 26.0f, 0.01f};

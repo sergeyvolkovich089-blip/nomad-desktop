@@ -210,53 +210,49 @@ flowchart TB
 
 ## 5. Текущий статус и дорожная карта реализации
 
-### Уже реализовано и покрыто тестами (10/10 CTest suites ✅)
-- [x] `shared/protocol` — FlatBuffers-протокол (Mode 1, Mode 2, Input, i18n, Live Presentations, Titlebar Widgets, Powerbox Transfer).
+### Уже реализовано и покрыто тестами (12/12 CTest suites ✅)
+- [x] `shared/protocol` — FlatBuffers-протокол (Mode 1, Mode 2, Input, i18n, Live Presentations, Titlebar Widgets, Powerbox Transfer, StatePersistence, `PresentationModeChanged`).
 - [x] `shared/ipc` — `OsHandle`, `SharedMemoryRegion`, `InMemoryTransport` + `POSIX AF_UNIX` (`SCM_RIGHTS` + `memfd_create`).
+- [x] `shared/config` — `ConfigDocument`, `SessionConfig` ([session.conf](file:///home/sergey/Documents/GiraffaDesktop/config/session.conf)), `ThemePack` (4 встроенных темы: `material-dark`, `material-light`, `haiku-classic`, `amiga-slate`).
+- [x] `shared/vfs` — `IVfsBackend` (`LocalFsBackend` + `InMemoryVfsBackend` с поддержкой именованных форков `file::fork`), `ITrashPolicy` (`Suffix` / `Xattr` / `Vault`), `shred_file`, `LaunchMemoryStore`, `ProjectSnapshot`.
+- [x] `shared/apps` — `.giraffa-app` манифесты (`AppRegistry`), `IAppLauncher` (`posix_spawnp`), платформенные ресурсы приложений `IAppResources` (`ForkAppResources` для GiraffaOS `file::fork` и `XdgAppResources` для Linux hicolor/pixmaps) + резолвер `app://<id>/icon/<state>`.
 - [x] `shared/i18n` — `Boost.Locale`, `.mo`/KV каталоги, живой `[data-i18n]`, RTL.
 - [x] `shared/objects` — `TypeRegistry`, трансляторы (`fs.file -> fs.dir`), `PresentationSnapshot`.
 - [x] `shared/input` — ОС-агностичные события, `IInputSource`, `IKeymap`, `InputQueue` с coalescing/clamping.
-- [x] `display/raster` — `ICanvas2D`, `DisplayList`, `NanoVGCanvas`, `FontEngine` (HarfBuzz), `ResourceStore` (LunaSVG), `DocumentSurface` (litehtml), `WindowTheme`, `RasterWorker`, `CompositorScene` с Grab-машиной.
-- [x] `display/window_manager` — `SpringFloat`/`SpringRect`, `LayoutEngine`, `WorkspaceManager`, `WindowManagerThread`, живой IPC-сервер.
+- [x] `display/raster` — `ICanvas2D`, `DisplayList`, `NanoVGCanvas`, `FontEngine` (HarfBuzz), `ResourceStore` (LunaSVG + `ImageDecoderRegistry` с magic-byte sniffing и `app://` URI-загрузчиком), `DocumentSurface` (litehtml), нативные `WindowChrome` и `ShellSurfaceContent` (с `app://` иконками состояний в шапке и доке), `WindowTheme`, `RasterWorker`, `CompositorScene` с Grab-машиной.
+- [x] `display/window_manager` — `SpringFloat`/`SpringRect`, `LayoutEngine`, `WorkspaceManager` (`SystemLocked` + `UserProject`), `WindowManager`, `SessionManager` (чистый state-machine сессии + типизированные `ShellHookEvent` / `SessionAction`), `ProjectSnapshotCollector`, `WindowManagerThread`, живой IPC-сервер с изоляцией клиентов.
 - [x] `display/backend` — `IPlatformBackend`, `evdev_keymap`, `LibinputSource` и `WaylandVulkanBackend` (`nanovg::vk` + `xdg-shell` + `xkbcommon`).
-- [x] `examples/demo_editor` — тестовый клиент на `Giraffa::libdisplay`.
+- [x] `examples/demo_editor` и `examples/filer` — нативные клиенты на `Giraffa::libdisplay`.
 
 ### Инфраструктура
 - Git: сторонние litehtml / nanovg / harfbuzz / flatbuffers — подмодули (`git clone --recurse-submodules`), остальное в `extern/`.
 - Локальный CI: `tools/ci.sh` (сборка + `ctest`), `tools/ci.sh --full` (+ ASan/UBSan в `build-asan/`, нужны `libasan libubsan`). Хук перед коммитом: `git config core.hooksPath tools/git-hooks`.
 
-### Следующие этапы реализации (Roadmap)
+### Этапы реализации (Roadmap)
 
 - **Этап 1 — Чистка демо и ОС-агностичные конфиги (`shared/config`)**
-  - [ ] Вычистить временный демо `pixel stream` из [main.cxx](file:///home/sergey/Documents/GiraffaDesktop/display/window_manager/src/main.cxx).
-  - [ ] Реализовать `shared/config` (`ConfigDocument` + `SessionConfig`: тема, `header_height = 30`, размеры `┐`-панели, `right_collapsed_width = 32`, `inner_corner_radius = 24`, виджеты, `trash.policy`, `shredder_hold_ms = 450`, per-app цвета).
-  - [ ] Покрыть тестами загрузку, сохранение и hot-reload конфига.
+  - [x] Вычищен временный демо `pixel stream` из [main.cxx](file:///home/sergey/Documents/GiraffaDesktop/display/window_manager/src/main.cxx).
+  - [x] Реализован `shared/config` (`ConfigDocument` + `SessionConfig` + 4 `ThemePack`).
+  - [ ] Hot-reload `session.conf` / `theme.conf` по изменению файла.
 
-- **Этап 2 — Абстракция VFS, Мусорки, Шредера и Памяти запусков (`shared/vfs`)**
-  - [ ] Интерфейс `IVfsBackend` (`LocalFsBackend` + `InMemoryVfsBackend`).
-  - [ ] `ITrashPolicy`: `SuffixTrashPolicy` (`.trashed`), `XattrTrashPolicy` (`user.giraffa.trashed`), `VaultTrashPolicy`.
-  - [ ] `Shredder` (многопроходная перезапись + удаление).
-  - [ ] `LaunchMemoryStore` (история/контекст запусков приложений для «Живого десктопа»).
+- **Этап 2 — Абстракция VFS, Мусорки, Шредера, Форков и Памяти запусков (`shared/vfs`, `shared/apps`)**
+  - [x] `IVfsBackend` (`LocalFsBackend` + `InMemoryVfsBackend`), `ITrashPolicy` (`Suffix` / `Xattr` / `Vault`), `shred_file`, `LaunchMemoryStore`.
+  - [x] Плоские именованные форки `file::fork`, `IAppResources` (`ForkAppResources` / `XdgAppResources`), content-based `ImageDecoderRegistry`, `app://` иконки в `WindowChrome` и доке.
 
-- **Этап 3 — Протокол сохранения проектов (`.giraffa-project`) и Responsive Windows**
-  - [x] Расширить `shared/protocol` и `toolkit/libdisplay`: `CapabilityFlag::StatePersistence`, `RequestStateSnapshot`, `SubmitStateSnapshot`, `RestoreStateSnapshot`, `SurfacePresentationMode` (`Window` / `Widget` / `Mini`) + `PresentationModeChanged`, `CreateSurface.app_id` / `state_persistence`.
-    - libdisplay автоматически отвечает `SnapshotStatus::Unsupported`, если у клиента нет `on_state_snapshot_requested` — композитор не ждёт таймаут.
-  - [x] Реализовать `ProjectSnapshotIO`: `wm::ProjectSnapshotCollector` (асинхронный сбор без блокировки WM-потока, таймаут 1.5 с → layout-only запись), `wm::collect_board_windows`, `wm::queue_project_restore` (состояние отдаётся первой нативной поверхности с тем же `app_id`); бинарно-безопасный `state_payload` (base64, чтение старого формата сохранено). Кнопка `💾` в `main.cxx` переведена на этот путь.
-  - [x] Добавить модель **Предопределённых системных досок (`BoardKind::SystemLocked`)** и **Проектов (`BoardKind::UserProject`)** в `WorkspaceManager` / `SessionManager`.
-  - [x] Открытие `.giraffa-project` (клик по файлу на Полке или `window_manager --open-project <file>`): переход на доску проекта → очередь восстановления окон (геометрия + состояние, в т.ч. layout-only) → запуск приложений.
-    - Манифесты приложений `.giraffa-app` (`shared/apps`: `AppManifest`, `AppRegistry`), генерируются CMake (`giraffa_add_app_manifest`) в `<build>/apps`; `[paths] apps_dir` переопределяет каталог.
-    - **Граница доверия:** `.giraffa-project` — переносимый документ, поэтому `restore_command` из него никогда не выполняется; команда берётся только из доверенного манифеста по `app_id`, приложения без манифеста пропускаются.
-    - Запуск процессов — HAL `IAppLauncher` (POSIX: `posix_spawnp` без shell + `waitpid` без зомби); для кастомной ОС нужна своя реализация.
-    - Пока не восстанавливаются режимы `maximized` / `widget` (окно открывается обычным) и открытие из Filer двойным кликом (нужно новое сообщение клиент → сервер).
-  - [ ] Большие состояния через `OsHandle` (`state_handle_index`) — поле есть в протоколе, сервер пока принимает только inline `state_bytes`.
-  - [ ] Подключить `giraffa_filer` / `demo_editor` к `StatePersistence` (колбэки снимка/восстановления; `app_id` уже передаётся).
-  - [x] Глобально уникальные `SurfaceId` и изоляция клиентов: `Welcome.surface_id_base = client_id << 32`, `RasterEngine` отклоняет запросы к чужим поверхностям и передачам, ответы без поверхности (`Welcome` / `ErrorEvent` / `Pong`) идут только отправителю, а не всем клиентам (`client_isolation_test`).
+- **Этап 3 — Протокол сохранения проектов (`.giraffa-project`), Изоляция клиентов и `SessionManager`**
+  - [x] Протокол `StatePersistence` (`RequestStateSnapshot`, `SubmitStateSnapshot`, `RestoreStateSnapshot`), `PresentationModeChanged`, глобально уникальные `SurfaceId` (`client_id << 32`), прямые ответы и изоляция клиентов (`client_isolation_test`).
+  - [x] `ProjectSnapshotCollector`, доверенный реестр `.giraffa-app`, `IAppLauncher`, открытие `.giraffa-project` с Полки и через `--open-project`.
+  - [x] Выделен тестируемый `wm::SessionManager` (`session_manager_test`), типизированные `ShellHookEvent` заменили строковые `wm-maximize:`/`wm-morph:` хуки, `MergedHeader` использует per-app цвета.
+  - [x] Подключены колбэки `StatePersistence` (`giraffa.filer.v1`, `giraffa.notes.v1`, `giraffa.build.v1`) и `PresentationModeChanged` в `giraffa_filer`, `demo_editor` и `giraffa_build`, а также восстановление режимов `maximized` / `widget` при открытии `.giraffa-project`.
+  - [x] Большие состояния (> 32 KiB, до 16 MiB) прозрачно передаются через `OsHandle` (`state_handle_index` + `state_size`) в `libdisplay` и `RasterEngine`.
+  - [x] Сообщение клиент → сервер `OpenObject` (`Connection::open_object`) с доверенным разрешением через `AppRegistry` (`plan_object_open`) и открытием файлов / `.giraffa-project` двойным кликом из `giraffa_filer`.
 
-- **Этап 4 — Новая `30px` Material Tonal тема и монолитная `┐`-панель**
-  - [ ] Обновить `WindowTheme` под 4 встроенных пакета тем (`material-dark`, `material-light`, `haiku-classic`, `amiga-slate`), `30px` сплошную двухцветную шапку с индивидуальными цветами по `app_id`, кнопками `⤢` / `✕` во всю высоту, иконкой-ручкой переноса (ЛКМ-перенос / ПКМ-вкладка / СКМ-окно) и слиянием шапки при `⤢`.
-  - [ ] Реализовать монолитную `┐`-панель с округлым внутренним скосом (`R = 24px`), сжатием до `32px`-миниатюр, морфингом окон в живые виджеты, Полкой потока, Поток-трансформером и нижним левым доком в углу `0px`.
-  - [ ] Реализовать защищённую системную доску `🔒 System` с живыми карточками сервисов ОС.
+- **Этап 4 — Нативная `30px` Material Tonal тема и монолитная `┐`-панель**
+  - [x] Нативные `WindowChrome` (`30px` двухцветная шапка, per-app цвета, `⤢`/`✕`, слияние при `⤢`) и `ShellSurfaceContent` (`R = 24px`, сжатие в `32px`, `🔒 System` с карточками сервисов, док в углу `0px`).
+  - [x] Настоящий живой морфинг окон в слот `┐`-панели (`SessionActionDockWidget` / `SessionActionUndockWidget`, флаг `Window::morphed_widget`, frameless рендер реальной интерактивной поверхности клиента в `live_body_height` слоте с переключением `.giraffa-mode-widget` / `.giraffa-mode-mini`).
+  - [x] Реальные плагины Поток-трансформера (`FlowTransformerRegistry`: `Markdown → HTML`, `Text → Report`, сохранение в `.giraffa_state/flow_exports/`) и интерактивные действия на карточках системной доски `🔒 System` (`Cycle Policy`, `Next Theme`, `Clear Shelf`).
 
-- **Этап 5 — Файловый менеджер (`giraffa_filer`) и экран входа (`giraffa_greeter`)**
-  - [ ] Реализовать нативный `examples/filer` (`giraffa_filer`) на `Giraffa::libdisplay` с поддержкой `StatePersistence` (`.giraffa-project`), живыми визуальными объектами, вкладками, встроенными Мусоркой + 450мс Шредером и жестовым меню.
+- **Этап 5 — Полноценный `giraffa_filer`, `giraffa_greeter` и Wayland/Bare-metal**
+  - [ ] Довести `examples/filer` (`giraffa_filer`): вкладки в `30px` шапке, Drag & Drop в Мусорку и `450мс` Шредер с круговым прогрессом, радиальное жестовое меню, просмотр форков `::`.
   - [ ] Реализовать `giraffa_greeter` (экран входа/блокировки на общей `┐`-раме с живым переключением тем и бесшовным переходом в сессию).
+  - [ ] Wayland-сервер (frontend) поверх `CompositorScene` для запуска сторонних Mode 1 приложений + bare-metal `DRM/KMS` бэкенд.

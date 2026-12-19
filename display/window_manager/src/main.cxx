@@ -1,19 +1,30 @@
 #include <giraffa/apps/app_registry.hxx>
+#include <giraffa/apps/app_resources.hxx>
 #include <giraffa/apps/launcher.hxx>
 #include <giraffa/backend/libinput_source.hxx>
 #include <giraffa/backend/platform_backend.hxx>
 #include <giraffa/config/session_config.hxx>
+#include <giraffa/config/settings_registry.hxx>
 #include <giraffa/config/theme_pack.hxx>
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/ipc/transport.hxx>
+#include <giraffa/objects/action_registry.hxx>
+#include <giraffa/objects/datatype_registry.hxx>
+#include <giraffa/objects/flow_transformer.hxx>
+#include <giraffa/objects/library_loader.hxx>
 #include <giraffa/protocol/codec.hxx>
+#include <giraffa/raster/image_decoder.hxx>
 #include <giraffa/raster/raster_engine.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 #include <giraffa/raster/window_theme.hxx>
 #include <giraffa/vfs/launch_memory.hxx>
 #include <giraffa/vfs/trash_policy.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
+#include <giraffa/wm/grouping_policy.hxx>
 #include <giraffa/wm/project_snapshot.hxx>
+#include <giraffa/wm/session_manager.hxx>
+#include <giraffa/wm/wallpaper_backend.hxx>
+#include <giraffa/wm/wallpaper_source.hxx>
 #include <giraffa/wm/wm_thread.hxx>
 
 #if defined(GIRAFFA_HAS_WAYLAND_VULKAN)
@@ -24,20 +35,26 @@
 #include <giraffa/ipc/posix_transport.hxx>
 #endif
 
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+#include <giraffa/wayland/frontend.hxx>
+#include <giraffa/wayland/scene_bridge.hxx>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
+#include <random>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <sstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,10 +65,7 @@ constexpr raster::SurfaceId kDesktopSurfaceId = 9000;
 
 std::filesystem::path resolve_project_path(std::string_view raw_path) {
   std::filesystem::path p(raw_path);
-  if (p.is_absolute()) {
-    return p;
-  }
-  if (std::filesystem::exists(p)) {
+  if (p.is_absolute() || std::filesystem::exists(p)) {
     return p;
   }
   return std::filesystem::path(GIRAFFA_PROJECT_ROOT) / p;
@@ -72,7 +86,6 @@ std::vector<std::uint8_t> read_file_bytes(const std::filesystem::path &path) {
   return buf;
 }
 
-
 struct ClientSession {
   std::uint64_t id = 0;
   std::string client_name;
@@ -80,60 +93,7 @@ struct ClientSession {
   std::vector<raster::SurfaceId> surfaces;
 };
 
-struct LiveSessionState {
-  config::SessionConfig cfg;
-  config::ThemePack theme;
-  std::vector<std::string> available_themes;
-  std::uint32_t viewport_w = 1280;
-  std::uint32_t viewport_h = 720;
-  std::size_t active_board_index = 0;
-  bool rail_collapsed = false;
-  bool rail_collapsed_before_max = false;
-  raster::SurfaceId maximized_surface = 0;
-  std::string status_text;
-  std::vector<std::string> shelf_items;
-  std::vector<std::pair<raster::SurfaceId, std::string>> morphed_widgets;
-  std::vector<std::pair<raster::SurfaceId, std::string>> running_windows;
-  std::uint64_t frame_counter = 0;
-};
-
-raster::ShellInfoCard os_service_info(std::string_view service_id,
-                                   const LiveSessionState &st) {
-  std::string title(service_id);
-  std::string kind = "OS Service";
-  std::string detail = "active";
-
-  if (service_id == "compositor") {
-    title = "Giraffa Compositor";
-    kind = "Vulkan / Mode 1+2";
-    detail = "Frames: " + std::to_string(st.frame_counter);
-  } else if (service_id == "input_hal") {
-    title = "Input HAL";
-    kind = "libinput / evdev";
-    detail = backend::LibinputSource::is_compiled_with_libinput()
-                 ? "native libinput"
-                 : "host wayland input";
-  } else if (service_id == "powerbox") {
-    title = "Powerbox Broker";
-    kind = "OsHandle IPC";
-    detail = "Windows: " + std::to_string(st.running_windows.size());
-  } else if (service_id == "vfs_trash") {
-    title = "VFS & Trash Policy";
-    kind = "ITrashPolicy";
-    detail = "policy: " + st.cfg.trash_policy +
-             " | shred: " + std::to_string(st.cfg.shredder_passes) + "x";
-  } else if (service_id == "theme_engine") {
-    title = "Theme Engine";
-    kind = "HTML+CSS Pack";
-    detail = st.theme.tokens.name + " (" +
-             std::to_string(st.available_themes.size()) + " installed)";
-  }
-
-  return raster::ShellInfoCard{title, kind, detail};
-}
-
-/// Thread-safe mailbox between the session thread (builds models) and the
-/// compositor thread (owns the native shell surface and paints it).
+/// Thread-safe mailbox between the session controller and the compositor thread.
 struct ShellHandle {
   std::mutex mu;
   std::shared_ptr<raster::ShellSurfaceContent> surface;
@@ -142,150 +102,29 @@ struct ShellHandle {
   void publish(std::shared_ptr<const raster::ShellModel> m) {
     std::lock_guard lock(mu);
     latest = std::move(m);
-    if (surface) surface->set_model(latest);
+    if (surface) {
+      surface->set_model(latest);
+    }
   }
   void attach(std::shared_ptr<raster::ShellSurfaceContent> s) {
     std::lock_guard lock(mu);
     surface = std::move(s);
-    if (latest) surface->set_model(latest);
+    if (latest) {
+      surface->set_model(latest);
+    }
   }
 };
-
-raster::Color color_or(const std::string &hex, raster::Color fb = {}) {
-  return raster::parse_hex_color(hex, fb);
-}
-
-std::shared_ptr<const raster::ShellModel>
-build_shell_model(const LiveSessionState &st) {
-  using namespace raster;
-  auto m = std::make_shared<ShellModel>();
-  m->style = ShellStyle::from_tokens(st.theme.tokens);
-  m->style.inner_radius = static_cast<float>(st.cfg.panel_inner_corner_radius);
-  m->style.header_height = static_cast<float>(st.cfg.window_header_height);
-  m->theme_name = st.theme.tokens.name;
-  m->status_text = st.status_text;
-  m->top_height = static_cast<float>(st.cfg.panel_top_height);
-  m->rail_collapsed = st.rail_collapsed;
-  m->rail_width = static_cast<float>(st.rail_collapsed
-                                         ? st.cfg.panel_right_collapsed_width
-                                         : st.cfg.panel_right_width);
-
-  for (std::size_t i = 0; i < st.cfg.boards.size(); ++i) {
-    const auto &b = st.cfg.boards[i];
-    m->boards.push_back(ShellBoard{b.id, b.name, b.locked,
-                                   i == st.active_board_index,
-                                   color_or(b.accent_color, m->style.accent)});
-  }
-
-  if (st.active_board_index < st.cfg.boards.size()) {
-    const auto &ab = st.cfg.boards[st.active_board_index];
-    if (ab.locked) {
-      m->stage_header =
-          "Immutable OS Board: " + ab.name + " (protected system services)";
-      for (const auto &svc : ab.services) {
-        m->info_cards.push_back(os_service_info(svc, st));
-      }
-    } else {
-      m->stage_header =
-          "Project Space: " + ab.name + " | Theme: " + st.theme.tokens.name;
-    }
-  }
-
-  for (const auto &[sid, title] : st.running_windows) {
-    m->dock.push_back(ShellDockItem{sid, title});
-  }
-
-  for (const auto &[sid, title] : st.morphed_widgets) {
-    RailCard rc;
-    rc.kind = RailCardKind::Morphed;
-    rc.id = "popout-" + std::to_string(sid);
-    rc.title = title.empty() ? "Win #" + std::to_string(sid) : title;
-    rc.mini_tag = title.empty() ? "W" : title.substr(0, 2);
-    rc.lines = {"Live responsive widget"};
-    m->rail.push_back(std::move(rc));
-  }
-  for (const auto &w : st.cfg.panel_widgets) {
-    RailCard rc;
-    rc.id = w + "-card";
-    rc.mini_tag = w.empty() ? "?" : w.substr(0, 2);
-    if (w == "telemetry") {
-      rc.id = "telemetry";
-      rc.title = "System";
-      rc.badge = std::to_string(st.running_windows.size()) + " win";
-      rc.lines = {"Theme: " + st.theme.tokens.name,
-                  "Trash: " + st.cfg.trash_policy};
-    } else if (w == "shelf") {
-      rc.kind = RailCardKind::Shelf;
-      rc.id = "shelf-drop";
-      rc.title = "Flow Shelf";
-      rc.badge = std::to_string(st.shelf_items.size());
-      rc.mini_tag = std::to_string(st.shelf_items.size());
-      rc.chips = st.shelf_items;
-      rc.hint = "Drop live objects here";
-      rc.obj_type = "giraffa/fs.dir";
-      rc.obj_ref = "giraffa://session/shelf";
-      rc.obj_label = "Flow Shelf";
-      rc.accepts = {"giraffa/export.save-source", "giraffa/fs.file",
-                    "giraffa/project.snapshot", "text/*"};
-    } else if (w == "transformer") {
-      rc.kind = RailCardKind::Transformer;
-      rc.id = "transformer-drop";
-      rc.title = "Transformer";
-      rc.badge = "Drop";
-      rc.hint = "Drop object to export onto Shelf";
-      rc.obj_type = "giraffa/flow.transformer";
-      rc.obj_ref = "giraffa://session/transformer";
-      rc.obj_label = "Transformer";
-      rc.accepts = {"giraffa/export.save-source", "giraffa/fs.file", "text/*"};
-    } else {
-      rc.title = w;
-    }
-    m->rail.push_back(std::move(rc));
-  }
-
-  if (st.maximized_surface != 0 && st.cfg.merge_maximized_header) {
-    std::string title = "Window #" + std::to_string(st.maximized_surface);
-    for (const auto &[sid, t] : st.running_windows) {
-      if (sid == st.maximized_surface && !t.empty()) {
-        title = t;
-        break;
-      }
-    }
-    const auto &ac = st.theme.tokens.default_app_colors;
-    m->merged.active = true;
-    m->merged.title = title;
-    m->merged.primary_bg = color_or(ac.primary_bg);
-    m->merged.primary_fg = color_or(ac.primary_fg);
-    m->merged.slash_bg = color_or(ac.slash_bg);
-    m->merged.secondary_bg = color_or(ac.secondary_bg);
-    m->merged.secondary_fg = color_or(ac.secondary_fg);
-  }
-  return m;
-}
-
-void push_session_shell(ShellHandle &h, const LiveSessionState &st) {
-  h.publish(build_shell_model(st));
-}
-
-raster::RectF compute_workarea(const LiveSessionState &st) {
-  const float rail_w = static_cast<float>(
-      st.rail_collapsed ? st.cfg.panel_right_collapsed_width
-                        : st.cfg.panel_right_width);
-  const float top_h = static_cast<float>(st.cfg.panel_top_height);
-  return raster::RectF{
-      0.0f, top_h,
-      std::max(100.0f, static_cast<float>(st.viewport_w) - rail_w),
-      std::max(100.0f, static_cast<float>(st.viewport_h) - top_h)};
-}
 
 } // namespace
 
 int main(int argc, char **argv) {
   bool headless = false;
   bool use_libinput = false;
+  bool use_wayland_server = true;
   int max_frames = -1;
   std::string config_path = "config/session.conf";
   std::string theme_override;
+  std::string wallpaper_override;
   std::string socket_path = "/tmp/giraffa-display.sock";
   std::string open_project_path;
 
@@ -304,10 +143,14 @@ int main(int argc, char **argv) {
       headless = true;
     } else if (arg == "--libinput") {
       use_libinput = true;
+    } else if (arg == "--no-wayland-apps") {
+      use_wayland_server = false;
     } else if (arg == "--config" && i + 1 < argc) {
       config_path = argv[++i];
     } else if (arg == "--theme" && i + 1 < argc) {
       theme_override = argv[++i];
+    } else if (arg == "--wallpaper" && i + 1 < argc) {
+      wallpaper_override = argv[++i];
     } else if (arg == "--socket" && i + 1 < argc) {
       socket_path = argv[++i];
     } else if (arg == "--frames" && i + 1 < argc) {
@@ -317,61 +160,336 @@ int main(int argc, char **argv) {
     }
   }
 
-  // 1) Load data-driven SessionConfig & ThemePack (zero hardcodes!)
-  LiveSessionState session;
+  // 1) Load data-driven SessionConfig & ThemePack
+  config::SessionConfig cfg;
   const auto resolved_cfg_path = resolve_project_path(config_path);
-  if (!config::SessionConfig::load_file(resolved_cfg_path.string(),
-                                        session.cfg)) {
+  if (!config::SessionConfig::load_file(resolved_cfg_path.string(), cfg)) {
     std::cerr << "[WM] Failed to load session config: " << resolved_cfg_path
               << "\n";
     return 1;
   }
+  // Settings saved by the Settings app live in <state>/settings/shell.conf
+  // and are layered over session.conf, which is never rewritten.
+  const auto state_dir = resolve_project_path(cfg.projects_dir).parent_path();
+  const std::string shell_overrides = config::shell_overrides_path(state_dir.string());
+  const std::string base_theme = cfg.theme; // fallback if an override's theme is gone
+  (void)config::SessionConfig::load_layered(resolved_cfg_path.string(), shell_overrides, cfg);
   if (!theme_override.empty()) {
-    session.cfg.theme = theme_override;
+    cfg.theme = theme_override;
+  }
+  if (!wallpaper_override.empty()) {
+    cfg.wallpaper = wallpaper_override;
   }
 
-  const auto themes_dir = resolve_project_path(session.cfg.themes_dir);
-  session.available_themes =
+  const auto themes_dir = resolve_project_path(cfg.themes_dir);
+  auto available_themes =
       config::ThemePack::list_available_themes(themes_dir.string());
-  if (!config::ThemePack::load(themes_dir.string(), session.cfg.theme,
-                               session.theme)) {
-    std::cerr << "[WM] Failed to load theme \"" << session.cfg.theme
-              << "\" from " << themes_dir << "\n";
+  config::ThemePack initial_pack;
+  bool theme_ok = config::ThemePack::load(themes_dir.string(), cfg.theme, initial_pack);
+  if (!theme_ok && cfg.theme != base_theme && theme_override.empty()) {
+    std::cerr << "[WM] Theme \"" << cfg.theme << "\" from Settings not found; using \""
+              << base_theme << "\" from " << resolved_cfg_path << "\n";
+    cfg.theme = base_theme;
+    initial_pack = config::ThemePack{};
+    theme_ok = config::ThemePack::load(themes_dir.string(), cfg.theme, initial_pack);
+  }
+  if (!theme_ok) {
+    std::cerr << "[WM] Failed to load theme \"" << cfg.theme << "\" from "
+              << themes_dir << "\n";
     return 1;
   }
 
-  session.rail_collapsed = session.cfg.panel_right_collapsed;
-  // Pick first non-locked user board as initial active board
-  for (std::size_t i = 0; i < session.cfg.boards.size(); ++i) {
-    if (!session.cfg.boards[i].locked) {
-      session.active_board_index = i;
-      break;
-    }
-  }
-  session.status_text = "Loaded " + session.theme.tokens.name + " (" +
-                        std::to_string(session.cfg.window_header_height) +
-                        "px header)";
+  wm::SessionManager session(
+      std::move(cfg), std::move(initial_pack), themes_dir.string(),
+      std::move(available_themes),
+      backend::LibinputSource::is_compiled_with_libinput());
 
-  const auto font_path = resolve_project_path(session.cfg.font_path);
-  const auto projects_dir = resolve_project_path(session.cfg.projects_dir);
+  const auto font_path = resolve_project_path(session.config().font_path);
+  const auto projects_dir = resolve_project_path(session.config().projects_dir);
+  const auto flow_exports_dir = projects_dir.parent_path() / "flow_exports";
+  const auto dock_pins_path = projects_dir.parent_path() / "dock_pins.conf";
+  const auto wallpapers_state_path = projects_dir.parent_path() / "wallpapers.conf";
+  const auto launch_memory_path = projects_dir.parent_path() / "launch_memory.conf";
   auto host_vfs = vfs::create_local_fs_vfs();
   host_vfs->mkdir_p(projects_dir.string());
+  host_vfs->mkdir_p(flow_exports_dir.string());
+  const auto flow_transformers =
+      objects::FlowTransformerRegistry::create_default();
+
+  // Load AmigaOS-style `.datatype` plugins via pluggable IDynamicLibraryLoader
+  // (POSIX dlopen on Linux; custom kernel OpenLibrary loader on GiraffaOS).
+  std::shared_ptr<const objects::IDynamicLibraryLoader> lib_loader =
+      objects::create_posix_library_loader();
+  objects::DatatypeRegistry datatype_registry(lib_loader);
+  {
+    const std::filesystem::path dt_dir(GIRAFFA_DEFAULT_DATATYPES_DIR);
+    std::error_code ec;
+    if (std::filesystem::is_directory(dt_dir, ec)) {
+      for (const auto &ent : std::filesystem::directory_iterator(dt_dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const auto ext = ent.path().extension().string();
+        if (ext != ".datatype" && ext != ".so") continue;
+        std::string err;
+        if (datatype_registry.load_module(ent.path().string(), &err)) {
+          std::cout << "[WM] Loaded datatype plugin: "
+                    << ent.path().filename().string() << "\n";
+        } else {
+          std::cerr << "[WM] Skipped datatype "
+                    << ent.path().filename().string() << ": " << err << "\n";
+        }
+      }
+    }
+    struct DatatypeImageDecoderAdapter final : raster::IImageDecoder {
+      objects::LoadedDatatype dt;
+      explicit DatatypeImageDecoderAdapter(objects::LoadedDatatype d)
+          : dt(std::move(d)) {}
+      std::string_view name() const noexcept override { return dt.id; }
+      bool sniff(std::span<const std::uint8_t> bytes) const override {
+        return dt.vtable && dt.vtable->sniff &&
+               dt.vtable->sniff(bytes.data(), bytes.size()) != 0;
+      }
+      bool decode(std::span<const std::uint8_t> bytes,
+                  raster::ImageBitmap &out) const override {
+        auto dec = objects::DatatypeRegistry::decode_rgba(dt, bytes);
+        if (!dec) return false;
+        out.width = dec->width;
+        out.height = dec->height;
+        out.rgba = std::move(dec->rgba);
+        out.generation = 1;
+        return true;
+      }
+    };
+    for (const auto &dt : datatype_registry.all()) {
+      if (dt.vtable && dt.vtable->decode_rgba != nullptr) {
+        raster::ImageDecoderRegistry::instance().add(
+            std::make_shared<DatatypeImageDecoderAdapter>(dt));
+      }
+    }
+  }
 
   // Trusted application manifests: the only source of commands the session runs.
   const std::filesystem::path apps_dir =
-      session.cfg.apps_dir.empty()
+      session.config().apps_dir.empty()
           ? std::filesystem::path(GIRAFFA_DEFAULT_APPS_DIR)
-          : resolve_project_path(session.cfg.apps_dir);
+          : resolve_project_path(session.config().apps_dir);
+  std::unique_ptr<apps::IAppResources> app_resources;
+  if (host_vfs->supports_forks()) {
+    app_resources = std::make_unique<apps::ForkAppResources>(*host_vfs,
+                                                             "//applications");
+  } else {
+    auto data_dirs = apps::XdgAppResources::default_data_dirs();
+    std::vector<std::string> manifest_dirs{apps_dir.string()};
+    for (std::size_t i = 1; i < data_dirs.size(); ++i) {
+      manifest_dirs.push_back(data_dirs[i] + "/giraffa/apps");
+    }
+    if (!data_dirs.empty()) {
+      manifest_dirs.push_back(data_dirs.front() + "/giraffa/apps");
+    }
+    // Bundled repo icons (`share/icons/hicolor/scalable/apps`) as fallback.
+    data_dirs.push_back(resolve_project_path("share").string());
+    app_resources = std::make_unique<apps::XdgAppResources>(
+        *host_vfs, std::move(manifest_dirs), std::move(data_dirs));
+  }
   apps::AppRegistry app_registry;
-  (void)app_registry.load_dir(*host_vfs, apps_dir.string());
+  (void)app_registry.load_from(*app_resources);
+  // Apps learn where the session keeps state (their settings files) and
+  // which config the shell runs with (the Settings app edits both).
+  std::vector<std::pair<std::string, std::string>> app_env{
+      {"GIRAFFA_STATE_DIR", std::filesystem::absolute(state_dir).string()},
+      {"GIRAFFA_CONFIG", std::filesystem::absolute(resolved_cfg_path).string()}};
   auto app_launcher = apps::create_posix_launcher();
+
+  auto save_dock_pins = [&](const std::vector<raster::ShellAppLauncher> &pins) {
+    config::ConfigDocument doc;
+    doc.set_int("dock", "count", static_cast<std::int64_t>(pins.size()));
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+      const std::string sec = "pin." + std::to_string(i);
+      if (!pins[i].app_id.empty()) {
+        doc.set_string(sec, "app_id", pins[i].app_id);
+      }
+      if (!pins[i].name.empty()) {
+        doc.set_string(sec, "name", pins[i].name);
+      }
+      if (!pins[i].uri.empty()) {
+        doc.set_string(sec, "uri", pins[i].uri);
+      }
+      if (pins[i].is_dir) {
+        doc.set_bool(sec, "is_dir", true);
+      }
+    }
+    const std::string text = doc.serialize();
+    std::vector<std::uint8_t> bytes(text.begin(), text.end());
+    (void)host_vfs->write_bytes(dock_pins_path.string(), bytes);
+  };
+
+  {
+    std::vector<raster::ShellAppLauncher> launchers;
+    std::vector<raster::ShellWidgetCatalogItem> widget_catalog;
+    bool loaded_pins = false;
+    if (auto bytes = host_vfs->read_bytes(dock_pins_path.string())) {
+      config::ConfigDocument doc;
+      const std::string text(bytes->begin(), bytes->end());
+      if (doc.parse(text)) {
+        const auto count =
+            static_cast<std::size_t>(std::max<std::int64_t>(0, doc.get_int_or("dock", "count", 0)));
+        for (std::size_t i = 0; i < count; ++i) {
+          const std::string sec = "pin." + std::to_string(i);
+          raster::ShellAppLauncher l;
+          l.app_id = doc.get_string_or(sec, "app_id", "");
+          l.name = doc.get_string_or(sec, "name", "");
+          l.uri = doc.get_string_or(sec, "uri", "");
+          l.is_dir = doc.get_bool_or(sec, "is_dir", false);
+          if (!l.app_id.empty() || !l.uri.empty()) {
+            launchers.push_back(std::move(l));
+          }
+        }
+        loaded_pins = true;
+      }
+    }
+    std::vector<wm::SessionAppEntry> installed;
+    for (const auto &m : app_registry.all()) {
+      const std::string display_name = m.name.empty() ? m.id : m.name;
+      installed.push_back(
+          wm::SessionAppEntry{m.id, display_name, m.category, m.is_widget,
+                              m.slots, m.size});
+      if (m.is_widget) {
+        widget_catalog.push_back(
+            raster::ShellWidgetCatalogItem{m.id, display_name});
+      } else if (!loaded_pins) {
+        launchers.push_back(raster::ShellAppLauncher{m.id, display_name});
+      }
+    }
+    session.set_launchers(std::move(launchers));
+    session.set_widget_catalog(std::move(widget_catalog));
+    // Ctrl+K search and shell:// requests from the Apps window use this list.
+    session.set_installed_apps(std::move(installed));
+  }
+
+  // Recent apps for the Apps window, kept across sessions.
+  vfs::LaunchMemoryStore launch_memory;
+  (void)launch_memory.load(*host_vfs, launch_memory_path.string());
+  session.set_recent_apps(
+      launch_memory.recent_app_ids(wm::SessionManager::kMaxRecentApps));
+  std::uint64_t saved_recent_epoch = session.recent_epoch();
+  auto persist_recent_locked = [&]() {
+    if (session.recent_epoch() == saved_recent_epoch ||
+        session.recent_apps().empty()) {
+      return;
+    }
+    saved_recent_epoch = session.recent_epoch();
+    launch_memory.record_launch(session.recent_apps().front());
+    (void)launch_memory.save(*host_vfs, launch_memory_path.string());
+  };
+
+  // Pluggable VFS-backed wallpaper discovery & content validation (PNG/JPEG/SVG/any codec).
+  std::vector<std::string> wp_dirs{
+      resolve_project_path("share/wallpapers").string()};
+  if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+    const std::filesystem::path hp(home);
+    wp_dirs.push_back((hp / "Pictures/Wallpapers").string());
+    wp_dirs.push_back((hp / "Pictures").string());
+  }
+  auto wallpaper_backend =
+      wm::create_vfs_wallpaper_backend(*host_vfs, std::move(wp_dirs));
+  {
+    std::vector<std::string> wallpapers;
+    for (const auto &entry : wallpaper_backend->list()) {
+      wallpapers.push_back(entry.uri);
+    }
+    session.set_available_wallpapers(std::move(wallpapers));
+  }
+
+  auto save_wallpapers = [&]() {
+    config::ConfigDocument doc;
+    if (!session.config().wallpaper.empty()) {
+      doc.set_string("wallpapers", "default", session.config().wallpaper);
+    }
+    for (const auto &b : session.config().boards) {
+      if (!b.wallpaper.empty()) {
+        doc.set_string("board", b.id, b.wallpaper);
+      }
+    }
+    const std::string text = doc.serialize();
+    std::vector<std::uint8_t> bytes(text.begin(), text.end());
+    (void)host_vfs->write_bytes(wallpapers_state_path.string(), bytes);
+  };
+
+  if (wallpaper_override.empty()) {
+    if (auto bytes = host_vfs->read_bytes(wallpapers_state_path.string())) {
+      config::ConfigDocument doc;
+      const std::string text(bytes->begin(), bytes->end());
+      if (doc.parse(text)) {
+        const std::string def_wp = doc.get_string_or("wallpapers", "default", "");
+        if (!def_wp.empty()) {
+          session.set_board_wallpaper("", def_wp);
+          session.add_available_wallpaper(def_wp);
+        }
+        for (const auto &b : session.config().boards) {
+          const std::string bw = doc.get_string_or("board", b.id, "");
+          if (!bw.empty()) {
+            session.set_board_wallpaper(b.id, bw);
+            session.add_available_wallpaper(bw);
+          }
+        }
+      }
+    }
+  }
+
+  // Desktop-wide wallpaper source from Settings: file / carousel / web address.
+  const std::shared_ptr<wm::IUrlFetcher> url_fetcher = wm::create_platform_url_fetcher();
+  wm::WallpaperController wallpaper_ctl(*wallpaper_backend, *host_vfs, url_fetcher,
+                                        (state_dir / "wallpapers").string());
+  auto wallpaper_seed = [] {
+    return static_cast<std::uint64_t>(
+        std::chrono::system_clock::now().time_since_epoch().count());
+  };
+  if (wallpaper_override.empty()) {
+    (void)wallpaper_ctl.configure(wm::wallpaper_source_from(session.config()),
+                                  wallpaper_seed());
+  }
+  std::string wallpaper_status;
+  // Setting a wallpaper by hand (drop, "Set as Wallpaper", panel button)
+  // while a file / carousel / web source is active switches the source back
+  // to "By hand", saved in the Settings overrides like a Settings change.
+  auto wallpaper_by_hand_locked = [&]() {
+    if (session.config().wallpaper_mode == "manual") return;
+    config::ConfigDocument over;
+    if (auto bytes = host_vfs->read_bytes(shell_overrides)) {
+      (void)over.parse(std::string_view(reinterpret_cast<const char *>(bytes->data()),
+                                        bytes->size()));
+    }
+    over.set_string("wallpaper", "mode", "manual");
+    const std::string text = "# Written by Giraffa Settings.\n" + over.serialize();
+    (void)host_vfs->mkdir_p(std::filesystem::path(shell_overrides).parent_path().string());
+    (void)host_vfs->write_bytes(shell_overrides,
+                                std::vector<std::uint8_t>(text.begin(), text.end()));
+    session.set_wallpaper_mode("manual");
+    auto src = wm::wallpaper_source_from(session.config());
+    (void)wallpaper_ctl.configure(src);
+  };
+
   std::cout << "[WM] Apps: " << app_registry.all().size() << " manifest(s) in "
             << apps_dir << (app_launcher ? "" : " (no process launcher)")
             << "\n";
-
   std::cout << "[WM] Config: " << resolved_cfg_path
-            << " | Theme: " << session.theme.tokens.name
-            << " | Boards: " << session.cfg.boards.size() << "\n";
+            << " | Theme: " << session.theme().tokens.name
+            << " | Boards: " << session.config().boards.size() << "\n";
+
+  // The system keyboard layout: one state for every input source and app
+  // (native apps get translated text, Wayland apps the same XKB keymap).
+  std::shared_ptr<input::IKeymapService> keymap_service = input::create_xkb_keymap_service(
+      {session.config().keyboard_layout, session.config().keyboard_variant,
+       session.config().keyboard_options});
+  if (!keymap_service) {
+    keymap_service = std::make_shared<input::BasicKeymap>();
+    std::cout << "[WM] Keyboard: built-in US layout (xkbcommon unavailable)\n";
+  } else {
+    std::string names;
+    for (const auto &n : keymap_service->layout_names()) {
+      names += (names.empty() ? "" : ", ") + n;
+    }
+    std::cout << "[WM] Keyboard layouts: " << names << "\n";
+  }
 
   // 2) Optional nested Wayland + Vulkan backend
   std::unique_ptr<backend::IPlatformBackend> display_backend;
@@ -379,15 +497,19 @@ int main(int argc, char **argv) {
 #if defined(GIRAFFA_HAS_WAYLAND_VULKAN)
     auto wl_vk = std::make_unique<backend::WaylandVulkanBackend>();
     if (wl_vk->initialize(
-            session.viewport_w, session.viewport_h,
-            "GiraffaOS — Hybrid Compositor (" + session.theme.tokens.name + ")")) {
+            session.viewport_width(), session.viewport_height(),
+            "GiraffaOS — Hybrid Compositor (" + session.theme().tokens.name +
+                ")")) {
       display_backend = std::move(wl_vk);
-      session.viewport_w = display_backend->width();
-      session.viewport_h = display_backend->height();
+      display_backend->set_keymap_service(keymap_service);
+      (void)session.set_viewport(display_backend->width(),
+                                 display_backend->height());
       std::cout << "[WM] Nested Wayland + Vulkan backend active ("
-                << session.viewport_w << "x" << session.viewport_h << ")\n";
+                << session.viewport_width() << "x" << session.viewport_height()
+                << ")\n";
     } else {
-      std::cerr << "[WM] Wayland/Vulkan init failed, falling back to --headless.\n";
+      std::cerr
+          << "[WM] Wayland/Vulkan init failed, falling back to --headless.\n";
       headless = true;
     }
 #else
@@ -395,68 +517,207 @@ int main(int argc, char **argv) {
 #endif
   }
 
-  // Optional libinput hardware source
-  backend::LibinputSource libinput_src(nullptr,
-                                       static_cast<float>(session.viewport_w),
-                                       static_cast<float>(session.viewport_h));
+  backend::LibinputSource libinput_src(
+      keymap_service, static_cast<float>(session.viewport_width()),
+      static_cast<float>(session.viewport_height()));
   if (use_libinput && libinput_src.open_udev_seat("seat0")) {
     std::cout << "[WM] libinput udev seat0 active\n";
   }
 
-  const auto font_bytes = read_file_bytes(font_path);
-  if (display_backend && !font_bytes.empty()) {
-    display_backend->register_font(1, "Roboto", font_bytes);
+  struct LoadedFont {
+    std::string family;
+    std::string backend_name;
+    int weight = 400;
+    std::vector<std::uint8_t> bytes;
+  };
+  std::vector<LoadedFont> loaded_fonts;
+  auto try_add_font = [&](std::string family, std::string backend_name,
+                          int weight, const std::filesystem::path &p) {
+    if (p.empty()) {
+      return;
+    }
+    auto bytes = read_file_bytes(p);
+    if (!bytes.empty()) {
+      loaded_fonts.push_back(LoadedFont{std::move(family),
+                                        std::move(backend_name), weight,
+                                        std::move(bytes)});
+    }
+  };
+  try_add_font("Roboto", "Roboto", 400, font_path);
+  {
+    const auto font_dir = font_path.parent_path();
+    try_add_font("Roboto", "Roboto-Bold", 700, font_dir / "Roboto-Bold.ttf");
+    try_add_font("Roboto", "Roboto-Light", 300, font_dir / "Roboto-Light.ttf");
+    for (const char *mono_candidate : {
+             "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+             "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf"}) {
+      if (std::filesystem::exists(mono_candidate)) {
+        try_add_font("monospace", "Mono", 400, mono_candidate);
+        break;
+      }
+    }
+  }
+  if (display_backend) {
+    for (std::size_t i = 0; i < loaded_fonts.size(); ++i) {
+      display_backend->register_font(static_cast<raster::FontId>(i + 1),
+                                     loaded_fonts[i].backend_name,
+                                     loaded_fonts[i].bytes);
+    }
   }
 
-  // 3) Native ┐-panel shell: drawn directly on the canvas (no HTML);
-  //    themes only provide color tokens / metrics.
+  // 3) Native ┐-panel shell surface
   ShellHandle shell;
-  push_session_shell(shell, session);
+  shell.publish(session.build_shell_model());
 
-  // 4) Launch WindowManagerThread with data-driven WindowTheme & boards
+  // 4) Launch WindowManagerThread
 #if defined(GIRAFFA_HAS_POSIX_IPC)
   auto shm_alloc = ipc::posix::create_posix_shm_allocator();
 #else
   auto shm_alloc = ipc::create_in_memory_shm_allocator();
 #endif
 
-  wm::WindowManagerThread wm_thread(compute_workarea(session), shm_alloc);
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+  // Wayland apps (Qt, GTK, ...) get their own socket; only launched apps
+  // see it as WAYLAND_DISPLAY (this process may itself be a Wayland client
+  // of the host session through the nested backend).
+  std::unique_ptr<wayland::WaylandFrontend> wl_frontend;
+  wayland::SceneSync wl_sync; // WM thread only
+  if (use_wayland_server) {
+    wayland::FrontendOptions wl_opts;
+    wl_opts.output_width = session.viewport_width();
+    wl_opts.output_height = session.viewport_height();
+    wl_opts.keymap_text = keymap_service->keymap_text();
+    wl_frontend = wayland::WaylandFrontend::create(std::move(wl_opts));
+    const std::string wl_socket = wl_frontend ? wl_frontend->add_socket_auto() : "";
+    if (wl_socket.empty()) {
+      std::cerr << "[WM] Wayland app support unavailable (no socket)\n";
+      wl_frontend.reset();
+    } else {
+      std::cout << "[WM] Wayland apps: WAYLAND_DISPLAY=" << wl_socket << "\n";
+      app_env.emplace_back("WAYLAND_DISPLAY", wl_socket);
+    }
+  }
+#else
+  (void)use_wayland_server;
+#endif
+  if (app_launcher) {
+    app_launcher = apps::with_session_env(std::move(app_launcher), app_env);
+  }
+
+  wm::WindowManagerThread wm_thread(session.compute_workarea(), shm_alloc);
+  wm_thread.set_screen_bounds(static_cast<float>(session.viewport_width()),
+                              static_cast<float>(session.viewport_height()));
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+  if (wl_frontend) {
+    // After every WM iteration: tell Wayland apps their new sizes / states,
+    // and ask them to close windows the compositor removed.
+    wm_thread.set_iteration_hook([&](raster::RasterEngine &eng, wm::WindowManager &) {
+      for (auto &rq : wl_sync.poll(eng.scene())) {
+        wl_frontend->post(std::move(rq));
+      }
+    });
+    // Pointer / keys the scene routes to a Wayland window.
+    wm_thread.set_scene_event_hook(
+        [&, router = std::make_shared<wayland::InputRouter>()](
+            const input::InputEvent &in, const std::vector<raster::SceneEvent> &evs) {
+          for (auto &rq : router->route(in, evs)) {
+            wl_frontend->post(std::move(rq));
+          }
+        });
+  }
+#endif
   wm_thread.start();
 
-  const auto initial_theme = raster::WindowTheme::from_theme_pack(
-      session.theme, session.cfg.window_header_height);
+  auto initial_theme = raster::WindowTheme::from_theme_pack(
+      session.theme(), session.config().window_header_height);
+  initial_theme.focus_accent_active_only =
+      session.config().focus_accent_active_only;
+  initial_theme.buttons_position =
+      (session.config().window_buttons_position == "right")
+          ? raster::WindowButtonsPosition::Right
+          : raster::WindowButtonsPosition::Left;
 
   wm_thread.post_command(
       [&](raster::RasterEngine &engine, wm::WindowManager &wm) {
-        if (!font_bytes.empty() &&
-            engine.fonts().register_font_file("Roboto", 400, false,
-                                              font_path.string())) {
-          engine.fonts().set_default_family("Roboto");
+        bool default_font_set = false;
+        for (const auto &lf : loaded_fonts) {
+          if (engine.fonts().register_font_memory(lf.family, lf.weight, false,
+                                                  lf.bytes) &&
+              !default_font_set) {
+            engine.fonts().set_default_family(lf.family);
+            default_font_set = true;
+          }
         }
         engine.scene().set_window_theme(initial_theme);
-        wm.workspaces().configure_boards(session.cfg.boards);
-        auto shell_surface =
-            std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
+        engine.scene().shared_resources().set_uri_loader(
+            [&](std::string_view uri) -> std::optional<std::vector<std::uint8_t>> {
+              if (uri.starts_with("file://")) {
+                if (auto bytes = wallpaper_backend->load_bytes(uri);
+                    bytes && !bytes->empty()) {
+                  return bytes;
+                }
+                const auto p = resolve_project_path(uri.substr(7));
+                auto bytes = read_file_bytes(p);
+                if (!bytes.empty()) {
+                  return bytes;
+                }
+                return std::nullopt;
+              }
+              return apps::resolve_app_uri(uri, app_registry, *app_resources);
+            });
+        wm.workspaces().configure_boards(session.config().boards);
+        wm.set_grouping_policy(wm::make_window_grouping_policy(
+            session.config().window_grouping_policy));
+        datatype_registry.register_subtypes_into(engine.scene().types());
+        engine.scene().actions().register_actions(
+            /*owner_client_id=*/0,
+            {
+                objects::ObjectAction{
+                    "sys.open", "Open", {}, {},
+                    {"giraffa/fs.file", "giraffa/fs.dir",
+                     "giraffa/project.snapshot", "text/*", "application/*"},
+                    false, 0},
+                objects::ObjectAction{
+                    "sys.pin-dock", "Pin to Dock", {}, {},
+                    {"giraffa/app", "giraffa/widget", "giraffa/fs.file",
+                     "giraffa/fs.dir", "text/*", "image/*"},
+                    false, 0},
+                objects::ObjectAction{
+                    "sys.set-wallpaper", "Set as Wallpaper", {}, {},
+                    {"image/*"}, false, 0},
+                objects::ObjectAction{
+                    "sys.open-parent", "Open Containing Folder", {}, {},
+                    {"giraffa/fs.dir"}, false, 0},
+            },
+            /*replace=*/true);
+        auto shell_surface = std::make_shared<raster::ShellSurfaceContent>(
+            engine.fonts(), &engine.scene().shared_resources());
         shell.attach(shell_surface);
         engine.register_native_surface(
             kDesktopSurfaceId,
-            raster::RectF{0.0f, 0.0f, static_cast<float>(session.viewport_w),
-                          static_cast<float>(session.viewport_h)},
+            raster::RectF{0.0f, 0.0f,
+                          static_cast<float>(session.viewport_width()),
+                          static_cast<float>(session.viewport_height())},
             std::move(shell_surface), protocol::SurfaceRole::Desktop);
       });
   wm_thread.wait_idle();
 
-  // 5) POSIX AF_UNIX IPC server + live ┐-panel & Powerbox routing
+  // 5) Session orchestration & POSIX AF_UNIX IPC server
   std::atomic<bool> stop_ipc{false};
   std::mutex state_mutex;
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientSession>> clients;
   std::unordered_map<raster::SurfaceId, std::uint64_t> surface_owner;
-  std::unordered_map<raster::SurfaceId, std::string> surface_titles;
   std::unordered_map<std::uint64_t, ipc::SharedMemoryRegion> drop_shms;
-  std::unordered_map<std::uint64_t, std::string> drop_targets;
+  struct PendingDropMeta {
+    std::string target_id;
+    std::string mime_type;
+    std::string suggested_name;
+  };
+  std::unordered_map<std::uint64_t, PendingDropMeta> drop_meta;
   std::uint64_t next_client_id = 1;
 
-  // `.giraffa-project` capture state: touched only on the WM thread.
   struct PendingProjectSave {
     std::string file_name;
     std::string full_path;
@@ -464,38 +725,35 @@ int main(int argc, char **argv) {
   wm::ProjectSnapshotCollector project_collector;
   std::optional<PendingProjectSave> project_save_target;
   std::uint64_t next_snapshot_id = 1;
-  // Finished saves handed back to the main loop: (ok, file_name).
   std::mutex save_results_mutex;
   std::vector<std::pair<bool, std::string>> save_results;
 
   auto refresh_shell_locked = [&]() {
-    session.running_windows.clear();
-    for (const auto &[sid, title] : surface_titles) {
-      session.running_windows.emplace_back(sid, title);
+    shell.publish(session.build_shell_model());
+    // Every state change funnels through here: keep Apps windows current.
+    if (auto ups = session.take_app_status_updates(); !ups.empty()) {
+      wm_thread.post_command([ups = std::move(ups)](raster::RasterEngine &eng,
+                                                    wm::WindowManager &wm) {
+        for (const auto &a : ups) {
+          (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
+        }
+      });
     }
-    push_session_shell(shell, session);
   };
 
-  // Reopens a `.giraffa-project` (call with state_mutex held):
-  // switch to its board, queue window restores, THEN start the apps, so a
-  // fast app cannot create its surface before the restore is queued.
   auto open_project_locked = [&](const std::filesystem::path &path) {
-    const auto snap = vfs::ProjectSnapshot::load_from_vfs(*host_vfs, path.string());
+    const auto snap =
+        vfs::ProjectSnapshot::load_from_vfs(*host_vfs, path.string());
     if (!snap) {
-      session.status_text = "Cannot open project: " + path.filename().string();
+      session.set_status("Cannot open project: " + path.filename().string());
       refresh_shell_locked();
       return;
     }
-    for (std::size_t i = 0; i < session.cfg.boards.size(); ++i) {
-      const auto &b = session.cfg.boards[i];
-      if (!b.locked && b.name == snap->project_name) {
-        session.active_board_index = i;
-        wm_thread.post_command(
-            [i](raster::RasterEngine &, wm::WindowManager &wm) {
-              wm.switch_workspace(static_cast<wm::WorkspaceId>(i));
-            });
-        break;
-      }
+    if (const auto ws = session.select_board_by_name(snap->project_name)) {
+      wm_thread.post_command(
+          [ws = *ws](raster::RasterEngine &, wm::WindowManager &wm) {
+            wm.switch_workspace(ws);
+          });
     }
     wm_thread.post_command(
         [snap = *snap](raster::RasterEngine &eng, wm::WindowManager &) {
@@ -512,17 +770,323 @@ int main(int argc, char **argv) {
         std::cerr << "[WM] Failed to launch " << rq.app_id << "\n";
       }
     }
-    session.status_text = "Opened " + snap->project_name + ": " +
-                          std::to_string(started) + " app(s)";
+    std::string status = "Opened " + snap->project_name + ": " +
+                         std::to_string(started) + " app(s)";
     if (!plan.unknown_apps.empty()) {
-      session.status_text += ", not installed:";
+      status += ", not installed:";
       for (const auto &id : plan.unknown_apps) {
-        session.status_text += " " + id;
+        status += " " + id;
       }
     }
-    std::cout << "[WM] " << session.status_text << "\n";
+    session.set_status(std::move(status));
+    std::cout << "[WM] " << session.status_text() << "\n";
     refresh_shell_locked();
   };
+
+  auto dispatch_actions_locked = [&](std::vector<wm::SessionAction> actions) {
+    if (actions.empty()) {
+      return;
+    }
+    std::vector<wm::SessionAction> wm_actions;
+    std::vector<wm::SessionActionSaveProject> saves;
+    std::vector<std::string> opens;
+    std::vector<wm::SessionActionLaunchApp> launches;
+    std::vector<wm::SessionActionOpenUri> open_uris;
+
+    for (auto &act : actions) {
+      if (auto *sv = std::get_if<wm::SessionActionSaveProject>(&act)) {
+        saves.push_back(std::move(*sv));
+      } else if (auto *op =
+                     std::get_if<wm::SessionActionOpenProjectFile>(&act)) {
+        opens.push_back(std::move(op->filename));
+      } else if (auto *la = std::get_if<wm::SessionActionLaunchApp>(&act)) {
+        launches.push_back(std::move(*la));
+      } else if (auto *ou = std::get_if<wm::SessionActionOpenUri>(&act)) {
+        open_uris.push_back(std::move(*ou));
+      } else {
+        wm_actions.push_back(std::move(act));
+      }
+    }
+
+    if (!wm_actions.empty()) {
+      wm_thread.post_command([wm_actions = std::move(wm_actions)](
+                                 raster::RasterEngine &eng,
+                                 wm::WindowManager &wm) {
+        for (const auto &a : wm_actions) {
+          (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
+        }
+      });
+    }
+
+    for (auto &sv : saves) {
+      const std::string fname = sv.board_id + ".giraffa-project";
+      const std::string full_path = (projects_dir / fname).string();
+      wm_thread.post_command([&, base = std::move(sv.base_snapshot), fname,
+                              full_path, ws_id = sv.workspace](
+                                 raster::RasterEngine &eng,
+                                 wm::WindowManager &wm) mutable {
+        if (project_collector.active()) {
+          return;
+        }
+        auto windows = wm::collect_board_windows(eng, wm, ws_id);
+        std::vector<raster::SurfaceId> ids;
+        ids.reserve(windows.size());
+        for (const auto &w : windows) {
+          ids.push_back(w.id);
+        }
+        const auto sid = next_snapshot_id++;
+        auto asked = eng.request_state_snapshots(sid, ids);
+        project_collector.begin(sid, std::move(base), std::move(windows),
+                                std::move(asked));
+        project_save_target = PendingProjectSave{fname, full_path};
+      });
+    }
+
+    for (const auto &fname : opens) {
+      open_project_locked(projects_dir / fname);
+    }
+
+    for (const auto &la : launches) {
+      if (auto rq = apps::plan_object_open(
+              "app://" + la.app_id, "", la.app_id, app_registry, socket_path)) {
+        for (const auto &extra : la.extra_args) {
+          rq->argv.push_back(extra);
+        }
+        for (const auto &kv : la.extra_env) {
+          rq->env.push_back(kv);
+        }
+        if (app_launcher && app_launcher->launch(*rq)) {
+          session.set_status("Started " + la.app_id);
+          continue;
+        }
+      }
+      session.set_status("Failed to launch " + la.app_id);
+      if (!la.pick_token.empty()) { // the asking app gets a cancel, not silence
+        auto cancel = session.complete_file_pick(la.pick_token, "");
+        if (!cancel.empty()) {
+          wm_thread.post_command([cancel = std::move(cancel)](raster::RasterEngine &eng,
+                                                              wm::WindowManager &wm) {
+            for (const auto &a : cancel) {
+              (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
+            }
+          });
+        }
+      }
+    }
+
+    for (const auto &ou : open_uris) {
+      std::string_view raw = ou.uri;
+      if (raw.starts_with("file://")) {
+        raw.remove_prefix(7);
+      }
+      const std::filesystem::path p(raw);
+      if (p.extension() == ".giraffa-project") {
+        open_project_locked(resolve_project_path(raw));
+        continue;
+      }
+      if (ou.is_dir || host_vfs->is_directory(raw)) {
+        if (auto rq = apps::plan_object_open("app://giraffa-filer", "",
+                                             "giraffa-filer", app_registry,
+                                             socket_path)) {
+          rq->argv.push_back("--root");
+          rq->argv.push_back(std::string(raw));
+          if (app_launcher && app_launcher->launch(*rq)) {
+            session.set_status("Opened folder " + p.filename().string());
+          }
+        }
+      } else {
+        const std::string mime =
+            ou.mime_type.empty()
+                ? vfs::infer_mime_type(p.filename().string(),
+                                       vfs::EntryKind::File)
+                : ou.mime_type;
+        if (auto rq = apps::plan_object_open(ou.uri, mime, "", app_registry,
+                                             socket_path)) {
+          if (app_launcher && app_launcher->launch(*rq)) {
+            session.set_status("Opened " + p.filename().string());
+          } else {
+            session.set_status("Failed to launch " + rq->app_id);
+          }
+        } else {
+          session.set_status("No app for " + p.filename().string());
+        }
+      }
+    }
+  };
+
+  // One-time capability for a Powerbox pick: 128 random bits, hex.
+  auto make_pick_token = []() {
+    std::random_device rd;
+    std::string out;
+    for (int i = 0; i < 4; ++i) {
+      char buf[9];
+      std::snprintf(buf, sizeof(buf), "%08x", static_cast<unsigned>(rd()));
+      out += buf;
+    }
+    return out;
+  };
+
+  auto drain_shell_hooks_locked = [&]() {
+    bool dirty = false;
+    const auto hooks = wm_thread.drain_shell_events();
+    for (const auto &ev : hooks) {
+      dispatch_actions_locked(session.handle_shell_hook(ev));
+      dirty = true;
+    }
+    // Powerbox: apps ask for a file, Filer (pick mode) answers with the token.
+    for (auto &pm : wm_thread.drain_file_pick_messages()) {
+      if (pm.client != 0 && !clients.contains(pm.client)) continue;
+      if (pm.complete) {
+        dispatch_actions_locked(session.complete_file_pick(pm.token, std::move(pm.uri)));
+      } else {
+        dispatch_actions_locked(session.begin_file_pick(pm.client, pm.request_id,
+                                                        std::move(pm.title),
+                                                        std::move(pm.accept), pm.folder,
+                                                        make_pick_token()));
+      }
+      dirty = true;
+    }
+    for (const auto &up : wm_thread.drain_shell_item_updates()) {
+      // Ignore late updates from a connection that is already gone.
+      if (up.client != 0 && !clients.contains(up.client)) continue;
+      if (!session.apply_shell_item(up) && !up.remove) {
+        std::cerr << "[WM] Client #" << up.client << ": shell item '" << up.item_id
+                  << "' refused (limit " << wm::SessionManager::kMaxShellItemsPerClient
+                  << " per app)\n";
+      }
+      dirty = true;
+    }
+    const auto opens = wm_thread.drain_object_open_requests();
+    for (const auto &req : opens) {
+      std::string_view uri = req.target_uri;
+      if (uri.starts_with("wallpaper://")) {
+        uri.remove_prefix(12);
+        if (const auto wp = wallpaper_backend->resolve(uri)) {
+          wallpaper_by_hand_locked();
+          session.set_wallpaper(wp->uri, /*current_workspace_only=*/true);
+          session.add_available_wallpaper(wp->uri);
+          save_wallpapers();
+        } else {
+          session.set_status("Unsupported wallpaper image");
+        }
+        dirty = true;
+        continue;
+      }
+      if (uri == "shell://settings/reload") {
+        config::SessionConfig next;
+        if (config::SessionConfig::load_layered(resolved_cfg_path.string(),
+                                                shell_overrides, next)) {
+          dispatch_actions_locked(session.apply_settings(next));
+          (void)wallpaper_ctl.configure(wm::wallpaper_source_from(next), wallpaper_seed());
+          wm_thread.post_command(
+              [policy = next.window_grouping_policy](raster::RasterEngine &,
+                                                     wm::WindowManager &wm) {
+                wm.set_grouping_policy(wm::make_window_grouping_policy(policy));
+              });
+        }
+        dirty = true;
+        continue;
+      }
+      if (auto shell_acts = session.handle_shell_uri(uri)) {
+        dispatch_actions_locked(std::move(*shell_acts));
+        dirty = true;
+        continue;
+      }
+      if (uri.starts_with("file://")) {
+        uri.remove_prefix(7);
+      }
+      const std::filesystem::path target_path(uri);
+      if (target_path.extension() == ".giraffa-project") {
+        open_project_locked(resolve_project_path(uri));
+        dirty = true;
+        continue;
+      }
+      if (const auto launch_rq = apps::plan_object_open(
+              req.target_uri, req.mime_type, req.preferred_app_id, app_registry,
+              socket_path)) {
+        if (app_launcher && app_launcher->launch(*launch_rq)) {
+          session.set_status("Opened " + target_path.filename().string() +
+                             " via " + launch_rq->app_id);
+        } else {
+          session.set_status("Failed to launch " + launch_rq->app_id);
+        }
+        dirty = true;
+      } else {
+        session.set_status("No trusted app for " +
+                           target_path.filename().string());
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      refresh_shell_locked();
+    }
+  };
+
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+  // Wayland thread: libwayland-server lives here only. Its events become
+  // scene changes on the WM thread and session updates under state_mutex.
+  std::thread wl_thread;
+  if (wl_frontend) {
+    wl_thread = std::thread([&]() {
+      while (!stop_ipc.load(std::memory_order_relaxed)) {
+        wl_frontend->dispatch(16);
+        auto evs = wl_frontend->take_events();
+        if (evs.empty()) {
+          continue;
+        }
+        struct SessionNote {
+          int kind = 0; // 0 created, 1 retitled, 2 destroyed
+          raster::SurfaceId id = 0;
+          std::string title;
+          std::string app_id;
+        };
+        std::vector<SessionNote> notes;
+        for (const auto &ev : evs) {
+          if (const auto *m = std::get_if<wayland::ToplevelMapped>(&ev)) {
+            notes.push_back({0, m->id, m->title.empty() ? m->app_id : m->title,
+                             m->app_id});
+          } else if (const auto *t = std::get_if<wayland::ToplevelTitleChanged>(&ev)) {
+            notes.push_back({1, t->id, t->title, {}});
+          } else if (const auto *u = std::get_if<wayland::ToplevelUnmapped>(&ev)) {
+            notes.push_back({2, u->id, {}, {}});
+          }
+        }
+        // Scene first, so session actions posted below find the windows.
+        wm_thread.post_command([evs = std::move(evs), &wl_frontend, &wl_sync](
+                                   raster::RasterEngine &eng, wm::WindowManager &wm) {
+          for (const auto &ev : evs) {
+            if (const auto *u = std::get_if<wayland::ToplevelUnmapped>(&ev)) {
+              wm.unmanage_window(u->id);
+              wl_sync.forget(u->id);
+            }
+            // Popups (menus) are kept inside the workarea; they are not
+            // managed (no workspace / task bar / focus).
+            const auto out = wayland::apply_frontend_event(eng.scene(), ev, wm.workarea());
+            if (out.created) wm.manage_window(*out.created);
+            if (out.retitled) wm.refresh_group_tabs(*out.retitled);
+            if (out.reply) wl_frontend->post(*out.reply);
+          }
+        });
+        if (!notes.empty()) {
+          std::lock_guard lock(state_mutex);
+          for (const auto &n : notes) {
+            if (n.kind == 0) {
+              std::cout << "[WM] Wayland window \"" << n.title << "\" (" << n.app_id
+                        << ")\n";
+              dispatch_actions_locked(session.on_window_created(
+                  n.id, n.title.empty() ? "Wayland app" : n.title, n.app_id, false));
+            } else if (n.kind == 1) {
+              session.on_window_title_changed(n.id, n.title);
+            } else {
+              dispatch_actions_locked(session.on_window_destroyed(n.id));
+            }
+          }
+          refresh_shell_locked();
+        }
+      }
+    });
+  }
+#endif
 
   std::thread ipc_thread;
 #if defined(GIRAFFA_HAS_POSIX_IPC)
@@ -545,36 +1109,73 @@ int main(int argc, char **argv) {
         std::vector<std::uint64_t> disconnected;
         {
           std::lock_guard lock(state_mutex);
-          bool dock_dirty = false;
+          bool shell_dirty = false;
           for (auto &[cid, sess] : clients) {
             ipc::Packet pkt;
             while (true) {
               const auto st = sess->channel->recv(pkt, 0);
               if (st == ipc::TransportStatus::Ok) {
-                if (const auto *env =
-                        protocol::decode_client_envelope(pkt.payload)) {
-                  if (env->payload_type() == protocol::ClientMessage::Hello) {
-                    if (const auto *h = env->payload_as_Hello();
-                        h && h->client_name()) {
-                      sess->client_name = h->client_name()->str();
-                    }
-                  } else if (env->payload_type() ==
-                             protocol::ClientMessage::CreateSurface) {
-                    if (const auto *cs = env->payload_as_CreateSurface();
-                        cs && raster::client_of_surface(cs->surface_id()) ==
-                                  cid) {
-                      // Ids outside the client's range are rejected by
-                      // RasterEngine; never let them hijack surface_owner.
-                      surface_owner[cs->surface_id()] = cid;
-                      sess->surfaces.push_back(cs->surface_id());
-                      surface_titles[cs->surface_id()] =
-                          cs->title() ? cs->title()->str() : sess->client_name;
-                      dock_dirty = true;
+                  std::vector<wm::SessionAction> post_packet_actions;
+                  if (const auto *env =
+                          protocol::decode_client_envelope(pkt.payload)) {
+                    if (env->payload_type() == protocol::ClientMessage::Hello) {
+                      if (const auto *h = env->payload_as_Hello();
+                          h && h->client_name()) {
+                        sess->client_name = h->client_name()->str();
+                      }
+                    } else if (env->payload_type() ==
+                               protocol::ClientMessage::CreateSurface) {
+                      if (const auto *cs = env->payload_as_CreateSurface();
+                          cs && raster::client_of_surface(cs->surface_id()) ==
+                                    cid) {
+                        surface_owner[cs->surface_id()] = cid;
+                        sess->surfaces.push_back(cs->surface_id());
+                        const bool is_widget =
+                            (cs->role() == protocol::SurfaceRole::Widget);
+                        post_packet_actions = session.on_window_created(
+                            cs->surface_id(),
+                            cs->title() ? cs->title()->str()
+                                        : sess->client_name,
+                            cs->app_id() ? cs->app_id()->str() : std::string{},
+                            is_widget);
+                        if (cs->want_app_status()) {
+                          session.subscribe_app_status(cs->surface_id());
+                        }
+                        persist_recent_locked();
+                        shell_dirty = true;
+                      }
+                    } else if (env->payload_type() ==
+                               protocol::ClientMessage::SetSurfaceTitle) {
+                      if (const auto *st_msg = env->payload_as_SetSurfaceTitle();
+                          st_msg &&
+                          raster::client_of_surface(st_msg->surface_id()) ==
+                              cid &&
+                          st_msg->title()) {
+                        session.on_window_title_changed(st_msg->surface_id(),
+                                                        st_msg->title()->str());
+                        shell_dirty = true;
+                      }
+                    } else if (env->payload_type() ==
+                               protocol::ClientMessage::DestroySurface) {
+                      if (const auto *ds = env->payload_as_DestroySurface();
+                          ds && raster::client_of_surface(ds->surface_id()) ==
+                                    cid) {
+                        const auto sid = ds->surface_id();
+                        surface_owner.erase(sid);
+                        sess->surfaces.erase(
+                            std::remove(sess->surfaces.begin(),
+                                        sess->surfaces.end(), sid),
+                            sess->surfaces.end());
+                        post_packet_actions = session.on_window_destroyed(sid);
+                        shell_dirty = true;
+                      }
                     }
                   }
-                }
-                wm_thread.post_client_packet(std::move(pkt), cid);
-                continue;
+                  wm_thread.post_client_packet(std::move(pkt), cid);
+                  if (!post_packet_actions.empty()) {
+                    dispatch_actions_locked(std::move(post_packet_actions));
+                  }
+                  continue;
               }
               if (st == ipc::TransportStatus::Closed ||
                   st == ipc::TransportStatus::Error) {
@@ -583,25 +1184,35 @@ int main(int argc, char **argv) {
               break;
             }
           }
+
           for (const auto cid : disconnected) {
             if (auto it = clients.find(cid); it != clients.end()) {
               for (const auto sid : it->second->surfaces) {
                 surface_owner.erase(sid);
-                surface_titles.erase(sid);
-                dock_dirty = true;
+                dispatch_actions_locked(session.on_window_destroyed(sid));
+                shell_dirty = true;
                 wm_thread.post_command([sid](raster::RasterEngine &eng,
                                              wm::WindowManager &wm) {
                   wm.unmanage_window(sid);
                   eng.scene().destroy_window(sid);
                 });
               }
+              wm_thread.post_command([cid](raster::RasterEngine &eng,
+                                           wm::WindowManager &) {
+                eng.unregister_client_actions(cid);
+              });
+              session.remove_client_shell_items(cid);
+              session.forget_client_file_picks(cid);
+              shell_dirty = true;
               clients.erase(it);
               std::cout << "[WM] Client #" << cid << " disconnected\n";
             }
           }
-          if (dock_dirty) {
+
+          if (shell_dirty) {
             refresh_shell_locked();
           }
+          drain_shell_hooks_locked();
         }
 
         auto outgoing = wm_thread.drain_outgoing_packets();
@@ -611,229 +1222,239 @@ int main(int argc, char **argv) {
             if (rp.destination_surface == kDesktopSurfaceId) {
               if (const auto *env =
                       protocol::decode_server_envelope(rp.packet.payload)) {
-                // Interactive ┐-panel clicks!
                 if (env->payload_type() == protocol::ServerMessage::UiEvent) {
                   if (const auto *ui = env->payload_as_UiEvent();
                       ui && ui->kind() == protocol::UiEventKind::Click &&
                       ui->target_id()) {
                     const std::string tid = ui->target_id()->str();
-                    if (tid == "btn-toggle-rail") {
-                      session.rail_collapsed = !session.rail_collapsed;
-                      session.status_text =
-                          session.rail_collapsed
-                              ? "Widget rail collapsed to miniatures"
-                              : "Widget rail expanded";
-                      const auto wa = compute_workarea(session);
-                      std::vector<raster::SurfaceId> widget_ids;
-                      for (const auto &mw : session.morphed_widgets) {
-                        widget_ids.push_back(mw.first);
-                      }
-                      const auto widget_mode =
-                          session.rail_collapsed
-                              ? protocol::SurfacePresentationMode::Mini
-                              : protocol::SurfacePresentationMode::Widget;
-                      wm_thread.post_command(
-                          [wa, widget_ids, widget_mode](
-                              raster::RasterEngine &eng,
-                              wm::WindowManager &wm) {
-                            wm.set_workarea(wa);
-                            for (const auto id : widget_ids) {
-                              (void)eng.notify_presentation_mode(id,
-                                                                 widget_mode);
-                            }
-                          });
+                    const std::size_t pins_before = session.launchers().size();
+                    if (tid == "btn-cycle-wallpaper" &&
+                        wallpaper_ctl.mode() == wm::WallpaperMode::Carousel) {
+                      wallpaper_ctl.request_next(); // next carousel image
                       refresh_shell_locked();
-                    } else if (tid == "btn-cycle-theme" &&
-                               !session.available_themes.empty()) {
-                      auto it = std::find(session.available_themes.begin(),
-                                          session.available_themes.end(),
-                                          session.theme.tokens.name);
-                      std::size_t idx =
-                          (it == session.available_themes.end())
-                              ? 0
-                              : (static_cast<std::size_t>(
-                                     it - session.available_themes.begin()) +
-                                 1) %
-                                    session.available_themes.size();
-                      config::ThemePack next_pack;
-                      if (config::ThemePack::load(themes_dir.string(),
-                                                  session.available_themes[idx],
-                                                  next_pack)) {
-                        session.theme = std::move(next_pack);
-                        session.cfg.theme = session.theme.tokens.name;
-                        session.status_text =
-                            "Switched theme -> " + session.theme.tokens.name;
-                        const auto next_wt =
-                            raster::WindowTheme::from_theme_pack(
-                                session.theme,
-                                session.cfg.window_header_height);
-                        wm_thread.post_command(
-                            [next_wt](raster::RasterEngine &eng,
-                                      wm::WindowManager &) {
-                              eng.scene().set_window_theme(next_wt);
-                            });
-                        refresh_shell_locked();
-                      }
-                    } else if (tid == "btn-save-project" &&
-                               session.active_board_index <
-                                   session.cfg.boards.size()) {
-                      const auto &b =
-                          session.cfg.boards[session.active_board_index];
-                      if (!b.locked) {
-                        // Native State Snapshot API: ask native apps of the
-                        // active board for their state, finish asynchronously
-                        // (see pump_project_save in the main loop).
-                        vfs::ProjectSnapshot base;
-                        base.project_name = b.name;
-                        base.theme_name = session.theme.tokens.name;
-                        base.accent_color = b.accent_color;
-                        base.shelf_object_uris = session.shelf_items;
-                        const std::string fname = b.id + ".giraffa-project";
-                        const std::string full_path =
-                            (projects_dir / fname).string();
-                        const auto ws_id =
-                            static_cast<wm::WorkspaceId>(
-                                session.active_board_index);
-                        session.status_text = "Saving project " + b.name + "...";
-                        wm_thread.post_command(
-                            [&, base, fname, full_path, ws_id](
-                                raster::RasterEngine &eng,
-                                wm::WindowManager &wm) mutable {
-                              if (project_collector.active()) {
-                                return; // previous save still collecting
-                              }
-                              auto windows =
-                                  wm::collect_board_windows(eng, wm, ws_id);
-                              std::vector<raster::SurfaceId> ids;
-                              for (const auto &w : windows) {
-                                ids.push_back(w.id);
-                              }
-                              const auto sid = next_snapshot_id++;
-                              auto asked =
-                                  eng.request_state_snapshots(sid, ids);
-                              project_collector.begin(sid, std::move(base),
-                                                      std::move(windows),
-                                                      std::move(asked));
-                              project_save_target =
-                                  PendingProjectSave{fname, full_path};
-                            });
-                        refresh_shell_locked();
+                      continue;
+                    }
+                    if (tid == "btn-cycle-wallpaper") {
+                      wallpaper_by_hand_locked();
+                    }
+                    dispatch_actions_locked(session.handle_shell_click(tid));
+                    if (tid.starts_with("unpin-") &&
+                        session.launchers().size() != pins_before) {
+                      save_dock_pins(session.launchers());
+                    }
+                    if (tid == "btn-cycle-wallpaper") {
+                      save_wallpapers();
+                    }
+                    refresh_shell_locked();
+                  }
+                } else if (env->payload_type() ==
+                           protocol::ServerMessage::PresentationActionInvoked) {
+                  if (const auto *pa =
+                          env->payload_as_PresentationActionInvoked();
+                      pa && pa->action_id() && pa->object() &&
+                      pa->object()->object_uri()) {
+                    const std::string aid = pa->action_id()->str();
+                    const std::string uri = pa->object()->object_uri()->str();
+                    const std::string otype = pa->object()->object_type()
+                                                  ? pa->object()->object_type()->str()
+                                                  : std::string{};
+                    const std::string lbl = pa->object()->label()
+                                                ? pa->object()->label()->str()
+                                                : std::string{};
+                    if (aid == "sys.open" || aid == "sys.open-parent") {
+                      const bool is_dir =
+                          (otype == "giraffa/fs.dir") ||
+                          (aid == "sys.open-parent");
+                      dispatch_actions_locked(
+                          {wm::SessionActionOpenUri{uri, otype, is_dir}});
+                    } else if (aid == "sys.set-wallpaper") {
+                      if (const auto wp = wallpaper_backend->resolve(uri)) {
+                        wallpaper_by_hand_locked();
+                        session.set_wallpaper(wp->uri,
+                                              /*current_workspace_only=*/true);
+                        session.add_available_wallpaper(wp->uri);
+                        save_wallpapers();
                       } else {
-                        session.status_text =
-                            "Locked OS boards cannot be exported as projects";
-                        refresh_shell_locked();
+                        session.set_status("Unsupported wallpaper image");
                       }
-                    } else if (tid == "btn-merged-unmax" &&
-                               session.maximized_surface != 0) {
-                      const auto sid = session.maximized_surface;
-                      session.maximized_surface = 0;
-                      if (session.cfg.auto_collapse_widgets_on_max) {
-                        session.rail_collapsed =
-                            session.rail_collapsed_before_max;
-                      }
-                      const auto wa = compute_workarea(session);
-                      wm_thread.post_command(
-                          [sid, wa](raster::RasterEngine &eng,
-                                    wm::WindowManager &wm) {
-                            wm.set_workarea(wa);
-                            if (auto *w = eng.scene().find_window(sid)) {
-                              eng.scene().set_window_maximized(sid, false);
-                              eng.scene().set_window_decoration(
-                                  sid, protocol::DecorationMode::Themed);
-                              eng.scene().set_window_geometry(
-                                  sid, raster::RectF{80.0f, 60.0f, 560.0f,
-                                                     420.0f});
-                            }
-                          });
-                      session.status_text = "Restored floating window";
-                      refresh_shell_locked();
-                    } else if (tid == "btn-merged-close" &&
-                               session.maximized_surface != 0) {
-                      const auto sid = session.maximized_surface;
-                      session.maximized_surface = 0;
-                      if (session.cfg.auto_collapse_widgets_on_max) {
-                        session.rail_collapsed =
-                            session.rail_collapsed_before_max;
-                      }
-                      const auto wa = compute_workarea(session);
-                      wm_thread.post_command(
-                          [sid, wa](raster::RasterEngine &,
-                                    wm::WindowManager &wm) {
-                            wm.set_workarea(wa);
-                            wm.request_close_window(sid);
-                          });
-                      refresh_shell_locked();
-                    } else if (tid.starts_with("popout-")) {
-                      const auto sid = static_cast<raster::SurfaceId>(
-                          std::stoull(tid.substr(7)));
-                      session.morphed_widgets.erase(
-                          std::remove_if(session.morphed_widgets.begin(),
-                                         session.morphed_widgets.end(),
-                                         [sid](const auto &p) {
-                                           return p.first == sid;
-                                         }),
-                          session.morphed_widgets.end());
-                      wm_thread.post_command(
-                          [sid](raster::RasterEngine &eng,
-                                wm::WindowManager &) {
-                            if (auto *w = eng.scene().find_window(sid)) {
-                              w->visible = true;
-                              w->interactive = true;
-                              eng.scene().raise_window(sid);
-                              eng.scene().set_window_focused(sid);
-                            }
-                            (void)eng.notify_presentation_mode(
-                                sid,
-                                protocol::SurfacePresentationMode::Window);
-                          });
-                      session.status_text = "Popped widget back to window";
-                      refresh_shell_locked();
-                    } else if (tid.starts_with("shelf-item-")) {
-                      const auto idx = static_cast<std::size_t>(
-                          std::strtoull(tid.c_str() + 11, nullptr, 10));
-                      if (idx < session.shelf_items.size()) {
-                        const std::string item = session.shelf_items[idx];
-                        // Only project files, and only from projects_dir.
-                        const auto name =
-                            std::filesystem::path(item).filename();
-                        if (name.extension() == ".giraffa-project") {
-                          open_project_locked(projects_dir / name);
-                        } else {
-                          session.status_text = "Shelf: " + item;
-                          refresh_shell_locked();
+                    } else if (aid == "sys.pin-dock") {
+                      bool changed = false;
+                      if (uri.starts_with("app://")) {
+                        const std::string app_id = uri.substr(6);
+                        std::string name = lbl;
+                        if (name.empty()) {
+                          if (const auto *m = app_registry.find(app_id)) {
+                            name = m->name;
+                          } else {
+                            name = app_id;
+                          }
                         }
+                        changed = session.pin_launcher(
+                            raster::ShellAppLauncher{app_id, name});
+                      } else if (uri.starts_with("file://")) {
+                        const std::string fpath = uri.substr(7);
+                        const bool is_dir = (otype == "giraffa/fs.dir") ||
+                                            host_vfs->is_directory(fpath);
+                        raster::ShellAppLauncher pin;
+                        pin.app_id = is_dir ? "giraffa-filer" : "";
+                        pin.name = lbl.empty()
+                                       ? std::filesystem::path(fpath).filename().string()
+                                       : lbl;
+                        pin.uri = uri;
+                        pin.is_dir = is_dir;
+                        changed = session.pin_launcher(std::move(pin));
                       }
-                    } else if (tid.starts_with("board-")) {
-                      const std::string key = tid.substr(6);
-                      for (std::size_t i = 0; i < session.cfg.boards.size();
-                           ++i) {
-                        if (session.cfg.boards[i].id == key) {
-                          session.active_board_index = i;
-                          session.status_text =
-                              "Board: " + session.cfg.boards[i].name;
-                          wm_thread.post_command(
-                              [i](raster::RasterEngine &,
-                                  wm::WindowManager &wm) {
-                                wm.switch_workspace(
-                                    static_cast<wm::WorkspaceId>(i));
-                              });
-                          refresh_shell_locked();
-                          break;
-                        }
+                      if (changed) {
+                        save_dock_pins(session.launchers());
                       }
                     }
+                    refresh_shell_locked();
                   }
                 } else if (env->payload_type() ==
                            protocol::ServerMessage::PresentationDropped) {
                   if (const auto *pd = env->payload_as_PresentationDropped()) {
+                    const std::string tgt_id =
+                        pd->target_element_id()
+                            ? pd->target_element_id()->str()
+                            : "shelf-drop";
+                    const std::string obj_type =
+                        (pd->object() && pd->object()->object_type())
+                            ? pd->object()->object_type()->str()
+                            : std::string{};
+                    const std::string dropped_uri =
+                        (pd->object() && pd->object()->object_uri())
+                            ? pd->object()->object_uri()->str()
+                            : std::string{};
+                    const std::string dropped_label =
+                        (pd->object() && pd->object()->label())
+                            ? pd->object()->label()->str()
+                            : std::string{};
+                    const float drop_x =
+                        pd->local_pos() ? pd->local_pos()->x() : 0.0f;
+                    const float drop_y =
+                        pd->local_pos() ? pd->local_pos()->y() : 0.0f;
+
+                    auto parse_surface_ref =
+                        [](std::string_view uri) -> std::optional<raster::SurfaceId> {
+                      constexpr std::string_view kPrefix = "widget-surface://";
+                      if (!uri.starts_with(kPrefix)) return std::nullopt;
+                      uri.remove_prefix(kPrefix.size());
+                      if (uri.empty()) return std::nullopt;
+                      raster::SurfaceId val = 0;
+                      for (char c : uri) {
+                        if (c < '0' || c > '9') return std::nullopt;
+                        val = val * 10 + static_cast<raster::SurfaceId>(c - '0');
+                      }
+                      return val;
+                    };
+
+                    if (tgt_id == "dock-drop" && !dropped_uri.empty()) {
+                      const std::size_t insert_idx =
+                          session.compute_dock_insert_index(drop_x);
+                      bool changed = false;
+                      if (obj_type == "giraffa/dock-pin") {
+                        if (const auto from =
+                                session.find_launcher_by_ref(dropped_uri)) {
+                          changed = session.move_launcher(*from, insert_idx);
+                        }
+                      } else if ((obj_type == "giraffa/app" ||
+                                  obj_type == "giraffa/widget") &&
+                                 dropped_uri.starts_with("app://")) {
+                        const std::string app_id = dropped_uri.substr(6);
+                        std::string name = dropped_label;
+                        if (name.empty()) {
+                          if (const auto *m = app_registry.find(app_id)) {
+                            name = m->name;
+                          } else {
+                            name = app_id;
+                          }
+                        }
+                        changed = session.pin_launcher(
+                            raster::ShellAppLauncher{app_id, name}, insert_idx);
+                      } else if (dropped_uri.starts_with("file://")) {
+                        const std::string fpath = dropped_uri.substr(7);
+                        const bool is_dir = (obj_type == "giraffa/fs.dir") ||
+                                            host_vfs->is_directory(fpath);
+                        std::string name = dropped_label;
+                        if (name.empty()) {
+                          name = std::filesystem::path(fpath).filename().string();
+                        }
+                        raster::ShellAppLauncher pin;
+                        pin.app_id = is_dir ? "giraffa-filer" : "";
+                        pin.name = name;
+                        pin.uri = dropped_uri;
+                        pin.is_dir = is_dir;
+                        changed = session.pin_launcher(std::move(pin), insert_idx);
+                      }
+                      if (changed) {
+                        save_dock_pins(session.launchers());
+                      }
+                      refresh_shell_locked();
+                      continue;
+                    }
+
+                    if (tgt_id == "rail-drop" && !dropped_uri.empty()) {
+                      if (obj_type == "giraffa/rail-widget") {
+                        if (const auto sid = parse_surface_ref(dropped_uri)) {
+                          const auto idx = session.compute_rail_insert_index(drop_y);
+                          dispatch_actions_locked(
+                              session.reorder_morphed_widget(*sid, idx));
+                          refresh_shell_locked();
+                        }
+                      } else if ((obj_type == "giraffa/widget" ||
+                                  obj_type == "giraffa/app") &&
+                                 dropped_uri.starts_with("app://")) {
+                        const std::string app_id = dropped_uri.substr(6);
+                        dispatch_actions_locked(
+                            session.handle_shell_click("add-widget-" + app_id));
+                        refresh_shell_locked();
+                      }
+                      continue;
+                    }
+
+                    if (tgt_id == "stage-wallpaper" && !dropped_uri.empty()) {
+                      if (obj_type == "giraffa/dock-pin") {
+                        if (session.unpin_launcher_by_ref(dropped_uri)) {
+                          save_dock_pins(session.launchers());
+                        }
+                        refresh_shell_locked();
+                        continue;
+                      }
+                      if (obj_type == "giraffa/rail-widget") {
+                        if (const auto sid = parse_surface_ref(dropped_uri)) {
+                          dispatch_actions_locked(
+                              session.pin_widget_at(*sid, drop_x, drop_y));
+                          refresh_shell_locked();
+                        }
+                        continue;
+                      }
+                      if (const auto wp = wallpaper_backend->resolve(dropped_uri)) {
+                        wallpaper_by_hand_locked();
+                        session.set_wallpaper(wp->uri,
+                                              /*current_workspace_only=*/true);
+                        session.add_available_wallpaper(wp->uri);
+                        save_wallpapers();
+                        refresh_shell_locked();
+                      }
+                      continue;
+                    }
                     auto region = shm_alloc->allocate(65536, "giraffa-drop");
                     if (region.valid()) {
-                      const std::string tgt_id =
-                          pd->target_element_id()
-                              ? pd->target_element_id()->str()
-                              : "shelf-drop";
+                      std::string neg_mime = "text/plain";
+                      std::string suggested_name;
+                      if (pd->object()) {
+                        if (pd->object()->label()) {
+                          suggested_name = pd->object()->label()->str();
+                        }
+                        if (pd->object()->offered_types() &&
+                            pd->object()->offered_types()->size() > 0 &&
+                            pd->object()->offered_types()->Get(0) != nullptr) {
+                          neg_mime =
+                              pd->object()->offered_types()->Get(0)->str();
+                        }
+                      }
                       flatbuffers::FlatBufferBuilder b(256);
-                      const auto neg = b.CreateString("text/markdown");
+                      const auto neg = b.CreateString(neg_mime);
                       const auto tgt =
                           b.CreateString("giraffa://session/" + tgt_id);
                       const auto acc = protocol::CreateAcceptTransfer(
@@ -846,7 +1467,8 @@ int main(int argc, char **argv) {
                       acc_pkt.payload = protocol::extract_bytes(b);
                       acc_pkt.handles.push_back(region.duplicate_handle());
                       drop_shms[pd->transfer_id()] = std::move(region);
-                      drop_targets[pd->transfer_id()] = tgt_id;
+                      drop_meta[pd->transfer_id()] =
+                          PendingDropMeta{tgt_id, neg_mime, suggested_name};
                       wm_thread.post_client_packet(std::move(acc_pkt));
                     }
                   }
@@ -855,17 +1477,46 @@ int main(int argc, char **argv) {
                   if (const auto *tf = env->payload_as_TransferFinished()) {
                     if (auto it = drop_shms.find(tf->transfer_id());
                         it != drop_shms.end()) {
-                      const std::string tgt = drop_targets[tf->transfer_id()];
-                      const std::string label =
-                          (tgt == "transformer-drop")
-                              ? ("exported_" + std::to_string(tf->transfer_id()) +
-                                 ".pdf")
-                              : ("object_" + std::to_string(tf->transfer_id()) +
-                                 ".md");
-                      session.shelf_items.push_back(label);
-                      session.status_text = "Flow received: " + label;
+                      const auto meta = drop_meta[tf->transfer_id()];
+                      // Extract NUL-terminated or raw payload from SHM
+                      const auto *raw = it->second.data();
+                      std::size_t len = 0;
+                      while (len < it->second.size() && raw[len] != '\0') {
+                        ++len;
+                      }
+                      objects::FlowPayload payload;
+                      payload.mime_type = meta.mime_type;
+                      payload.suggested_name = meta.suggested_name;
+                      payload.bytes.assign(raw, raw + len);
+
+                      if (meta.target_id == "transformer-drop") {
+                        if (auto res = flow_transformers.transform(payload)) {
+                          const auto out_path =
+                              (flow_exports_dir / res->output_filename).string();
+                          (void)host_vfs->write_bytes(out_path,
+                                                      res->output_bytes);
+                          session.on_flow_item_received(res->output_filename,
+                                                        res->summary);
+                        } else {
+                          session.on_flow_transfer_finished(tf->transfer_id(),
+                                                            meta.target_id);
+                        }
+                      } else {
+                        const std::string fname =
+                            meta.suggested_name.empty()
+                                ? ("object_" +
+                                   std::to_string(tf->transfer_id()) + ".txt")
+                                : meta.suggested_name;
+                        const auto out_path =
+                            (flow_exports_dir / fname).string();
+                        if (!payload.bytes.empty()) {
+                          (void)host_vfs->write_bytes(out_path, payload.bytes);
+                        }
+                        session.on_flow_item_received(fname,
+                                                      "Shelf saved: " + fname);
+                      }
                       drop_shms.erase(it);
-                      drop_targets.erase(tf->transfer_id());
+                      drop_meta.erase(tf->transfer_id());
                       refresh_shell_locked();
                     }
                   }
@@ -875,7 +1526,6 @@ int main(int argc, char **argv) {
             }
 
             if (rp.destination_client != 0) {
-              // Direct reply (Welcome / ErrorEvent / Pong) to one connection.
               if (auto cit = clients.find(rp.destination_client);
                   cit != clients.end()) {
                 (void)cit->second->channel->send(std::move(rp.packet));
@@ -889,94 +1539,10 @@ int main(int argc, char **argv) {
                 }
               }
             } else {
-              // Check internal WM shell hooks (maximize merge & morph-to-widget)
-              bool consumed_by_shell = false;
-              if (const auto *env =
-                      protocol::decode_server_envelope(rp.packet.payload);
-                  env && env->payload_type() == protocol::ServerMessage::UiEvent) {
-                if (const auto *ui = env->payload_as_UiEvent();
-                    ui && ui->target_id()) {
-                  const std::string tid = ui->target_id()->str();
-                  if (tid.starts_with("wm-maximize:")) {
-                    consumed_by_shell = true;
-                    const auto sid = static_cast<raster::SurfaceId>(
-                        std::stoull(tid.substr(12)));
-                    if (session.maximized_surface == sid) {
-                      session.maximized_surface = 0;
-                      if (session.cfg.auto_collapse_widgets_on_max) {
-                        session.rail_collapsed =
-                            session.rail_collapsed_before_max;
-                      }
-                      const auto wa = compute_workarea(session);
-                      wm_thread.post_command(
-                          [sid, wa](raster::RasterEngine &eng,
-                                    wm::WindowManager &wm) {
-                            wm.set_workarea(wa);
-                            eng.scene().set_window_decoration(
-                                sid, protocol::DecorationMode::Themed);
-                          });
-                    } else {
-                      if (session.maximized_surface == 0 &&
-                          session.cfg.auto_collapse_widgets_on_max) {
-                        session.rail_collapsed_before_max =
-                            session.rail_collapsed;
-                        session.rail_collapsed = true;
-                      }
-                      session.maximized_surface = sid;
-                      const auto wa = compute_workarea(session);
-                      const bool merge_hdr = session.cfg.merge_maximized_header;
-                      wm_thread.post_command(
-                          [sid, wa, merge_hdr](raster::RasterEngine &eng,
-                                               wm::WindowManager &wm) {
-                            wm.set_workarea(wa);
-                            if (merge_hdr) {
-                              eng.scene().set_window_decoration(
-                                  sid, protocol::DecorationMode::Custom);
-                            }
-                            eng.scene().set_window_geometry(sid, wa);
-                          });
-                    }
-                    refresh_shell_locked();
-                  } else if (tid.starts_with("wm-morph:")) {
-                    consumed_by_shell = true;
-                    const auto sid = static_cast<raster::SurfaceId>(
-                        std::stoull(tid.substr(9)));
-                    const std::string title =
-                        surface_titles.contains(sid)
-                            ? surface_titles[sid]
-                            : ("Surface #" + std::to_string(sid));
-                    bool exists = false;
-                    for (const auto &mw : session.morphed_widgets) {
-                      if (mw.first == sid) {
-                        exists = true;
-                        break;
-                      }
-                    }
-                    if (!exists) {
-                      session.morphed_widgets.emplace_back(sid, title);
-                    }
-                    session.rail_collapsed = false;
-                    wm_thread.post_command(
-                        [sid](raster::RasterEngine &eng, wm::WindowManager &) {
-                          if (auto *w = eng.scene().find_window(sid)) {
-                            w->visible = false;
-                            w->interactive = false;
-                          }
-                          (void)eng.notify_presentation_mode(
-                              sid, protocol::SurfacePresentationMode::Widget);
-                        });
-                    session.status_text =
-                        "Morphed " + title + " into live ┐-panel widget";
-                    refresh_shell_locked();
-                  }
-                }
-              }
-              if (!consumed_by_shell) {
-                for (auto &[cid, sess] : clients) {
-                  ipc::Packet copy;
-                  copy.payload = rp.packet.payload;
-                  (void)sess->channel->send(std::move(copy));
-                }
+              for (auto &[cid, sess] : clients) {
+                ipc::Packet copy;
+                copy.payload = rp.packet.payload;
+                (void)sess->channel->send(std::move(copy));
               }
             }
           }
@@ -991,9 +1557,9 @@ int main(int argc, char **argv) {
     open_project_locked(resolve_project_path(open_project_path));
   }
 
-  // 6) Main Presentation Loop (zero demo pixel stream!)
-  input::InputQueue host_input(static_cast<float>(session.viewport_w),
-                               static_cast<float>(session.viewport_h));
+  // 6) Main Presentation Loop
+  input::InputQueue host_input(static_cast<float>(session.viewport_width()),
+                               static_cast<float>(session.viewport_height()));
   auto last_time = std::chrono::steady_clock::now();
   int frames = 0;
 
@@ -1011,25 +1577,34 @@ int main(int argc, char **argv) {
 
     if (display_backend) {
       display_backend->poll_events(host_input);
-      // Dynamically track host Wayland window resize!
       const std::uint32_t bw = display_backend->width();
       const std::uint32_t bh = display_backend->height();
       if (bw > 0 && bh > 0 &&
-          (bw != session.viewport_w || bh != session.viewport_h)) {
+          (bw != session.viewport_width() || bh != session.viewport_height())) {
         std::lock_guard lock(state_mutex);
-        session.viewport_w = bw;
-        session.viewport_h = bh;
-        host_input.set_screen_bounds(static_cast<float>(bw),
-                                     static_cast<float>(bh));
-        const auto wa = compute_workarea(session);
-        wm_thread.post_command(
-            [bw, bh, wa](raster::RasterEngine &eng, wm::WindowManager &wm) {
-              wm.set_workarea(wa);
-              eng.scene().set_window_geometry(
-                  kDesktopSurfaceId,
-                  raster::RectF{0.0f, 0.0f, static_cast<float>(bw),
-                                static_cast<float>(bh)});
-            });
+        auto actions = session.set_viewport(bw, bh);
+        if (!actions.empty()) {
+          host_input.set_screen_bounds(static_cast<float>(bw),
+                                       static_cast<float>(bh));
+          wm_thread.set_screen_bounds(static_cast<float>(bw),
+                                      static_cast<float>(bh));
+          dispatch_actions_locked(std::move(actions));
+          refresh_shell_locked();
+        }
+      }
+    }
+    if (auto wp = wallpaper_ctl.tick(now)) {
+      std::lock_guard lock(state_mutex);
+      session.set_board_wallpaper("", *wp);
+      session.add_available_wallpaper(*wp);
+      refresh_shell_locked();
+    }
+    if (wallpaper_ctl.status() != wallpaper_status) {
+      wallpaper_status = wallpaper_ctl.status();
+      if (!wallpaper_status.empty()) {
+        std::cout << "[WM] " << wallpaper_status << "\n";
+        std::lock_guard lock(state_mutex);
+        session.set_status(wallpaper_status);
         refresh_shell_locked();
       }
     }
@@ -1037,12 +1612,26 @@ int main(int argc, char **argv) {
       host_input.ingest(libinput_src);
     }
     for (auto &ev : host_input.drain()) {
-      wm_thread.post_input(std::move(ev));
+      bool consumed = false;
+      {
+        std::lock_guard lock(state_mutex);
+        if (session.is_renaming_workspace()) {
+          std::vector<wm::SessionAction> rename_actions;
+          if (session.handle_rename_input(ev, rename_actions)) {
+            if (!rename_actions.empty()) {
+              dispatch_actions_locked(std::move(rename_actions));
+            }
+            refresh_shell_locked();
+            consumed = true;
+          }
+        }
+      }
+      if (!consumed) {
+        wm_thread.post_input(std::move(ev));
+      }
     }
 
     const float tick_dt = std::max(1.0f / 240.0f, std::min(dt, 0.05f));
-    // pump_project_save: feed snapshot replies to the collector, write the
-    // `.giraffa-project` once every native app answered or on timeout.
     wm_thread.post_command(
         [&, tick_dt](raster::RasterEngine &eng, wm::WindowManager &) {
           auto replies = eng.take_submitted_snapshots();
@@ -1080,16 +1669,7 @@ int main(int argc, char **argv) {
       if (!done.empty()) {
         std::lock_guard lock(state_mutex);
         for (const auto &[ok, fname] : done) {
-          if (ok) {
-            if (std::find(session.shelf_items.begin(),
-                          session.shelf_items.end(),
-                          fname) == session.shelf_items.end()) {
-              session.shelf_items.push_back(fname);
-            }
-            session.status_text = "Saved snapshot: " + fname;
-          } else {
-            session.status_text = "Failed to save " + fname;
-          }
+          session.on_project_save_finished(ok, fname);
         }
         refresh_shell_locked();
       }
@@ -1105,7 +1685,8 @@ int main(int argc, char **argv) {
     ++frames;
     {
       std::lock_guard lock(state_mutex);
-      session.frame_counter = static_cast<std::uint64_t>(frames);
+      session.set_frame_counter(static_cast<std::uint64_t>(frames));
+      drain_shell_hooks_locked();
     }
     if (headless) {
       std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -1116,6 +1697,11 @@ int main(int argc, char **argv) {
   if (ipc_thread.joinable()) {
     ipc_thread.join();
   }
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+  if (wl_thread.joinable()) {
+    wl_thread.join();
+  }
+#endif
 #if defined(GIRAFFA_HAS_POSIX_IPC)
   if (ipc_server) {
     ipc_server->close();

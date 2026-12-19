@@ -72,6 +72,13 @@ struct RadialGradient {
   std::vector<GradientStop> stops;
 };
 
+enum class Corner : std::uint8_t {
+  TopLeft = 0,
+  TopRight,
+  BottomRight,
+  BottomLeft,
+};
+
 enum class BorderStyle : std::uint8_t {
   None = 0,
   Solid,
@@ -152,6 +159,30 @@ public:
   virtual void fill_radial_gradient(RectF rect, Radii radius,
                                     const RadialGradient &gradient) = 0;
   virtual void draw_borders(RectF rect, const Borders &borders) = 0;
+  /// Draws a uniform-width rounded border stroked with a linear gradient
+  /// (e.g. directional top-lit rim light). Default falls back to solid border.
+  virtual void draw_gradient_border(RectF rect, Radii radius, float width,
+                                    const LinearGradient &gradient) {
+    if (width <= 0.0f || gradient.stops.empty()) {
+      return;
+    }
+    Borders b;
+    const BorderEdge edge{width, BorderStyle::Solid, gradient.stops.front().color};
+    b.top = edge;
+    b.right = edge;
+    b.bottom = edge;
+    b.left = edge;
+    b.radius = radius;
+    draw_borders(rect, b);
+  }
+  /// Fills the outer concave fillet outside a rounded corner inside `corner_box`.
+  /// Used to cleanly mask underlying surfaces behind an inverted panel corner.
+  virtual void fill_inverted_corner(RectF corner_box, Corner corner,
+                                    Color color) {
+    (void)corner_box;
+    (void)corner;
+    (void)color;
+  }
   virtual void draw_box_shadow(const BoxShadow &shadow) = 0;
 
   virtual void draw_text(const TextDrawParams &params) = 0;

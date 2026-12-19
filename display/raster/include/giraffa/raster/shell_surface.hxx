@@ -2,6 +2,7 @@
 
 #include <giraffa/config/session_config.hxx>
 #include <giraffa/raster/font_engine.hxx>
+#include <giraffa/raster/resource_store.hxx>
 #include <giraffa/raster/surface_content.hxx>
 
 #include <cstdint>
@@ -17,9 +18,11 @@ namespace giraffa::raster {
 struct ShellStyle {
   Color shell_bg, canvas_bg, card_bg, surface_low_bg;
   Color fg, muted_fg, border, accent;
-  Color max_bg, max_fg, close_bg, close_fg;
+  Color min_bg, min_fg, max_bg, max_fg, close_bg, close_fg;
   float inner_radius = 24.0f;
   float header_height = 30.0f;
+  bool aqua_buttons = false;
+  bool glossy_chrome = false;
 
   [[nodiscard]] static ShellStyle from_tokens(const config::ThemeTokens &t);
 };
@@ -33,17 +36,40 @@ struct ShellBoard {
   bool locked = false;
   bool active = false;
   Color accent;
+  bool editing = false;
+  std::string edit_text;
+  std::uint32_t window_count = 0;
 };
 
 struct ShellInfoCard {
   std::string title;
   std::string kind;
   std::string detail;
+  std::string action_id;
+  std::string action_label;
 };
 
 struct ShellDockItem {
   std::uint64_t surface_id = 0;
   std::string title;
+  std::string app_id;
+  bool focused = false;
+  bool minimized = false;
+};
+
+struct ShellAppLauncher {
+  std::string app_id;
+  std::string name;
+  /// Optional target URI (e.g. "file:///...") for pinned files/folders.
+  /// When empty, launches `app_id`.
+  std::string uri;
+  bool is_dir = false;
+};
+
+struct ShellWidgetCatalogItem {
+  std::string app_id;
+  std::string name;
+  bool added = false;
 };
 
 enum class RailCardKind : std::uint8_t { Morphed, Info, Shelf, Transformer };
@@ -57,6 +83,14 @@ struct RailCard {
   std::vector<std::string> lines;
   std::vector<std::string> chips;
   std::string hint;     // empty-state hint of drop cards
+  /// Reserved height for a live docked client surface inside a Morphed card.
+  float live_body_height = 0.0f;
+  /// True when this docked card hosts a native `SurfaceRole::Widget` (shows Board + ✕).
+  bool is_native_widget = false;
+  std::uint64_t surface_id = 0;
+  std::string app_id;
+  Color header_bg;
+  Color header_fg;
   // Live Presentation (drop targets):
   std::string obj_type, obj_ref, obj_label;
   std::vector<std::string> accepts;
@@ -65,24 +99,115 @@ struct RailCard {
 /// Header merged into the top branch of the `┐` panel while a window is maximized.
 struct MergedHeader {
   bool active = false;
+  bool buttons_left = true;
+  bool align_left = true;
   std::string title;
   Color primary_bg, primary_fg, slash_bg, secondary_bg, secondary_fg;
 };
 
+/// The shell's own Quick Settings state. Only toggles the shell really
+/// implements live here; device state (network, sound, battery) belongs to
+/// providers that publish tray / Quick Settings items.
+struct ShellQuickSettings {
+  bool focus_mode = false;     // hides the notification badge
+  bool night_light = false;    // warm screen overlay
+  int brightness_percent = 100; // 15..100, software dimming overlay
+};
+
+struct ShellNotification {
+  std::uint64_t id = 0;
+  std::string title;
+  std::string body;
+  std::string time_label;
+  std::string app_id;
+};
+
+struct ShellSearchResult {
+  std::string id;
+  std::string title;
+  std::string subtitle;
+  std::string badge; // "APP", "WIDGET", "SPACE", "ACTION"
+  std::string app_id;
+  bool is_widget = false;
+  bool running = false;
+  bool on_desktop = false;
+};
+
+struct ShellDesktopPin {
+  std::string app_id;
+  std::string name;
+  std::string category;
+  bool is_widget = false;
+  bool running = false;
+};
+
+struct ShellFilerSyncWidget {
+  std::string folder_label = "GiraffaDesktop";
+  std::string status_line = "VFS indexed · Ready";
+  std::string last_sync_time = "Just now";
+  std::uint64_t sync_epoch = 1;
+};
+
+struct ShellHitInfo {
+  RectF rect;
+  std::string id;
+  std::string aria_label;
+  bool pressed = false;
+};
+
 /// Immutable description of the whole shell, built by the session on any change.
+/// An app-published tray chip or Quick Settings tile (PublishShellItem).
+/// The shell owns the look; the app only supplies data. `hit_id` is the
+/// element id the click comes back with ("ext-item:<n>").
+struct ShellExternalItem {
+  std::string hit_id;
+  std::string icon;
+  std::string label;
+  std::string value;
+  bool active = false;
+};
+
 struct ShellModel {
   ShellStyle style;
   std::string theme_name;
   std::string status_text;
   std::string stage_header;
-  float top_height = 34.0f;
-  float rail_width = 236.0f;
+  std::string wallpaper_uri;
+  std::string wallpaper_fit = "cover";
+  bool has_wallpaper_picker = false;
+  bool has_theme_picker = false;
+  bool overview_active = false;
+  bool tiling_active = false;
+  float top_height = 40.0f;
+  float rail_width = 252.0f;
   bool rail_collapsed = false;
   std::vector<ShellBoard> boards;
   std::vector<ShellInfoCard> info_cards;
+  std::vector<ShellAppLauncher> launchers;
   std::vector<ShellDockItem> dock;
   std::vector<RailCard> rail;
+  std::vector<ShellWidgetCatalogItem> widget_catalog;
+  bool widget_picker_open = false;
   MergedHeader merged;
+
+  // Quick Settings, Sliders, Notification Center & Rail Clock
+  ShellQuickSettings quick;
+  /// App items, in publish order. The painter shows as many as fit.
+  std::vector<ShellExternalItem> tray_items;
+  std::vector<ShellExternalItem> quick_items;
+  std::vector<ShellNotification> notifications;
+
+  // Desktop stage widgets (Clock, Filer Sync, Pinned Desktop shortcuts)
+  /// Built-in desktop widgets to paint, in order ("shell.filer-sync").
+  std::vector<std::string> desktop_widgets;
+  ShellFilerSyncWidget filer_sync;
+  std::vector<ShellDesktopPin> desktop_pins;
+
+  // Global Search & Command Launcher (Ctrl+K)
+  bool search_open = false;
+  std::string search_query;
+  std::size_t search_selected = 0;
+  std::vector<ShellSearchResult> search_results;
 };
 
 /// Native (non-HTML) renderer + hit-tester for the monolithic `┐` session shell.
@@ -90,7 +215,8 @@ struct ShellModel {
 /// any thread, painting/input happen on the compositor thread.
 class ShellSurfaceContent final : public ISurfaceContent {
 public:
-  explicit ShellSurfaceContent(FontEngine &fonts);
+  explicit ShellSurfaceContent(FontEngine &fonts,
+                               ResourceStore *shared_resources = nullptr);
 
   void set_model(std::shared_ptr<const ShellModel> model);
 
@@ -108,6 +234,16 @@ public:
 
   void paint(ICanvas2D &canvas, RectF dst, Radii clip_radius = {}) override;
 
+  /// Paints topmost session overlays (Night Light warm filter, Brightness dim,
+  /// and the Ctrl+K Global Search modal overlay) above all workspace windows.
+  void paint_topmost_overlay(ICanvas2D &canvas);
+
+  /// True while a topmost modal shell overlay (e.g. Ctrl+K search) is open.
+  [[nodiscard]] bool has_modal_overlay() const;
+
+  /// Exposes painted hit targets with accessible `aria_label` and `pressed` state.
+  [[nodiscard]] std::vector<ShellHitInfo> hits() const;
+
   std::vector<SemanticUiEvent> on_pointer_move(float x, float y,
                                                std::uint32_t mods) override;
   std::vector<SemanticUiEvent> on_pointer_button(std::uint32_t button,
@@ -116,24 +252,25 @@ public:
   std::vector<SemanticUiEvent> on_pointer_leave() override;
 
 private:
-  struct Hit {
-    RectF rect;
-    std::string id;
-  };
+  using Hit = ShellHitInfo;
   struct Painter;
 
   [[nodiscard]] const Hit *hit_at(float x, float y) const;
 
   FontEngine &m_Fonts;
+  ResourceStore *m_SharedResources = nullptr;
   mutable std::mutex m_ModelMutex;
   std::shared_ptr<const ShellModel> m_Model;
   float m_W = 1280.0f, m_H = 720.0f;
 
-  std::vector<Hit> m_Hits; // rebuilt on every paint (topmost last)
+  std::vector<Hit> m_BaseHits;    // rebuilt on paint()
+  std::vector<Hit> m_OverlayHits; // rebuilt on paint_topmost_overlay()
+  std::vector<Hit> m_Hits;        // combined (overlay topmost last)
   std::shared_ptr<objects::PresentationSnapshot> m_Snapshot;
   std::uint64_t m_SnapGen = 0;
   std::string m_Hover;
   std::string m_Pressed;
+  int m_LastSliderPct = -1;
 };
 
 } // namespace giraffa::raster

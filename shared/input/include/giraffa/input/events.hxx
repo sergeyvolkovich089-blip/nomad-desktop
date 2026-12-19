@@ -200,6 +200,8 @@ struct KeyInputEvent {
   KeyAction action = KeyAction::Pressed;
   std::uint32_t modifiers = 0;
   std::uint64_t timestamp_ns = 0;
+  /// Active keyboard layout (group) after this key, from IKeymapService.
+  std::uint32_t layout_group = 0;
 };
 
 struct TextInputEvent {
@@ -207,9 +209,25 @@ struct TextInputEvent {
   std::uint64_t timestamp_ns = 0;
 };
 
+enum class GesturePhase : std::uint8_t {
+  Begin = 0,
+  Update = 1,
+  End = 2,
+  Cancelled = 3,
+};
+
+struct TouchpadSwipeEvent {
+  GesturePhase phase = GesturePhase::Update;
+  std::uint32_t fingers = 3;
+  float dx = 0.0f;
+  float dy = 0.0f;
+  std::uint32_t modifiers = 0;
+  std::uint64_t timestamp_ns = 0;
+};
+
 using InputEvent =
     std::variant<PointerMoveEvent, PointerDeltaEvent, PointerButtonEvent,
                  PointerScrollEvent, PointerLeaveEvent, KeyInputEvent,
-                 TextInputEvent>;
+                 TextInputEvent, TouchpadSwipeEvent>;
 
 } // namespace giraffa::input

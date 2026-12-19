@@ -4,6 +4,7 @@
 #include <giraffa/objects/presentations.hxx>
 #include <giraffa/protocol/document_mode_generated.h>
 #include <giraffa/protocol/input_generated.h>
+#include <giraffa/protocol/messages_generated.h>
 #include <giraffa/raster/canvas.hxx>
 #include <giraffa/raster/display_list.hxx>
 #include <giraffa/raster/font_engine.hxx>
@@ -65,6 +66,11 @@ public:
 
   /// Sets optional shared system theme CSS tokens prepended to document CSS.
   void set_theme_css(std::string css);
+
+  /// Automatically reflects compositor presentation mode (`giraffa-mode-*`)
+  /// and focus (`giraffa-focused` / `giraffa-inactive`) on `<html>` / `<body>`.
+  void set_presentation_mode(protocol::SurfacePresentationMode mode);
+  void set_focused(bool focused);
 
   /// Registers a surface-scoped resource (Image, Svg, Stylesheet, Font, TranslationCatalog).
   bool register_resource(std::string_view uri, protocol::ResourceKind kind,
@@ -138,6 +144,7 @@ private:
   class Container;
 
   void apply_translations();
+  void apply_state_classes();
   void mark_dirty() noexcept {
     m_Dirty = true;
     m_PresentationsDirty = true;
@@ -171,6 +178,9 @@ private:
   float m_LastPointerY = 0.0f;
   std::uint32_t m_LastModifiers = 0;
 
+  protocol::SurfacePresentationMode m_PresentationMode =
+      protocol::SurfacePresentationMode::Window;
+  bool m_Focused = true;
   bool m_Dirty = true;
   bool m_LayoutDirty = true;
   bool m_PresentationsDirty = true;

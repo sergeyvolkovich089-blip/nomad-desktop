@@ -1,15 +1,52 @@
 #include <giraffa/wm/window_manager.hxx>
 
+#include <giraffa/raster/shell_surface.hxx>
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
 
 namespace giraffa::wm {
 
+namespace {
+
+/// Overview strip geometry: cards shrink to fit many workspaces.
+struct OverviewStripMetrics {
+  float card_w = 184.0f;
+  float card_h = 116.0f;
+  float gap = 12.0f;
+  float pad = 10.0f;
+  float top = 10.0f; // strip offset below workarea top
+  [[nodiscard]] float strip_h() const { return card_h + 12.0f; }
+  /// Vertical space the expose grid leaves for the strip.
+  [[nodiscard]] float reserve() const { return top + strip_h() + 12.0f; }
+};
+
+OverviewStripMetrics overview_strip_metrics(raster::RectF workarea,
+                                            std::size_t n) {
+  OverviewStripMetrics m;
+  if (n == 0) {
+    return m;
+  }
+  const float avail = std::max(180.0f, workarea.width - 24.0f) - m.pad * 2.0f -
+                      m.gap * static_cast<float>(n - 1);
+  const float fit_w = avail / static_cast<float>(n);
+  if (fit_w < m.card_w) {
+    m.card_w = std::max(96.0f, fit_w);
+    m.card_h = m.card_w * (116.0f / 184.0f);
+  }
+  return m;
+}
+
+constexpr float kOverviewDragThreshold = 6.0f;
+
+} // namespace
+
 WindowManager::WindowManager(raster::CompositorScene &scene,
                              raster::RectF workarea,
                              std::uint32_t workspace_count)
-    : m_Scene(scene), m_Workarea(workarea), m_Workspaces(workspace_count) {}
+    : m_Scene(scene), m_Workarea(workarea), m_Workspaces(workspace_count),
+      m_GroupingPolicy(create_no_grouping_policy()) {}
 
 void WindowManager::set_workarea(raster::RectF workarea) {
   m_Workarea = workarea;
@@ -61,6 +98,21 @@ void WindowManager::manage_window(raster::SurfaceId id,
   attach_default_wayland_widgets(id);
   m_Workspaces.add_window(id, workspace);
 
+  // Keep newly opened floating windows inside the visible workarea so they
+  // don't spawn underneath the right `┐`-panel or top bar.
+  if (!w->maximized && !w->morphed_widget && !m_Workarea.empty()) {
+    raster::RectF g = w->geometry;
+    const float max_x =
+        std::max(m_Workarea.x, m_Workarea.x + m_Workarea.width - g.width);
+    const float max_y =
+        std::max(m_Workarea.y, m_Workarea.y + m_Workarea.height - g.height);
+    g.x = std::clamp(g.x, m_Workarea.x, max_x);
+    g.y = std::clamp(g.y, m_Workarea.y, max_y);
+    if (g.x != w->geometry.x || g.y != w->geometry.y) {
+      m_Scene.set_window_geometry(id, g);
+    }
+  }
+
   WindowVisualState vis;
   vis.rect = SpringRect(w->geometry);
   vis.opacity.snap(0.0f);
@@ -74,6 +126,34 @@ void WindowManager::manage_window(raster::SurfaceId id,
   m_Animating = true;
 
   if (auto ws_id = m_Workspaces.workspace_of(id)) {
+    // Consult pluggable grouping policy for newly created themed Toplevel windows.
+    if (m_GroupingPolicy && w->role == protocol::SurfaceRole::Toplevel &&
+        !w->morphed_widget && w->decoration == protocol::DecorationMode::Themed) {
+      std::vector<WindowGroupCandidate> existing;
+      const auto z = m_Scene.z_order();
+      for (auto it = z.rbegin(); it != z.rend(); ++it) {
+        const auto oid = *it;
+        if (oid == id) continue;
+        const auto ows = m_Workspaces.workspace_of(oid);
+        if (!ows.has_value() || *ows != *ws_id) continue;
+        const auto *ow = m_Scene.find_window(oid);
+        if (ow == nullptr || ow->role != protocol::SurfaceRole::Toplevel ||
+            ow->morphed_widget || ow->minimized || ow->grouped_hidden ||
+            !ow->visible) {
+          continue;
+        }
+        auto ovit = m_Visuals.find(oid);
+        if (ovit != m_Visuals.end() && ovit->second.closing) continue;
+        existing.push_back(
+            WindowGroupCandidate{oid, ow->app_id, ow->title, *ws_id});
+      }
+      const WindowGroupCandidate incoming{id, w->app_id, w->title, *ws_id};
+      if (const auto target =
+              m_GroupingPolicy->choose_group_target(incoming, existing);
+          target.has_value() && *target != id) {
+        (void)group_window_into(id, *target, /*activate=*/true);
+      }
+    }
     relayout_workspace(*ws_id);
   }
   sync_workspace_interactivity();
@@ -89,11 +169,24 @@ void WindowManager::sync_workspace_interactivity() {
     const auto ws_opt = m_Workspaces.workspace_of(wid);
     auto vit = m_Visuals.find(wid);
     const bool closing = (vit != m_Visuals.end() && vit->second.closing);
-    w->interactive = !closing && (!ws_opt.has_value() || *ws_opt == active_ws);
+    if (w->morphed_widget) {
+      w->interactive = !closing && w->visible;
+    } else if (w->minimized || w->grouped_hidden) {
+      w->interactive = false;
+    } else {
+      w->interactive = !closing && (!ws_opt.has_value() || *ws_opt == active_ws);
+    }
   }
 }
 
 void WindowManager::request_close_window(raster::SurfaceId id) {
+  const bool was_grouped = is_window_grouped(id);
+  remove_from_tab_group(id);
+  if (was_grouped) {
+    unmanage_window(id);
+    m_Scene.destroy_window(id);
+    return;
+  }
   auto it = m_Visuals.find(id);
   if (it == m_Visuals.end()) {
     unmanage_window(id);
@@ -108,11 +201,139 @@ void WindowManager::request_close_window(raster::SurfaceId id) {
   m_Animating = true;
 }
 
+void WindowManager::minimize_window(raster::SurfaceId id) {
+  auto *w = m_Scene.find_window(id);
+  if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {
+    return;
+  }
+  if (!w->maximized && !w->morphed_widget) {
+    m_SavedFloatingRects[id] = w->geometry;
+  }
+  const bool was_focused = (m_Scene.focused_window() == id);
+  m_Scene.set_window_minimized(id, true);
+  sync_workspace_interactivity();
+  if (was_focused) {
+    if (auto *ws = m_Workspaces.active()) {
+      for (auto it = ws->windows.rbegin(); it != ws->windows.rend(); ++it) {
+        if (*it == id) continue;
+        if (const auto *other = m_Scene.find_window(*it);
+            other && other->visible && !other->minimized &&
+            !other->morphed_widget) {
+          m_Scene.raise_window(*it);
+          m_Scene.set_window_focused(*it);
+          break;
+        }
+      }
+    }
+  }
+  m_Animating = true;
+}
+
+void WindowManager::restore_window(raster::SurfaceId id) {
+  auto *w = m_Scene.find_window(id);
+  if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {
+    return;
+  }
+  if (auto *grp = find_tab_group(id)) {
+    if (grp->active != id) {
+      if (auto *old_act = m_Scene.find_window(grp->active);
+          old_act && old_act->minimized) {
+        m_Scene.set_window_minimized(grp->active, false);
+      }
+      (void)activate_tab(id);
+      return;
+    }
+  }
+  const bool was_minimized = w->minimized || !w->visible;
+  m_Scene.set_window_minimized(id, false);
+  w->visible = true;
+  w->interactive = true;
+  m_Scene.raise_window(id);
+  m_Scene.set_window_focused(id);
+  if (was_minimized) {
+    if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+      vit->second.opacity.snap(0.0f);
+      vit->second.opacity.set_target(1.0f);
+      vit->second.scale.snap(0.94f);
+      vit->second.scale.set_target(1.0f);
+      vit->second.rect.snap(w->geometry);
+    }
+  }
+  sync_workspace_interactivity();
+  m_Animating = true;
+}
+
+void WindowManager::save_floating_rect(raster::SurfaceId id) {
+  if (const auto *w = m_Scene.find_window(id);
+      w != nullptr && !w->maximized && !w->morphed_widget) {
+    m_SavedFloatingRects[id] = w->geometry;
+  }
+}
+
+std::optional<raster::RectF>
+WindowManager::saved_floating_rect(raster::SurfaceId id) const noexcept {
+  if (auto it = m_SavedFloatingRects.find(id);
+      it != m_SavedFloatingRects.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+void WindowManager::sync_window_visual(raster::SurfaceId id, bool snap,
+                                       bool update_saved_floating) {
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr) {
+    return;
+  }
+  if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+    if (snap) {
+      vit->second.rect.snap(w->geometry);
+    } else {
+      vit->second.rect.set_target(w->geometry);
+    }
+    m_Animating = true;
+  }
+  if (update_saved_floating && !w->maximized && !w->morphed_widget &&
+      w->role == protocol::SurfaceRole::Toplevel) {
+    m_SavedFloatingRects[id] = w->geometry;
+    m_SnappedZones.erase(id);
+  }
+}
+
+raster::RectF
+WindowManager::clamp_to_workarea(raster::RectF r, bool full_fit) const noexcept {
+  if (m_Workarea.empty()) {
+    return r;
+  }
+  if (full_fit) {
+    const float max_x =
+        std::max(m_Workarea.x, m_Workarea.x + m_Workarea.width - r.width);
+    const float max_y =
+        std::max(m_Workarea.y, m_Workarea.y + m_Workarea.height - r.height);
+    r.x = std::clamp(r.x, m_Workarea.x, max_x);
+    r.y = std::clamp(r.y, m_Workarea.y, max_y);
+  } else {
+    const float min_vis_x = std::min(80.0f, std::max(24.0f, r.width * 0.5f));
+    const float min_x = m_Workarea.x - r.width + min_vis_x;
+    const float max_x = m_Workarea.x + m_Workarea.width - min_vis_x;
+    const float min_y = m_Workarea.y;
+    const float max_y = m_Workarea.y + std::max(0.0f, m_Workarea.height - 28.0f);
+    r.x = std::clamp(r.x, min_x, max_x);
+    r.y = std::clamp(r.y, min_y, max_y);
+  }
+  return r;
+}
+
 void WindowManager::unmanage_window(raster::SurfaceId id) {
+  if (m_OverviewDrag && m_OverviewDrag->window == id) {
+    m_OverviewDrag.reset();
+  }
+  remove_from_tab_group(id);
   const auto ws_opt = m_Workspaces.workspace_of(id);
   m_Workspaces.remove_window(id);
   m_Visuals.erase(id);
   m_SavedFloatingRects.erase(id);
+  m_SnappedZones.erase(id);
   if (ws_opt.has_value()) {
     relayout_workspace(*ws_opt);
   }
@@ -130,8 +351,10 @@ void WindowManager::set_workspace_layout(WorkspaceId ws_id, LayoutMode mode) {
       }
     }
   }
+  const bool leaving_non_floating =
+      (ws->layout_mode != LayoutMode::Floating && mode == LayoutMode::Floating);
   ws->layout_mode = mode;
-  relayout_workspace(ws_id);
+  relayout_workspace(ws_id, leaving_non_floating);
 }
 
 void WindowManager::toggle_tiling() {
@@ -147,10 +370,34 @@ void WindowManager::toggle_tiling() {
 }
 
 void WindowManager::toggle_overview() {
+  end_overview_drag();
+  if (!m_OverviewActive) {
+    // Entering overview mid-move (Super+O while dragging a titlebar): drop the
+    // grab, or the hidden window keeps following the pointer and a release
+    // over an edge or the rail would snap or morph it.
+    m_Scene.cancel_active_grab();
+    if (m_TrackedMoveWin != 0) {
+      if (auto it = m_Visuals.find(m_TrackedMoveWin); it != m_Visuals.end()) {
+        it->second.lifted = false;
+        it->second.scale.set_target(1.0f);
+        it->second.elevation.set_target(16.0f);
+      }
+      if (const auto *w = m_Scene.find_window(m_TrackedMoveWin)) {
+        m_SavedFloatingRects[m_TrackedMoveWin] = w->geometry;
+      }
+      m_TrackedMoveWin = 0;
+    }
+    m_SnapPreviewZone = SnapZone::None;
+    m_SnapPreviewAlpha.set_target(0.0f);
+  }
   m_OverviewActive = !m_OverviewActive;
+  m_PendingShellHooks.push_back(ShellHookEvent{
+      ShellHookKind::OverviewChanged, m_OverviewActive ? 1ULL : 0ULL,
+      m_Workspaces.active_id()});
   if (auto *ws = m_Workspaces.active()) {
     relayout_workspace(ws->id);
   }
+  m_Animating = true;
 }
 
 bool WindowManager::switch_workspace(WorkspaceId ws_id) {
@@ -163,11 +410,129 @@ bool WindowManager::switch_workspace(WorkspaceId ws_id) {
   return true;
 }
 
+bool WindowManager::cycle_workspace(bool forward) {
+  const std::size_t n = m_Workspaces.count();
+  if (n <= 1) {
+    return false;
+  }
+  const WorkspaceId cur = m_Workspaces.active_id();
+  const WorkspaceId next = forward
+                               ? static_cast<WorkspaceId>((cur + 1) % n)
+                               : static_cast<WorkspaceId>((cur + n - 1) % n);
+  if (!switch_workspace(next)) {
+    return false;
+  }
+  m_PendingShellHooks.push_back(
+      ShellHookEvent{ShellHookKind::WorkspaceSwitched, next, next});
+  return true;
+}
+
+std::vector<ShellHookEvent> WindowManager::drain_shell_hooks() {
+  std::vector<ShellHookEvent> out;
+  out.swap(m_PendingShellHooks);
+  return out;
+}
+
+raster::SurfaceId WindowManager::group_target_at(float x, float y,
+                                                raster::SurfaceId moving) const {
+  const auto moving_group = group_members_of(moving);
+  const auto active_ws = m_Workspaces.active_id();
+  const auto &z = m_Scene.z_order();
+  for (auto it = z.rbegin(); it != z.rend(); ++it) { // topmost first
+    const auto wid = *it;
+    if (wid == moving || std::find(moving_group.begin(), moving_group.end(),
+                                   wid) != moving_group.end()) {
+      continue;
+    }
+    const auto *w = m_Scene.find_window(wid);
+    if (w == nullptr || !w->visible || w->minimized || w->grouped_hidden ||
+        w->morphed_widget || w->role != protocol::SurfaceRole::Toplevel ||
+        m_Workspaces.workspace_of(wid) != active_ws) {
+      continue;
+    }
+    const auto &g = w->geometry;
+    if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) {
+      return wid;
+    }
+  }
+  return 0;
+}
+
+raster::SceneEvent WindowManager::configured_event(raster::SurfaceId id) const {
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr) {
+    return raster::SceneWindowConfigured{id, 1, 1, 1.0f, false, false};
+  }
+  const auto cr = w->content_rect_local();
+  return raster::SceneWindowConfigured{
+      w->id, static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
+      static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
+      w->scale_factor, w->focused, w->maximized};
+}
+
+void WindowManager::render_group_drop_target(raster::ICanvas2D &canvas) {
+  if (m_GroupDropTarget == 0 || m_TrackedMoveWin == 0) {
+    return;
+  }
+  const auto *w = m_Scene.find_window(m_GroupDropTarget);
+  if (w == nullptr) {
+    return;
+  }
+  const auto st = raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+  raster::RectF r = w->geometry;
+  if (auto vit = m_Visuals.find(m_GroupDropTarget); vit != m_Visuals.end()) {
+    r = vit->second.rect.current();
+  }
+  raster::Color tint = st.accent;
+  tint.a = 40;
+  const raster::Radii rad{10, 10, 10, 10};
+  canvas.fill_rect(r, rad, tint);
+  raster::Borders b;
+  b.top = raster::BorderEdge{2.5f, raster::BorderStyle::Solid, st.accent};
+  b.right = b.top;
+  b.bottom = b.top;
+  b.left = b.top;
+  b.radius = rad;
+  canvas.draw_borders(r, b);
+
+  // "Add as tab" pill near the target's titlebar.
+  raster::FontSpec fspec;
+  fspec.family = m_Scene.fonts().default_family();
+  fspec.size_px = 11.0f;
+  fspec.weight = 700;
+  const auto fid = m_Scene.fonts().resolve_font(fspec);
+  const auto draw_fid = m_Scene.fonts().face_id(fid);
+  const raster::RectF pill{r.x + r.width * 0.5f - 52.0f, r.y + 40.0f, 104.0f, 24.0f};
+  canvas.fill_rect(pill, raster::Radii{12, 12, 12, 12}, st.accent);
+  raster::TextDrawParams tp;
+  tp.font_id = draw_fid != 0 ? draw_fid : fid;
+  tp.font_size = 11.0f;
+  tp.color = st.shell_bg;
+  tp.text = "Add as tab";
+  tp.bounds = raster::RectF{pill.x + 22.0f, pill.y + 4.0f, pill.width - 24.0f, 16.0f};
+  tp.baseline_y = pill.y + 16.0f;
+  canvas.draw_text(tp);
+}
+
 bool WindowManager::move_window_to_workspace(raster::SurfaceId id,
                                              WorkspaceId ws_id) {
   const auto old_ws = m_Workspaces.workspace_of(id);
+  // A tab group moves as one window: every tab goes, not just the visible one.
+  auto members = group_members_of(id);
+  if (members.empty()) {
+    members = {id};
+  }
   if (!m_Workspaces.move_window(id, ws_id)) {
     return false;
+  }
+  for (const auto mid : members) {
+    if (mid != id) {
+      (void)m_Workspaces.move_window(mid, ws_id);
+    }
+  }
+  for (const auto mid : members) {
+    m_PendingShellHooks.push_back(
+        ShellHookEvent{ShellHookKind::WindowMovedWorkspace, mid, ws_id});
   }
   sync_workspace_interactivity();
   if (old_ws.has_value()) {
@@ -195,11 +560,11 @@ void WindowManager::cycle_focus(bool forward) {
       forward ? ((idx + 1) % ws->windows.size())
               : ((idx + ws->windows.size() - 1) % ws->windows.size());
   const auto next_id = ws->windows[next];
-  m_Scene.raise_window(next_id);
-  m_Scene.set_window_focused(next_id);
+  restore_window(next_id);
 }
 
-void WindowManager::relayout_workspace(WorkspaceId ws_id) {
+void WindowManager::relayout_workspace(WorkspaceId ws_id,
+                                       bool restore_floating) {
   auto *ws = m_Workspaces.find(ws_id);
   if (ws == nullptr) {
     return;
@@ -209,7 +574,8 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id) {
   live_wins.reserve(ws->windows.size());
   for (const auto wid : ws->windows) {
     auto vit = m_Visuals.find(wid);
-    if (m_Scene.find_window(wid) != nullptr &&
+    const auto *w = m_Scene.find_window(wid);
+    if (w != nullptr && !w->grouped_hidden &&
         (vit == m_Visuals.end() || !vit->second.closing)) {
       live_wins.push_back(wid);
     }
@@ -220,8 +586,25 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id) {
   }
 
   if (m_OverviewActive && ws_id == m_Workspaces.active_id()) {
+    const float kStripReserve =
+        overview_strip_metrics(m_Workarea, m_Workspaces.all().size()).reserve();
+    raster::RectF expose_area = m_Workarea;
+    if (expose_area.height > kStripReserve + 120.0f) {
+      expose_area.y += kStripReserve;
+      expose_area.height -= kStripReserve;
+    }
     const auto rects =
-        compute_overview_layout(live_wins.size(), m_Workarea, m_LayoutCfg);
+        compute_overview_layout(
+            [&] {
+              std::vector<raster::RectF> sizes;
+              sizes.reserve(live_wins.size());
+              for (const auto wid : live_wins) {
+                const auto *w = m_Scene.find_window(wid);
+                sizes.push_back(w != nullptr ? w->geometry : raster::RectF{});
+              }
+              return sizes;
+            }(),
+            expose_area, m_LayoutCfg);
     for (std::size_t i = 0; i < live_wins.size(); ++i) {
       auto &vis = m_Visuals[live_wins[i]];
       vis.rect.set_target(rects[i]);
@@ -245,14 +628,33 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id) {
     return;
   }
 
-  // Floating mode: restore saved or current window geometry as spring target
+  // Floating mode: keep maximized windows synced to workarea and only restore
+  // saved floating geometry when transitioning back from tiling. Never clobber
+  // morphed widgets or windows currently being interactively dragged/resized.
+  const auto moving_id = m_Scene.moving_window();
+  const auto resizing_id = m_Scene.resizing_window();
   for (const auto wid : live_wins) {
     if (auto *w = m_Scene.find_window(wid)) {
-      if (auto sit = m_SavedFloatingRects.find(wid);
-          sit != m_SavedFloatingRects.end() && !w->maximized) {
-        m_Scene.set_window_geometry(wid, sit->second);
+      if (w->morphed_widget || w->role == protocol::SurfaceRole::Widget ||
+          moving_id == wid || resizing_id == wid) {
+        continue;
       }
-      m_Visuals[wid].rect.set_target(w->geometry);
+      if (w->maximized && !m_Workarea.empty()) {
+        m_Scene.set_window_geometry(wid, m_Workarea);
+      } else if (restore_floating) {
+        if (auto sit = m_SavedFloatingRects.find(wid);
+            sit != m_SavedFloatingRects.end()) {
+          m_Scene.set_window_geometry(wid, clamp_to_workarea(sit->second));
+        }
+      } else {
+        const auto clamped = clamp_to_workarea(w->geometry);
+        if (clamped.x != w->geometry.x || clamped.y != w->geometry.y) {
+          m_Scene.set_window_geometry(wid, clamped);
+        }
+      }
+      if (auto vit = m_Visuals.find(wid); vit != m_Visuals.end()) {
+        vit->second.rect.snap(w->geometry);
+      }
     }
   }
   m_Animating = true;
@@ -270,10 +672,12 @@ void WindowManager::apply_snap(raster::SurfaceId id, SnapZone zone) {
   m_Scene.set_window_maximized(id, zone == SnapZone::Maximize);
   m_Scene.set_window_geometry(id, target);
   if (auto it = m_Visuals.find(id); it != m_Visuals.end()) {
-    it->second.rect.set_target(target);
+    it->second.rect.snap(target);
   }
-  if (zone != SnapZone::Maximize) {
-    m_SavedFloatingRects[id] = target;
+  if (zone == SnapZone::Maximize) {
+    m_SnappedZones.erase(id);
+  } else {
+    m_SnappedZones[id] = zone;
   }
   m_Animating = true;
 }
@@ -287,16 +691,215 @@ void WindowManager::trigger_drop_pulse(raster::RectF target_rect,
   m_Animating = true;
 }
 
-bool WindowManager::handle_wm_shortcut(const input::KeyInputEvent &key) {
+bool WindowManager::handle_wm_shortcut(
+    const input::KeyInputEvent &key,
+    std::vector<raster::SceneEvent> &out_events) {
+  // Dismiss visual Alt+Tab HUD when Alt is released
+  if (m_SwitcherActive && key.action == input::KeyAction::Released &&
+      (key.key == input::KeyCode::LeftAlt ||
+       key.key == input::KeyCode::RightAlt)) {
+    m_SwitcherActive = false;
+    m_SwitcherOrder.clear();
+    return true;
+  }
+
   if (key.action != input::KeyAction::Pressed) {
     return false;
   }
 
+  if (m_SwitcherActive && key.key == input::KeyCode::Escape) {
+    m_SwitcherActive = false;
+    m_SwitcherOrder.clear();
+    return true;
+  }
+  if (m_OverviewActive && key.key == input::KeyCode::Escape) {
+    toggle_overview();
+    return true;
+  }
+
   const bool alt = (key.modifiers & input::ModAlt) != 0;
   const bool super = (key.modifiers & input::ModSuper) != 0;
+  const bool shift = (key.modifiers & input::ModShift) != 0;
+
+  // Super+Tab / Super+Shift+Tab switches workspaces smoothly
+  if (super && key.key == input::KeyCode::Tab) {
+    (void)cycle_workspace(!shift);
+    return true;
+  }
 
   if (alt && key.key == input::KeyCode::Tab) {
-    cycle_focus((key.modifiers & input::ModShift) == 0);
+    auto *ws = m_Workspaces.active();
+    if (ws != nullptr && !ws->windows.empty()) {
+      if (!m_SwitcherActive) {
+        m_SwitcherOrder.clear();
+        for (const auto wid : ws->windows) {
+          // One entry per task group: hidden tabs are reached through
+          // their group's visible tab (Alt+` cycles inside a group).
+          if (const auto *w = m_Scene.find_window(wid);
+              w && !w->morphed_widget && !w->grouped_hidden &&
+              w->role != protocol::SurfaceRole::Desktop) {
+            m_SwitcherOrder.push_back(wid);
+          }
+        }
+        const auto cur = m_Scene.focused_window();
+        m_SwitcherIndex = 0;
+        for (std::size_t i = 0; i < m_SwitcherOrder.size(); ++i) {
+          if (m_SwitcherOrder[i] == cur) {
+            m_SwitcherIndex = i;
+            break;
+          }
+        }
+      }
+      if (!m_SwitcherOrder.empty()) {
+        const bool forward = (key.modifiers & input::ModShift) == 0;
+        m_SwitcherIndex =
+            forward ? ((m_SwitcherIndex + 1) % m_SwitcherOrder.size())
+                    : ((m_SwitcherIndex + m_SwitcherOrder.size() - 1) %
+                       m_SwitcherOrder.size());
+        m_SwitcherActive = true;
+        restore_window(m_SwitcherOrder[m_SwitcherIndex]);
+      }
+    }
+    return true;
+  }
+
+  const auto focused = m_Scene.focused_window();
+  auto *focused_win = m_Scene.find_window(focused);
+  const bool has_focused_toplevel =
+      (focused_win != nullptr &&
+       focused_win->role != protocol::SurfaceRole::Desktop &&
+       !focused_win->morphed_widget);
+
+  // Alt+` / Alt+Shift+` cycles the tabs of the focused task group.
+  if (alt && key.key == input::KeyCode::Grave) {
+    const auto members = group_members_of(focused);
+    if (members.size() > 1) {
+      const auto it = std::find(members.begin(), members.end(), focused);
+      const std::size_t idx =
+          it == members.end() ? 0 : static_cast<std::size_t>(it - members.begin());
+      const std::size_t n = members.size();
+      const auto next = members[shift ? (idx + n - 1) % n : (idx + 1) % n];
+      if (activate_tab(next)) {
+        m_PendingShellHooks.push_back(
+            ShellHookEvent{ShellHookKind::TabActivated, next});
+        out_events.push_back(configured_event(next));
+      }
+    }
+    return true;
+  }
+
+  if ((alt && key.key == input::KeyCode::F4) ||
+      (super && key.key == input::KeyCode::Q)) {
+    if (has_focused_toplevel) {
+      request_close_window(focused);
+    }
+    return true;
+  }
+  if (super && shift && (key.key == input::KeyCode::Left ||
+                         key.key == input::KeyCode::Right)) {
+    const std::size_t n = m_Workspaces.count();
+    if (has_focused_toplevel && n > 1) {
+      const WorkspaceId cur = m_Workspaces.active_id();
+      const WorkspaceId target =
+          (key.key == input::KeyCode::Right)
+              ? static_cast<WorkspaceId>((cur + 1) % n)
+              : static_cast<WorkspaceId>((cur + n - 1) % n);
+      if (move_window_to_workspace(focused, target)) {
+        if (switch_workspace(target)) {
+          m_PendingShellHooks.push_back(
+              ShellHookEvent{ShellHookKind::WorkspaceSwitched, target, target});
+        }
+      }
+    }
+    return true;
+  }
+  if (super && shift && key.key == input::KeyCode::Up) {
+    if (has_focused_toplevel) {
+      const auto cur_snap = m_SnappedZones.contains(focused)
+                                ? m_SnappedZones[focused]
+                                : SnapZone::None;
+      if (!m_SnappedZones.contains(focused)) {
+        save_floating_rect(focused);
+      }
+      apply_snap(focused, (cur_snap == SnapZone::RightHalf ||
+                           cur_snap == SnapZone::BottomRight)
+                              ? SnapZone::TopRight
+                              : SnapZone::TopLeft);
+    }
+    return true;
+  }
+  if (super && shift && key.key == input::KeyCode::Down) {
+    if (has_focused_toplevel) {
+      const auto cur_snap = m_SnappedZones.contains(focused)
+                                ? m_SnappedZones[focused]
+                                : SnapZone::None;
+      if (!m_SnappedZones.contains(focused)) {
+        save_floating_rect(focused);
+      }
+      apply_snap(focused, (cur_snap == SnapZone::RightHalf ||
+                           cur_snap == SnapZone::TopRight)
+                              ? SnapZone::BottomRight
+                              : SnapZone::BottomLeft);
+    }
+    return true;
+  }
+  if (super && key.key == input::KeyCode::Left) {
+    if (has_focused_toplevel) {
+      if (!m_SnappedZones.contains(focused)) {
+        save_floating_rect(focused);
+      }
+      apply_snap(focused, alt ? SnapZone::TopLeft : SnapZone::LeftHalf);
+    }
+    return true;
+  }
+  if (super && key.key == input::KeyCode::Right) {
+    if (has_focused_toplevel) {
+      if (!m_SnappedZones.contains(focused)) {
+        save_floating_rect(focused);
+      }
+      apply_snap(focused, alt ? SnapZone::TopRight : SnapZone::RightHalf);
+    }
+    return true;
+  }
+  if (super && key.key == input::KeyCode::Up) {
+    if (has_focused_toplevel && !focused_win->maximized) {
+      if (!m_SnappedZones.contains(focused)) {
+        save_floating_rect(focused);
+      }
+      apply_snap(focused, SnapZone::Maximize);
+      out_events.emplace_back(raster::SceneWindowAction{
+          focused, raster::WindowChromeAction::ToggleMaximize});
+    }
+    return true;
+  }
+  if (super && key.key == input::KeyCode::Down) {
+    if (has_focused_toplevel) {
+      if (focused_win->maximized) {
+        m_Scene.set_window_maximized(focused, false);
+        if (focused_win->role == protocol::SurfaceRole::Toplevel &&
+            !focused_win->morphed_widget) {
+          m_Scene.set_window_decoration(focused,
+                                        protocol::DecorationMode::Themed);
+        }
+        if (auto sit = m_SavedFloatingRects.find(focused);
+            sit != m_SavedFloatingRects.end()) {
+          m_Scene.set_window_geometry(focused, clamp_to_workarea(sit->second));
+        }
+        sync_window_visual(focused, /*snap=*/true);
+        m_SnappedZones.erase(focused);
+        out_events.emplace_back(raster::SceneWindowAction{
+            focused, raster::WindowChromeAction::ToggleMaximize});
+      } else if (m_SnappedZones.contains(focused)) {
+        m_SnappedZones.erase(focused);
+        if (auto sit = m_SavedFloatingRects.find(focused);
+            sit != m_SavedFloatingRects.end()) {
+          m_Scene.set_window_geometry(focused, clamp_to_workarea(sit->second));
+        }
+        sync_window_visual(focused, /*snap=*/true);
+      } else {
+        minimize_window(focused);
+      }
+    }
     return true;
   }
   if (super && key.key == input::KeyCode::O) {
@@ -308,20 +911,303 @@ bool WindowManager::handle_wm_shortcut(const input::KeyInputEvent &key) {
     return true;
   }
   if (super && key.key >= input::KeyCode::Digit1 &&
-      key.key <= input::KeyCode::Digit4) {
+      key.key <= input::KeyCode::Digit9) {
     const WorkspaceId ws_id = static_cast<WorkspaceId>(
         static_cast<std::uint16_t>(key.key) -
         static_cast<std::uint16_t>(input::KeyCode::Digit1));
-    (void)switch_workspace(ws_id);
+    if (switch_workspace(ws_id)) {
+      m_PendingShellHooks.push_back(
+          ShellHookEvent{ShellHookKind::WorkspaceSwitched, ws_id, ws_id});
+    }
     return true;
   }
   return false;
 }
 
+bool WindowManager::handle_touchpad_gesture(
+    const input::TouchpadSwipeEvent &ev) {
+  if (ev.fingers < 3) {
+    return false;
+  }
+  if (ev.phase == input::GesturePhase::Begin) {
+    m_GestureDx = 0.0f;
+    m_GestureDy = 0.0f;
+    m_GestureTriggered = false;
+    return true;
+  }
+  if (ev.phase == input::GesturePhase::End ||
+      ev.phase == input::GesturePhase::Cancelled) {
+    m_GestureDx = 0.0f;
+    m_GestureDy = 0.0f;
+    m_GestureTriggered = false;
+    return true;
+  }
+  m_GestureDx += ev.dx;
+  m_GestureDy += ev.dy;
+  if (!m_GestureTriggered) {
+    constexpr float kSwipeThreshold = 46.0f;
+    if (std::abs(m_GestureDx) >= kSwipeThreshold &&
+        std::abs(m_GestureDx) >= std::abs(m_GestureDy)) {
+      // Natural touchpad swipe: swiping fingers left (dx < 0) advances to next workspace
+      (void)cycle_workspace(m_GestureDx < 0.0f);
+      m_GestureTriggered = true;
+    } else if (std::abs(m_GestureDy) >= kSwipeThreshold &&
+               std::abs(m_GestureDy) > std::abs(m_GestureDx)) {
+      if (m_GestureDy < 0.0f && !m_OverviewActive) {
+        toggle_overview();
+      } else if (m_GestureDy > 0.0f && m_OverviewActive) {
+        toggle_overview();
+      }
+      m_GestureTriggered = true;
+    }
+  }
+  return true;
+}
+
+std::vector<WindowManager::OverviewCard> WindowManager::overview_cards() const {
+  std::vector<OverviewCard> cards;
+  if (!m_OverviewActive || m_Workarea.empty()) {
+    return cards;
+  }
+  const auto &all_ws = m_Workspaces.all();
+  const std::size_t n = all_ws.size();
+  if (n == 0) {
+    return cards;
+  }
+  const auto m = overview_strip_metrics(m_Workarea, n);
+  const float strip_w = m.pad * 2.0f + static_cast<float>(n) * m.card_w +
+                        static_cast<float>(n - 1) * m.gap;
+  const float sx = m_Workarea.x + (m_Workarea.width - strip_w) * 0.5f;
+  const float cy = m_Workarea.y + m.top + 6.0f;
+  const auto &z = m_Scene.z_order();
+
+  float cx = sx + m.pad;
+  for (std::size_t i = 0; i < n; ++i, cx += m.card_w + m.gap) {
+    if (cx + m.card_w > m_Workarea.x + m_Workarea.width) {
+      break; // more workspaces than fit even at the minimum card size
+    }
+    const auto &ws = all_ws[i];
+    OverviewCard card;
+    card.workspace = ws.id;
+    card.card = raster::RectF{cx, cy, m.card_w, m.card_h};
+    card.stage = raster::RectF{cx + 6.0f, cy + 6.0f, m.card_w - 12.0f,
+                               m.card_h - 26.0f};
+
+    // Whole workarea scaled uniformly into the stage, centred.
+    const float s = std::min(card.stage.width / m_Workarea.width,
+                             card.stage.height / m_Workarea.height);
+    const float ox = card.stage.x + (card.stage.width - m_Workarea.width * s) * 0.5f;
+    const float oy =
+        card.stage.y + (card.stage.height - m_Workarea.height * s) * 0.5f;
+
+    for (const auto wid : z) { // back-to-front
+      if (std::find(ws.windows.begin(), ws.windows.end(), wid) == ws.windows.end()) {
+        continue;
+      }
+      const auto *w = m_Scene.find_window(wid);
+      if (w == nullptr || w->morphed_widget ||
+          w->role == protocol::SurfaceRole::Desktop ||
+          w->role == protocol::SurfaceRole::Widget) {
+        continue;
+      }
+      ++card.window_count;
+      if (w->grouped_hidden || w->minimized || w->geometry.empty()) {
+        continue;
+      }
+      if (auto vit = m_Visuals.find(wid);
+          vit != m_Visuals.end() && vit->second.closing) {
+        continue;
+      }
+      const auto &g = w->geometry;
+      card.windows.push_back(OverviewCard::Item{
+          wid, raster::RectF{ox + (g.x - m_Workarea.x) * s,
+                             oy + (g.y - m_Workarea.y) * s, g.width * s,
+                             g.height * s}});
+    }
+    cards.push_back(std::move(card));
+  }
+  return cards;
+}
+
+WindowManager::OverviewHit WindowManager::overview_hit(float x, float y) const {
+  OverviewHit hit;
+  auto inside = [x, y](const raster::RectF &r) {
+    return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+  };
+  for (const auto &card : overview_cards()) {
+    if (!inside(card.card)) {
+      continue;
+    }
+    hit.workspace = card.workspace;
+    for (auto it = card.windows.rbegin(); it != card.windows.rend(); ++it) {
+      if (inside(it->rect)) {
+        hit.window = it->id;
+        break;
+      }
+    }
+    return hit;
+  }
+  // Expose grid of the active workspace (animated visual rects).
+  if (const auto *ws = m_Workspaces.active()) {
+    for (auto it = ws->windows.rbegin(); it != ws->windows.rend(); ++it) {
+      const auto *w = m_Scene.find_window(*it);
+      if (w == nullptr || w->grouped_hidden) continue;
+      auto vit = m_Visuals.find(*it);
+      if (vit == m_Visuals.end() || vit->second.closing) continue;
+      if (inside(vit->second.rect.current())) {
+        hit.window = *it;
+        return hit;
+      }
+    }
+  }
+  return hit;
+}
+
+std::optional<raster::SurfaceId>
+WindowManager::overview_drag_window() const noexcept {
+  if (m_OverviewDrag && m_OverviewDrag->dragging) {
+    return m_OverviewDrag->window;
+  }
+  return std::nullopt;
+}
+
+std::optional<WorkspaceId> WindowManager::overview_drop_target() const noexcept {
+  if (m_OverviewDrag && m_OverviewDrag->dragging && m_OverviewDrag->hover &&
+      *m_OverviewDrag->hover != m_OverviewDrag->from_workspace) {
+    return m_OverviewDrag->hover;
+  }
+  return std::nullopt;
+}
+
+void WindowManager::end_overview_drag() {
+  if (!m_OverviewDrag) {
+    return;
+  }
+  if (auto vit = m_Visuals.find(m_OverviewDrag->window); vit != m_Visuals.end()) {
+    vit->second.opacity.set_target(1.0f);
+  }
+  m_OverviewDrag.reset();
+  m_Animating = true;
+}
+
+bool WindowManager::handle_overview_pointer(const input::InputEvent &event) {
+  const auto left = static_cast<std::uint32_t>(input::MouseButton::Left);
+
+  if (const auto *pm = std::get_if<input::PointerMoveEvent>(&event)) {
+    if (!m_OverviewDrag) {
+      return false;
+    }
+    m_LastPointerX = pm->x;
+    m_LastPointerY = pm->y;
+    auto &d = *m_OverviewDrag;
+    if (!d.dragging && std::hypot(pm->x - d.press_x, pm->y - d.press_y) >=
+                           kOverviewDragThreshold) {
+      d.dragging = true;
+      if (auto vit = m_Visuals.find(d.window); vit != m_Visuals.end()) {
+        vit->second.opacity.set_target(0.35f); // the ghost follows the pointer
+      }
+    }
+    if (d.dragging) {
+      d.hover = overview_hit(pm->x, pm->y).workspace;
+    }
+    m_Animating = true;
+    return true;
+  }
+
+  const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
+  if (pb == nullptr || pb->button != left) {
+    return false;
+  }
+  m_LastPointerX = pb->x;
+  m_LastPointerY = pb->y;
+
+  if (pb->action == input::ButtonAction::Released) {
+    if (!m_OverviewDrag) {
+      return false;
+    }
+    const OverviewDrag d = *m_OverviewDrag;
+    end_overview_drag();
+    if (!d.dragging) {
+      // Plain click keeps the old behaviour.
+      if (d.from_strip) {
+        if (switch_workspace(d.from_workspace)) {
+          m_PendingShellHooks.push_back(ShellHookEvent{
+              ShellHookKind::WorkspaceSwitched, d.from_workspace, d.from_workspace});
+        }
+      } else {
+        restore_window(d.window);
+        toggle_overview();
+        m_PendingShellHooks.push_back(
+            ShellHookEvent{ShellHookKind::FocusChanged, d.window});
+      }
+      return true;
+    }
+    const auto target = overview_hit(pb->x, pb->y).workspace;
+    if (target && *target != d.from_workspace) {
+      (void)move_window_to_workspace(d.window, *target); // reports the move itself
+    }
+    return true;
+  }
+
+  // Pressed
+  if (pb->x < m_Workarea.x || pb->x >= m_Workarea.x + m_Workarea.width ||
+      pb->y < m_Workarea.y || pb->y >= m_Workarea.y + m_Workarea.height) {
+    return false;
+  }
+  const auto hit = overview_hit(pb->x, pb->y);
+  if (hit.workspace && hit.window == 0) {
+    // Empty part of a card: switch, as before.
+    if (switch_workspace(*hit.workspace)) {
+      m_PendingShellHooks.push_back(ShellHookEvent{
+          ShellHookKind::WorkspaceSwitched, *hit.workspace, *hit.workspace});
+    }
+    return true;
+  }
+  if (hit.window != 0) {
+    m_OverviewDrag = OverviewDrag{
+        hit.window,
+        hit.workspace.value_or(m_Workspaces.workspace_of(hit.window)
+                                   .value_or(m_Workspaces.active_id())),
+        hit.workspace.has_value(), pb->x, pb->y, false, std::nullopt};
+    return true;
+  }
+  // Clicking empty canvas below the strip exits overview.
+  const auto m = overview_strip_metrics(m_Workarea, m_Workspaces.all().size());
+  if (pb->y > m_Workarea.y + m.reserve()) {
+    toggle_overview();
+  }
+  // Never let a press inside the workarea reach the scene in overview: windows
+  // are drawn in the expose grid, but the scene hit-tests their real (hidden)
+  // geometry and would start moving a window the user cannot see.
+  return true;
+}
+
 std::vector<raster::SceneEvent>
 WindowManager::process_input(const input::InputEvent &event) {
   if (const auto *key = std::get_if<input::KeyInputEvent>(&event)) {
-    if (handle_wm_shortcut(*key)) {
+    std::vector<raster::SceneEvent> shortcut_events;
+    if (handle_wm_shortcut(*key, shortcut_events)) {
+      return shortcut_events;
+    }
+  }
+  if (const auto *swipe = std::get_if<input::TouchpadSwipeEvent>(&event)) {
+    if (handle_touchpad_gesture(*swipe)) {
+      return {};
+    }
+  }
+  if (const auto *sc = std::get_if<input::PointerScrollEvent>(&event)) {
+    const bool super_held = (sc->modifiers & input::ModSuper) != 0;
+    const bool topbar_horiz =
+        (sc->y < m_Workarea.y && std::abs(sc->delta_x) > std::abs(sc->delta_y));
+    if (super_held || topbar_horiz) {
+      const float delta =
+          (std::abs(sc->delta_x) > std::abs(sc->delta_y)) ? sc->delta_x
+                                                          : sc->delta_y;
+      m_ScrollWsAccum += delta;
+      if (std::abs(m_ScrollWsAccum) >= 24.0f) {
+        (void)cycle_workspace(m_ScrollWsAccum > 0.0f);
+        m_ScrollWsAccum = 0.0f;
+      }
       return {};
     }
   }
@@ -335,16 +1221,35 @@ WindowManager::process_input(const input::InputEvent &event) {
   } else if (const auto *pb = std::get_if<input::PointerButtonEvent>(&event)) {
     m_LastPointerX = pb->x;
     m_LastPointerY = pb->y;
+    if (m_SwitcherActive && pb->action == input::ButtonAction::Pressed) {
+      m_SwitcherActive = false;
+      m_SwitcherOrder.clear();
+    }
   }
 
+  if (m_OverviewActive && handle_overview_pointer(event)) {
+    return {};
+  }
+
+  const std::uint32_t event_modifiers = std::visit(
+      [](const auto &e) -> std::uint32_t {
+        if constexpr (requires { e.modifiers; }) {
+          return e.modifiers;
+        } else {
+          return 0;
+        }
+      },
+      event);
   const auto prev_moving = m_Scene.moving_window();
   auto scene_events = m_Scene.process_input(event);
   const auto cur_moving = m_Scene.moving_window();
 
   // ---- Interactive Window Move Lift & Magnetic Edge Snap ----
+  std::optional<raster::SceneEvent> post_snap_shell_event;
   if (cur_moving.has_value()) {
     m_TrackedMoveWin = *cur_moving;
     if (auto *w = m_Scene.find_window(*cur_moving)) {
+      w->geometry = clamp_to_workarea(w->geometry);
       auto &vis = m_Visuals[*cur_moving];
       vis.lifted = true;
       vis.scale.set_target(1.015f);
@@ -353,8 +1258,16 @@ WindowManager::process_input(const input::InputEvent &event) {
       vis.rect.snap(w->geometry);
     }
 
+    // Shift held: drop onto another window to group them (no edge snapping).
+    m_GroupDropTarget = (event_modifiers & input::ModShift) != 0
+                            ? group_target_at(m_LastPointerX, m_LastPointerY,
+                                              *cur_moving)
+                            : 0;
     const SnapZone zone =
-        detect_snap_zone(m_LastPointerX, m_LastPointerY, m_Workarea, m_LayoutCfg);
+        (event_modifiers & input::ModShift) != 0
+            ? SnapZone::None
+            : detect_snap_zone(m_LastPointerX, m_LastPointerY, m_Workarea,
+                               m_LayoutCfg);
     m_SnapPreviewZone = zone;
     if (zone != SnapZone::None) {
       m_SnapPreviewRect = compute_snap_rect(zone, m_Workarea, m_LayoutCfg);
@@ -364,21 +1277,48 @@ WindowManager::process_input(const input::InputEvent &event) {
     }
     m_Animating = true;
   } else if (prev_moving.has_value() && !cur_moving.has_value()) {
-    // Window move just ended: drop lift & commit active snap zone if any!
+    // Window move just ended: drop lift & commit snap/morph only on an actual
+    // button release (not when PointerLeaveEvent aborts a grab).
     const auto moved_id = *prev_moving;
+    const bool is_release =
+        std::holds_alternative<input::PointerButtonEvent>(event);
     if (auto it = m_Visuals.find(moved_id); it != m_Visuals.end()) {
       it->second.lifted = false;
       it->second.scale.set_target(1.0f);
       it->second.elevation.set_target(16.0f);
     }
-    if (m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f) {
+    const auto group_target = m_GroupDropTarget;
+    m_GroupDropTarget = 0;
+    if (is_release && group_target != 0 &&
+        (event_modifiers & input::ModShift) != 0 &&
+        group_window_into(moved_id, group_target, /*activate=*/true)) {
+      // Joined the target's tab bar (takes its place and size).
+      m_PendingShellHooks.push_back(
+          ShellHookEvent{ShellHookKind::TabActivated, moved_id});
+      if (auto it = m_Visuals.find(moved_id); it != m_Visuals.end()) {
+        if (const auto *w = m_Scene.find_window(moved_id)) {
+          it->second.rect.set_target(w->geometry);
+        }
+      }
+      scene_events.push_back(configured_event(moved_id));
+    } else if (is_release &&
+               m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f) {
       // Dropped outside workarea onto right ┐-panel -> Responsive Window morphs into a live widget!
       scene_events.emplace_back(raster::SceneWindowAction{
           moved_id, raster::WindowChromeAction::MorphToWidget});
-    } else if (m_SnapPreviewZone != SnapZone::None) {
+    } else if (is_release && m_SnapPreviewZone != SnapZone::None) {
+      const bool was_max = [&] {
+        const auto *w = m_Scene.find_window(moved_id);
+        return w != nullptr && w->maximized;
+      }();
       apply_snap(moved_id, m_SnapPreviewZone);
+      if (m_SnapPreviewZone == SnapZone::Maximize && !was_max) {
+        post_snap_shell_event = raster::SceneWindowAction{
+            moved_id, raster::WindowChromeAction::ToggleMaximize};
+      }
     } else if (const auto *w = m_Scene.find_window(moved_id)) {
       m_SavedFloatingRects[moved_id] = w->geometry;
+      m_SnappedZones.erase(moved_id);
       m_Visuals[moved_id].rect.set_target(w->geometry);
     }
     m_TrackedMoveWin = 0;
@@ -393,6 +1333,30 @@ WindowManager::process_input(const input::InputEvent &event) {
     if (const auto *act = std::get_if<raster::SceneWindowAction>(&ev)) {
       if (act->action == raster::WindowChromeAction::Close) {
         request_close_window(act->surface_id);
+      } else if (act->action == raster::WindowChromeAction::Minimize) {
+        minimize_window(act->surface_id);
+      } else if (act->action == raster::WindowChromeAction::SelectTab) {
+        if (activate_tab(act->surface_id)) {
+          if (const auto *w = m_Scene.find_window(act->surface_id)) {
+            const auto cr = w->content_rect_local();
+            extra_events.emplace_back(raster::SceneWindowConfigured{
+                w->id,
+                static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
+                static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
+                w->scale_factor, w->focused, w->maximized});
+          }
+        }
+      } else if (act->action == raster::WindowChromeAction::DetachTab) {
+        if (detach_tab(act->surface_id)) {
+          if (const auto *w = m_Scene.find_window(act->surface_id)) {
+            const auto cr = w->content_rect_local();
+            extra_events.emplace_back(raster::SceneWindowConfigured{
+                w->id,
+                static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
+                static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
+                w->scale_factor, w->focused, w->maximized});
+          }
+        }
       } else if (act->action == raster::WindowChromeAction::ToggleMaximize) {
         if (auto *w = m_Scene.find_window(act->surface_id)) {
           if (!w->maximized) {
@@ -401,9 +1365,15 @@ WindowManager::process_input(const input::InputEvent &event) {
             m_Scene.set_window_geometry(w->id, m_Workarea);
           } else {
             m_Scene.set_window_maximized(w->id, false);
+            if (w->role == protocol::SurfaceRole::Toplevel &&
+                !w->morphed_widget &&
+                w->decoration == protocol::DecorationMode::Custom) {
+              m_Scene.set_window_decoration(w->id,
+                                            protocol::DecorationMode::Themed);
+            }
             if (auto sit = m_SavedFloatingRects.find(w->id);
                 sit != m_SavedFloatingRects.end()) {
-              m_Scene.set_window_geometry(w->id, sit->second);
+              m_Scene.set_window_geometry(w->id, clamp_to_workarea(sit->second));
             }
           }
           if (auto vit = m_Visuals.find(w->id); vit != m_Visuals.end()) {
@@ -423,6 +1393,9 @@ WindowManager::process_input(const input::InputEvent &event) {
   for (auto &ex : extra_events) {
     scene_events.push_back(std::move(ex));
   }
+  if (post_snap_shell_event.has_value()) {
+    scene_events.push_back(std::move(*post_snap_shell_event));
+  }
 
   // ---- Sync visual rect on interactive resize & handle Drop Pulses ----
   for (const auto &ev : scene_events) {
@@ -431,7 +1404,9 @@ WindowManager::process_input(const input::InputEvent &event) {
         if (auto it = m_Visuals.find(w->id); it != m_Visuals.end()) {
           it->second.rect.snap(w->geometry);
         }
-        m_SavedFloatingRects[w->id] = w->geometry;
+        if (!w->maximized && !w->morphed_widget) {
+          m_SavedFloatingRects[w->id] = w->geometry;
+        }
       }
     } else if (const auto *drop = std::get_if<raster::ScenePresentationDrop>(&ev)) {
       if (const auto *target_win = m_Scene.find_window(drop->target_surface_id)) {
@@ -478,17 +1453,20 @@ bool WindowManager::tick(float dt_sec) {
     if (m_Workspaces.update_drag_edge_portal(m_LastPointerX, m_Workarea,
                                              dt_sec)) {
       sync_workspace_interactivity();
+      m_PendingShellHooks.push_back(ShellHookEvent{
+          ShellHookKind::WorkspaceSwitched, m_Workspaces.active_id(),
+          m_Workspaces.active_id()});
       active = true;
     }
   }
 
-  // 2) Per-window spring animations + focus elevation + deferred close cleanup
+  // 2) Per-window spring animations + focus elevation + inactive dimming
   std::vector<raster::SurfaceId> finished_closing;
   for (auto &[id, vis] : m_Visuals) {
     if (!vis.closing && !vis.lifted) {
       if (const auto *w = m_Scene.find_window(id)) {
-        vis.elevation.set_target(w->focused ? 16.0f : 7.0f);
-        vis.opacity.set_target(w->focused ? 1.0f : 0.94f);
+        vis.elevation.set_target(w->focused ? 18.0f : 6.0f);
+        vis.opacity.set_target((w->focused || m_OverviewActive) ? 1.0f : 0.88f);
       }
     }
     if (vis.step(dt_sec)) {
@@ -546,6 +1524,45 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     }
   }
 
+  // 1b) Render Spatial Board Widgets (SurfaceRole::Widget pinned to the active board)
+  //     below regular Toplevel windows so they sit cleanly on the desktop canvas.
+  const float inner_r = static_cast<float>(
+      m_Scene.window_theme().tokens.inner_corner_radius);
+  const raster::Radii workarea_radii{0.0f, inner_r, 0.0f, 0.0f};
+  canvas.save();
+  if (!m_Workarea.empty()) {
+    canvas.clip_rect(m_Workarea, workarea_radii);
+  }
+  for (const auto id : m_Scene.z_order()) {
+    const auto *w = m_Scene.find_window(id);
+    if (w == nullptr || !w->visible || w->morphed_widget ||
+        w->role != protocol::SurfaceRole::Widget) {
+      continue;
+    }
+    float ws_dx = 0.0f;
+    if (const auto ws_id = m_Workspaces.workspace_of(id)) {
+      if (!m_Workspaces.is_workspace_visible(*ws_id)) {
+        continue;
+      }
+      ws_dx = m_Workspaces.workspace_offset_x(*ws_id, m_Workarea.width);
+    }
+    const raster::RectF br{w->geometry.x + ws_dx, w->geometry.y,
+                           w->geometry.width, w->geometry.height};
+    raster::BoxShadow sh;
+    sh.box = br;
+    sh.radius = raster::Radii{12, 12, 12, 12};
+    sh.offset_y = 3.0f;
+    sh.blur = 12.0f;
+    sh.color = raster::Color{0, 0, 0, 75};
+    canvas.draw_box_shadow(sh);
+    canvas.save();
+    canvas.concat_transform(raster::Transform2D{1, 0, 0, 1, ws_dx, 0});
+    canvas.clip_rect(w->geometry, raster::Radii{12, 12, 12, 12});
+    m_Scene.paint_window(id, canvas);
+    canvas.restore();
+  }
+  canvas.restore();
+
   // 2) Magnetic Snap Preview glow (rendered behind the dragged window)
   if (m_SnapPreviewAlpha.value > 0.01f && !m_SnapPreviewRect.empty()) {
     const auto alpha =
@@ -564,11 +1581,17 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     canvas.draw_borders(m_SnapPreviewRect, b);
   }
 
-  // 3) Render visible workspace windows with spring transforms, shadows & opacity
+  // 3) Render visible workspace windows clipped to workarea (with concave inner corner)
+  //    so floating and maximized windows never bleed over the monolithic `┐`-panel.
+  canvas.save();
+  if (!m_Workarea.empty()) {
+    canvas.clip_rect(m_Workarea, workarea_radii);
+  }
   for (const auto id : m_Scene.z_order()) {
     const auto *w = m_Scene.find_window(id);
-    if (w == nullptr || !w->visible ||
-        w->role == protocol::SurfaceRole::Desktop) {
+    if (w == nullptr || !w->visible || w->morphed_widget ||
+        w->role == protocol::SurfaceRole::Desktop ||
+        w->role == protocol::SurfaceRole::Widget) {
       continue;
     }
 
@@ -621,6 +1644,58 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     // Center-pivoted scale + workspace slide transform
     canvas.concat_transform(raster::Transform2D{
         sx, 0.0f, 0.0f, sy, cx - orig_cx * sx, cy - orig_cy * sy});
+    m_Scene.paint_window(id, canvas);
+    canvas.restore();
+  }
+  canvas.restore(); // end workarea clip
+
+  // 3a) Concave `┐`-panel inner corner mask & directional light-falloff rim.
+  //     Drawn over workspace windows so maximized/floating windows sit cleanly
+  //     behind the rounded inner curve even under rectangular scissor clipping.
+  if (!m_Workarea.empty()) {
+    const auto st =
+        raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+    const float r = std::min(
+        {inner_r, m_Workarea.width * 0.5f, m_Workarea.height * 0.5f});
+    if (r > 0.0f) {
+      canvas.fill_inverted_corner(
+          raster::RectF{m_Workarea.x + m_Workarea.width - r, m_Workarea.y, r,
+                        r},
+          raster::Corner::TopRight, st.shell_bg);
+    }
+    canvas.save();
+    canvas.clip_rect(m_Workarea);
+    const raster::RectF rim_rect{m_Workarea.x - 1.0f, m_Workarea.y,
+                                 m_Workarea.width + 1.0f,
+                                 m_Workarea.height + 1.0f};
+    auto mix_col = [](raster::Color a, raster::Color b, float t) {
+      auto m = [t](std::uint8_t x, std::uint8_t y) {
+        return static_cast<std::uint8_t>(x + (y - x) * t);
+      };
+      return raster::Color{m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a)};
+    };
+    raster::Color bot = st.border;
+    bot.a = static_cast<std::uint8_t>(255.0f * 0.28f);
+    raster::LinearGradient rim_grad;
+    rim_grad.x0 = rim_rect.x;
+    rim_grad.y0 = rim_rect.y;
+    rim_grad.x1 = rim_rect.x;
+    rim_grad.y1 = rim_rect.y + rim_rect.height;
+    rim_grad.stops = {{0.0f, mix_col(st.border, st.fg, 0.42f)}, {1.0f, bot}};
+    canvas.draw_gradient_border(rim_rect, raster::Radii{0.0f, r, 0.0f, 0.0f},
+                                1.0f, rim_grad);
+    canvas.restore();
+  }
+
+  // 3b) Render live morphed widgets directly inside their right `┐`-panel slots
+  for (const auto id : m_Scene.z_order()) {
+    const auto *w = m_Scene.find_window(id);
+    if (w == nullptr || !w->visible || !w->morphed_widget ||
+        w->role == protocol::SurfaceRole::Desktop) {
+      continue;
+    }
+    canvas.save();
+    canvas.clip_rect(w->geometry, raster::Radii{8.0f, 8.0f, 8.0f, 8.0f});
     m_Scene.paint_window(id, canvas);
     canvas.restore();
   }
@@ -708,12 +1783,644 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
                              10.0f + expand * 0.5f, 10.0f + expand * 0.5f};
     canvas.draw_borders(r, b);
   }
+
+  // 7) Genera-style Who-Line readout (bottom-right of workarea)
+  if (const auto &who = m_Scene.who_line(); !who.empty() && !m_Workarea.empty()) {
+    const float pw = std::min(m_Workarea.width - 24.0f,
+                              std::max(140.0f, static_cast<float>(who.size()) * 6.4f + 22.0f));
+    const float ph = 24.0f;
+    const raster::RectF wr{m_Workarea.x + m_Workarea.width - pw - 10.0f,
+                           m_Workarea.y + m_Workarea.height - ph - 9.0f, pw, ph};
+    const raster::Radii wrad{6.0f, 6.0f, 6.0f, 6.0f};
+    canvas.fill_rect(wr, wrad, raster::Color{18, 22, 30, 215});
+    raster::Borders wb;
+    for (raster::BorderEdge *e : {&wb.top, &wb.right, &wb.bottom, &wb.left}) {
+      e->width = 1.0f;
+      e->style = raster::BorderStyle::Solid;
+      e->color = raster::Color{120, 140, 170, 90};
+    }
+    wb.radius = wrad;
+    canvas.draw_borders(wr, wb);
+    raster::TextDrawParams tp;
+    tp.font_size = 10.5f;
+    tp.color = raster::Color{236, 239, 244, 240};
+    tp.text = who;
+    tp.bounds = raster::RectF{wr.x + 10.0f, wr.y + 4.0f, pw - 20.0f, 16.0f};
+    tp.baseline_y = wr.y + 16.0f;
+    canvas.draw_text(tp);
+  }
+
+  // 7a) Shift-drag grouping target
+  render_group_drop_target(canvas);
+
+  // 7b) Workspace Overview Miniatures Strip
+  if (m_OverviewActive) {
+    render_overview_strip(canvas);
+    render_overview_drag_ghost(canvas);
+  }
+
+  // 8) Native Live-Object RMB context menu (always topmost)
+  m_Scene.paint_context_menu(canvas);
+
+  // 9) Visual Alt+Tab window switcher HUD
+  if (m_SwitcherActive && !m_SwitcherOrder.empty()) {
+    render_switcher_hud(canvas);
+  }
+
+  // 10) Topmost session shell overlay (Ctrl+K launcher, Night Light & Brightness filter)
+  if (m_TopmostOverlay) {
+    m_TopmostOverlay(canvas);
+  }
+}
+
+void WindowManager::render_overview_strip(raster::ICanvas2D &canvas) {
+  const auto cards = overview_cards();
+  if (cards.empty()) {
+    return;
+  }
+  const auto st =
+      raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+  const auto m = overview_strip_metrics(m_Workarea, m_Workspaces.all().size());
+  const float sx = cards.front().card.x - m.pad;
+  const float strip_w =
+      cards.back().card.x + cards.back().card.width + m.pad - sx;
+  const raster::RectF shelf{sx, m_Workarea.y + m.top, strip_w, m.strip_h()};
+  const raster::Radii shelf_r{12.0f, 12.0f, 12.0f, 12.0f};
+  auto border_all = [](raster::BorderEdge e, raster::Radii r) {
+    raster::Borders b;
+    b.top = e;
+    b.right = e;
+    b.bottom = e;
+    b.left = e;
+    b.radius = r;
+    return b;
+  };
+
+  raster::BoxShadow sh;
+  sh.box = shelf;
+  sh.radius = shelf_r;
+  sh.offset_y = 6.0f;
+  sh.blur = 20.0f;
+  sh.color = raster::Color{0, 0, 0, 120};
+  canvas.draw_box_shadow(sh);
+  raster::Color bg = st.shell_bg;
+  bg.a = 236;
+  canvas.fill_rect(shelf, shelf_r, bg);
+  canvas.draw_borders(
+      shelf, border_all({1.0f, raster::BorderStyle::Solid, st.border}, shelf_r));
+
+  raster::FontSpec fspec;
+  fspec.family = m_Scene.fonts().default_family();
+  fspec.size_px = 10.5f;
+  fspec.weight = 700;
+  const auto fid = m_Scene.fonts().resolve_font(fspec);
+  const auto draw_fid = m_Scene.fonts().face_id(fid);
+
+  const auto drag_win = overview_drag_window();
+  const auto drop_ws = overview_drop_target();
+  const auto &all_ws = m_Workspaces.all();
+
+  for (const auto &card : cards) {
+    const Workspace *ws = nullptr;
+    std::size_t index = 0;
+    for (std::size_t i = 0; i < all_ws.size(); ++i) {
+      if (all_ws[i].id == card.workspace) {
+        ws = &all_ws[i];
+        index = i;
+        break;
+      }
+    }
+    if (ws == nullptr) {
+      continue;
+    }
+    const bool is_active = (card.workspace == m_Workspaces.active_id());
+    const bool is_drop = drop_ws && *drop_ws == card.workspace;
+    const raster::Color ws_acc =
+        raster::parse_hex_color(ws->accent_color, st.accent);
+    const raster::Radii cr_rad{7.0f, 7.0f, 7.0f, 7.0f};
+
+    canvas.fill_rect(card.card, cr_rad, is_active ? st.card_bg : st.surface_low_bg);
+    canvas.fill_rect(card.stage, raster::Radii{4, 4, 4, 4}, st.canvas_bg);
+
+    // Live previews: each window painted by the scene, scaled into the stage.
+    canvas.save();
+    canvas.clip_rect(card.stage, raster::Radii{4, 4, 4, 4});
+    for (const auto &item : card.windows) {
+      const auto *w = m_Scene.find_window(item.id);
+      if (w == nullptr) {
+        continue;
+      }
+      const float s = item.rect.width / std::max(1.0f, w->geometry.width);
+      canvas.save();
+      if (drag_win && *drag_win == item.id) {
+        canvas.multiply_opacity(0.35f);
+      }
+      canvas.concat_transform(raster::Transform2D{
+          s, 0.0f, 0.0f, s, item.rect.x - w->geometry.x * s,
+          item.rect.y - w->geometry.y * s});
+      m_Scene.paint_window(item.id, canvas);
+      canvas.restore();
+      canvas.draw_borders(item.rect,
+                          border_all({1.0f, raster::BorderStyle::Solid, st.border},
+                                     raster::Radii{2, 2, 2, 2}));
+    }
+    canvas.restore();
+
+    if (is_drop) {
+      raster::Color tint = ws_acc;
+      tint.a = 46;
+      canvas.fill_rect(card.card, cr_rad, tint);
+    }
+    canvas.draw_borders(
+        card.card,
+        border_all({is_drop ? 2.5f : (is_active ? 1.8f : 1.0f),
+                    raster::BorderStyle::Solid,
+                    (is_active || is_drop) ? ws_acc : st.border},
+                   cr_rad));
+
+    // Label + window count at the bottom of the card
+    canvas.fill_rect(raster::RectF{card.card.x + 7.0f,
+                                   card.card.y + card.card.height - 13.0f, 5.0f, 5.0f},
+                     raster::Radii{2.5f, 2.5f, 2.5f, 2.5f}, ws_acc);
+    const std::string label =
+        (ws->name.empty() ? ("WS " + std::to_string(index + 1)) : ws->name) +
+        " (" + std::to_string(card.window_count) + ")";
+    raster::TextDrawParams tp;
+    tp.font_id = draw_fid != 0 ? draw_fid : fid;
+    tp.font_size = 10.5f;
+    tp.color = (is_active || is_drop) ? st.fg : st.muted_fg;
+    tp.text = label;
+    tp.bounds = raster::RectF{card.card.x + 15.0f,
+                              card.card.y + card.card.height - 18.0f,
+                              card.card.width - 21.0f, 14.0f};
+    tp.baseline_y = card.card.y + card.card.height - 7.0f;
+    canvas.draw_text(tp);
+  }
+}
+
+void WindowManager::render_overview_drag_ghost(raster::ICanvas2D &canvas) {
+  const auto wid = overview_drag_window();
+  if (!wid) {
+    return;
+  }
+  const auto *w = m_Scene.find_window(*wid);
+  if (w == nullptr || w->geometry.empty()) {
+    return;
+  }
+  // Small live copy of the window centred on the pointer.
+  const float s = std::min({220.0f / w->geometry.width,
+                            150.0f / w->geometry.height, 0.35f});
+  const raster::RectF gr{m_LastPointerX - w->geometry.width * s * 0.5f,
+                         m_LastPointerY - w->geometry.height * s * 0.5f,
+                         w->geometry.width * s, w->geometry.height * s};
+  raster::BoxShadow sh;
+  sh.box = gr;
+  sh.radius = raster::Radii{6, 6, 6, 6};
+  sh.offset_y = 8.0f;
+  sh.blur = 22.0f;
+  sh.color = raster::Color{0, 0, 0, 140};
+  canvas.draw_box_shadow(sh);
+  canvas.save();
+  canvas.multiply_opacity(0.92f);
+  canvas.concat_transform(raster::Transform2D{
+      s, 0.0f, 0.0f, s, gr.x - w->geometry.x * s, gr.y - w->geometry.y * s});
+  m_Scene.paint_window(*wid, canvas);
+  canvas.restore();
+}
+
+void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
+  const auto st =
+      raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+  const std::size_t n = m_SwitcherOrder.size();
+  const float card_w = 152.0f;
+  const float card_h = 84.0f;
+  const float gap = 12.0f;
+  const float pad = 16.0f;
+  const float hud_w = std::min(
+      std::max(220.0f, m_Workarea.width - 48.0f),
+      pad * 2.0f + static_cast<float>(n) * card_w +
+          static_cast<float>(n > 0 ? n - 1 : 0) * gap);
+  const float hud_h = card_h + pad * 2.0f;
+  const float hx = m_Workarea.x + (m_Workarea.width - hud_w) * 0.5f;
+  const float hy = m_Workarea.y + (m_Workarea.height - hud_h) * 0.5f;
+  const raster::RectF hud{hx, hy, hud_w, hud_h};
+  const raster::Radii hud_r{18.0f, 18.0f, 18.0f, 18.0f};
+
+  raster::BoxShadow sh;
+  sh.box = hud;
+  sh.radius = hud_r;
+  sh.offset_y = 10.0f;
+  sh.blur = 28.0f;
+  sh.color = raster::Color{0, 0, 0, 150};
+  canvas.draw_box_shadow(sh);
+
+  raster::Color bg = st.shell_bg;
+  bg.a = 242;
+  canvas.fill_rect(hud, hud_r, bg);
+  raster::Borders hb;
+  hb.top = raster::BorderEdge{1.5f, raster::BorderStyle::Solid, st.border};
+  hb.right = hb.top;
+  hb.bottom = hb.top;
+  hb.left = hb.top;
+  hb.radius = hud_r;
+  canvas.draw_borders(hud, hb);
+
+  raster::FontSpec fspec;
+  fspec.family = m_Scene.fonts().default_family();
+  fspec.size_px = 12.0f;
+  fspec.weight = 700;
+  const auto fid = m_Scene.fonts().resolve_font(fspec);
+  const auto draw_fid = m_Scene.fonts().face_id(fid);
+  const float wr = static_cast<float>(m_Scene.window_theme().tokens.window_radius);
+
+  float cx = hx + pad;
+  const float cy = hy + pad;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (cx + card_w > hx + hud_w - pad + 1.0f) {
+      break;
+    }
+    const auto wid = m_SwitcherOrder[i];
+    const auto *w = m_Scene.find_window(wid);
+    const bool selected = (i == m_SwitcherIndex);
+    const raster::RectF cr{cx, cy, card_w, card_h};
+    const raster::Radii card_r{wr, wr, wr, wr};
+
+    canvas.fill_rect(cr, card_r, selected ? st.card_bg : st.surface_low_bg);
+
+    // Compact Neo-Haiku top accent strip (focused highlight)
+    const auto &ac =
+        m_Scene.window_theme().tokens.colors_for_app(w ? w->app_id : "");
+    const raster::Color strip =
+        raster::parse_hex_color(ac.primary_bg, st.accent);
+    canvas.fill_rect(raster::RectF{cr.x, cr.y, cr.width, selected ? 6.0f : 3.0f},
+                     raster::Radii{wr, wr, 0.0f, 0.0f},
+                     selected ? strip : st.border);
+
+    raster::Borders cb;
+    cb.top = raster::BorderEdge{1.0f,
+                                raster::BorderStyle::Solid,
+                                selected ? strip : st.border};
+    cb.right = cb.top;
+    cb.bottom = cb.top;
+    cb.left = cb.top;
+    cb.radius = card_r;
+    canvas.draw_borders(cr, cb);
+
+    raster::TextDrawParams tp;
+    tp.font_id = draw_fid != 0 ? draw_fid : fid;
+    tp.font_size = 12.0f;
+    tp.color = selected ? st.fg : st.muted_fg;
+    tp.text = (w && !w->title.empty()) ? w->title
+                                       : ("Window #" + std::to_string(wid));
+    if (const auto tabs = group_members_of(wid).size(); tabs > 1) {
+      tp.text += "  ·  " + std::to_string(tabs) + " tabs";
+    }
+    tp.bounds = raster::RectF{cr.x + 10.0f, cr.y + 24.0f, cr.width - 20.0f, 20.0f};
+    tp.baseline_y = cr.y + 38.0f;
+    canvas.draw_text(tp);
+
+    if (w != nullptr && w->minimized) {
+      raster::TextDrawParams mp;
+      mp.font_id = draw_fid != 0 ? draw_fid : fid;
+      mp.font_size = 10.0f;
+      mp.color = st.muted_fg;
+      mp.text = "Minimized";
+      mp.bounds = raster::RectF{cr.x + 10.0f, cr.y + 52.0f, cr.width - 20.0f, 16.0f};
+      mp.baseline_y = cr.y + 64.0f;
+      canvas.draw_text(mp);
+    }
+
+    cx += card_w + gap;
+  }
 }
 
 const WindowVisualState *
 WindowManager::visual_state(raster::SurfaceId id) const noexcept {
   auto it = m_Visuals.find(id);
   return it != m_Visuals.end() ? &it->second : nullptr;
+}
+
+void WindowManager::set_grouping_policy(
+    std::unique_ptr<IWindowGroupingPolicy> policy) {
+  m_GroupingPolicy = policy ? std::move(policy) : create_no_grouping_policy();
+}
+
+WindowManager::TabGroup *
+WindowManager::find_tab_group(raster::SurfaceId id) noexcept {
+  for (auto &g : m_TabGroups) {
+    if (std::find(g.members.begin(), g.members.end(), id) != g.members.end()) {
+      return &g;
+    }
+  }
+  return nullptr;
+}
+
+const WindowManager::TabGroup *
+WindowManager::find_tab_group(raster::SurfaceId id) const noexcept {
+  for (const auto &g : m_TabGroups) {
+    if (std::find(g.members.begin(), g.members.end(), id) != g.members.end()) {
+      return &g;
+    }
+  }
+  return nullptr;
+}
+
+void WindowManager::sync_group_chrome(const TabGroup &group) {
+  std::vector<raster::WindowTabInfo> tabs;
+  if (group.members.size() > 1) {
+    tabs.reserve(group.members.size());
+    for (const auto mid : group.members) {
+      const auto *mw = m_Scene.find_window(mid);
+      if (mw == nullptr) continue;
+      raster::WindowTabInfo ti;
+      ti.surface_id = mid;
+      ti.title = mw->title.empty() ? ("Win #" + std::to_string(mid)) : mw->title;
+      ti.app_id = mw->app_id;
+      ti.active = (mid == group.active);
+      ti.color_override = mw->color_override;
+      tabs.push_back(std::move(ti));
+    }
+  }
+  for (const auto mid : group.members) {
+    m_Scene.set_window_tabs(mid, (mid == group.active) ? tabs
+                                                       : std::vector<raster::WindowTabInfo>{});
+  }
+}
+
+bool WindowManager::group_window_into(raster::SurfaceId incoming,
+                                      raster::SurfaceId target, bool activate) {
+  if (incoming == 0 || target == 0 || incoming == target) {
+    return false;
+  }
+  auto *in_w = m_Scene.find_window(incoming);
+  auto *tg_w = m_Scene.find_window(target);
+  if (in_w == nullptr || tg_w == nullptr ||
+      in_w->role != protocol::SurfaceRole::Toplevel ||
+      tg_w->role != protocol::SurfaceRole::Toplevel) {
+    return false;
+  }
+  remove_from_tab_group(incoming);
+
+  TabGroup *grp = find_tab_group(target);
+  if (grp == nullptr) {
+    TabGroup ng;
+    ng.members = {target};
+    ng.active = target;
+    m_TabGroups.push_back(std::move(ng));
+    grp = &m_TabGroups.back();
+  }
+  grp->members.push_back(incoming);
+
+  // Align workspace and geometry with the group's active anchor window.
+  if (const auto tws = m_Workspaces.workspace_of(grp->active)) {
+    const auto iws = m_Workspaces.workspace_of(incoming);
+    if (!iws.has_value() || *iws != *tws) {
+      m_Workspaces.move_window(incoming, *tws);
+      // Keep the session's per-workspace window counts in step.
+      m_PendingShellHooks.push_back(
+          ShellHookEvent{ShellHookKind::WindowMovedWorkspace, incoming, *tws});
+    }
+  }
+  const auto *anchor = m_Scene.find_window(grp->active);
+  const raster::RectF shared_rect = anchor ? anchor->geometry : tg_w->geometry;
+  const bool shared_max = anchor ? anchor->maximized : tg_w->maximized;
+  const auto shared_dec = anchor ? anchor->decoration : tg_w->decoration;
+  m_Scene.set_window_maximized(incoming, shared_max);
+  m_Scene.set_window_decoration(incoming, shared_dec);
+  m_Scene.set_window_geometry(incoming, shared_rect);
+  if (auto sit = m_SavedFloatingRects.find(grp->active);
+      sit != m_SavedFloatingRects.end()) {
+    m_SavedFloatingRects[incoming] = sit->second;
+  } else {
+    m_SavedFloatingRects[incoming] = shared_rect;
+  }
+
+  if (activate) {
+    if (auto *old_w = m_Scene.find_window(grp->active)) {
+      old_w->visible = false;
+      old_w->interactive = false;
+      old_w->grouped_hidden = true;
+    }
+    grp->active = incoming;
+    in_w->visible = true;
+    in_w->interactive = true;
+    in_w->grouped_hidden = false;
+    m_Scene.raise_window(incoming);
+    m_Scene.set_window_focused(incoming);
+  } else {
+    in_w->visible = false;
+    in_w->interactive = false;
+    in_w->grouped_hidden = true;
+  }
+
+  if (auto vit = m_Visuals.find(incoming); vit != m_Visuals.end()) {
+    vit->second.rect.snap(shared_rect);
+    vit->second.opacity.snap(1.0f);
+    vit->second.scale.snap(1.0f);
+  }
+  sync_group_chrome(*grp);
+  sync_workspace_interactivity();
+  m_Animating = true;
+  return true;
+}
+
+bool WindowManager::activate_tab(raster::SurfaceId id) {
+  TabGroup *grp = find_tab_group(id);
+  if (grp == nullptr) {
+    return false;
+  }
+  auto *next_w = m_Scene.find_window(id);
+  if (next_w == nullptr) {
+    return false;
+  }
+  if (grp->active == id) {
+    next_w->visible = true;
+    next_w->interactive = true;
+    next_w->grouped_hidden = false;
+    m_Scene.raise_window(id);
+    m_Scene.set_window_focused(id);
+    sync_group_chrome(*grp);
+    return true;
+  }
+
+  raster::RectF rect = next_w->geometry;
+  bool is_max = next_w->maximized;
+  auto dec = next_w->decoration;
+  std::optional<raster::RectF> saved_float;
+  if (auto *old_w = m_Scene.find_window(grp->active)) {
+    rect = old_w->geometry;
+    is_max = old_w->maximized;
+    dec = old_w->decoration;
+    if (auto sit = m_SavedFloatingRects.find(grp->active);
+        sit != m_SavedFloatingRects.end()) {
+      saved_float = sit->second;
+    }
+    old_w->visible = false;
+    old_w->interactive = false;
+    old_w->grouped_hidden = true;
+  }
+
+  grp->active = id;
+  next_w->minimized = false;
+  next_w->grouped_hidden = false;
+  next_w->visible = true;
+  next_w->interactive = true;
+  m_Scene.set_window_maximized(id, is_max);
+  m_Scene.set_window_decoration(id, dec);
+  m_Scene.set_window_geometry(id, rect);
+  if (saved_float.has_value()) {
+    m_SavedFloatingRects[id] = *saved_float;
+  }
+  if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+    vit->second.rect.snap(rect);
+    vit->second.opacity.snap(1.0f);
+    vit->second.scale.snap(1.0f);
+  }
+  m_Scene.raise_window(id);
+  m_Scene.set_window_focused(id);
+  sync_group_chrome(*grp);
+  sync_workspace_interactivity();
+  m_Animating = true;
+  return true;
+}
+
+bool WindowManager::detach_tab(raster::SurfaceId id) {
+  TabGroup *grp = find_tab_group(id);
+  if (grp == nullptr || grp->members.size() <= 1) {
+    return false;
+  }
+  auto *w = m_Scene.find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  raster::RectF base_rect = w->geometry;
+  if (const auto *act = m_Scene.find_window(grp->active)) {
+    base_rect = act->geometry;
+  }
+  remove_from_tab_group(id);
+
+  raster::RectF detached{base_rect.x + 32.0f, base_rect.y + 28.0f,
+                         base_rect.width, base_rect.height};
+  detached = clamp_to_workarea(detached, /*full_fit=*/true);
+  w->grouped_hidden = false;
+  w->minimized = false;
+  w->visible = true;
+  w->interactive = true;
+  m_Scene.set_window_maximized(id, false);
+  m_Scene.set_window_decoration(id, protocol::DecorationMode::Themed);
+  m_Scene.set_window_geometry(id, detached);
+  m_Scene.set_window_tabs(id, {});
+  m_SavedFloatingRects[id] = detached;
+  if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+    vit->second.rect.snap(detached);
+    vit->second.opacity.snap(1.0f);
+    vit->second.scale.snap(1.0f);
+  }
+  m_Scene.raise_window(id);
+  m_Scene.set_window_focused(id);
+  sync_workspace_interactivity();
+  m_Animating = true;
+  return true;
+}
+
+void WindowManager::remove_from_tab_group(raster::SurfaceId id) {
+  for (auto git = m_TabGroups.begin(); git != m_TabGroups.end(); ++git) {
+    auto mit = std::find(git->members.begin(), git->members.end(), id);
+    if (mit == git->members.end()) continue;
+
+    const std::size_t idx =
+        static_cast<std::size_t>(mit - git->members.begin());
+    const bool was_active = (git->active == id);
+    raster::RectF old_rect;
+    bool old_max = false;
+    auto old_dec = protocol::DecorationMode::Themed;
+    bool have_old = false;
+    if (const auto *ow = m_Scene.find_window(id)) {
+      old_rect = ow->geometry;
+      old_max = ow->maximized;
+      old_dec = ow->decoration;
+      have_old = true;
+    }
+
+    git->members.erase(mit);
+    if (auto *ow = m_Scene.find_window(id)) {
+      ow->grouped_hidden = false;
+      m_Scene.set_window_tabs(id, {});
+    }
+
+    if (git->members.empty()) {
+      m_TabGroups.erase(git);
+      return;
+    }
+
+    if (was_active) {
+      const std::size_t next_idx = (idx > 0) ? (idx - 1) : 0;
+      const auto next_id = git->members[next_idx];
+      git->active = next_id;
+      if (auto *nw = m_Scene.find_window(next_id)) {
+        nw->grouped_hidden = false;
+        nw->visible = true;
+        nw->interactive = true;
+        if (have_old) {
+          m_Scene.set_window_maximized(next_id, old_max);
+          m_Scene.set_window_decoration(next_id, old_dec);
+          m_Scene.set_window_geometry(next_id, old_rect);
+          if (auto vit = m_Visuals.find(next_id); vit != m_Visuals.end()) {
+            vit->second.rect.snap(old_rect);
+            vit->second.opacity.snap(1.0f);
+            vit->second.scale.snap(1.0f);
+          }
+        }
+        m_Scene.raise_window(next_id);
+        m_Scene.set_window_focused(next_id);
+        if (have_old && old_max) {
+          m_PendingShellHooks.push_back(ShellHookEvent{
+              ShellHookKind::MaximizedHandoff, next_id,
+              m_Workspaces.workspace_of(next_id).value_or(m_Workspaces.active_id())});
+        }
+      }
+    }
+
+    if (git->members.size() == 1) {
+      m_Scene.set_window_tabs(git->members.front(), {});
+      m_TabGroups.erase(git);
+    } else {
+      sync_group_chrome(*git);
+    }
+    sync_workspace_interactivity();
+    return;
+  }
+}
+
+void WindowManager::refresh_group_tabs(raster::SurfaceId any_member) {
+  if (TabGroup *grp = find_tab_group(any_member)) {
+    sync_group_chrome(*grp);
+  }
+}
+
+bool WindowManager::is_window_grouped(raster::SurfaceId id) const noexcept {
+  const TabGroup *grp = find_tab_group(id);
+  return grp != nullptr && grp->members.size() > 1;
+}
+
+std::optional<raster::RectF>
+WindowManager::group_rect_of(raster::SurfaceId id) const noexcept {
+  const TabGroup *grp = find_tab_group(id);
+  if (grp == nullptr || grp->members.size() <= 1) {
+    return std::nullopt;
+  }
+  if (const auto *act = m_Scene.find_window(grp->active)) {
+    return act->geometry;
+  }
+  return std::nullopt;
+}
+
+std::vector<raster::SurfaceId>
+WindowManager::group_members_of(raster::SurfaceId id) const {
+  if (const TabGroup *grp = find_tab_group(id)) {
+    return grp->members;
+  }
+  return {};
 }
 
 } // namespace giraffa::wm

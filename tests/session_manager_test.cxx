@@ -1,0 +1,1237 @@
+#include <giraffa/config/session_config.hxx>
+#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/objects/action_registry.hxx>
+#include <giraffa/objects/datatype_registry.hxx>
+#include <giraffa/objects/flow_transformer.hxx>
+#include <giraffa/objects/library_loader.hxx>
+#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/raster/raster_engine.hxx>
+#include <giraffa/vfs/vfs_backend.hxx>
+#include <giraffa/wm/grouping_policy.hxx>
+#include <giraffa/wm/session_manager.hxx>
+#include <giraffa/wm/wallpaper_backend.hxx>
+#include <giraffa/wm/window_manager.hxx>
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <filesystem>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <variant>
+
+using namespace giraffa;
+
+namespace {
+
+void check_w(bool ok, const char *expr, int line) {
+  if (!ok) {
+    std::cerr << "[FAIL] line " << line << ": " << expr << '\n';
+    std::exit(1);
+  }
+}
+#define CHECK_W(expr) check_w((expr), #expr, __LINE__)
+
+wm::SessionManager make_test_session() {
+  const std::string root = GIRAFFA_PROJECT_ROOT;
+  config::SessionConfig cfg;
+  const bool cfg_ok =
+      config::SessionConfig::load_file(root + "/config/session.conf", cfg);
+  assert(cfg_ok);
+
+  const std::string themes_dir = root + "/" + cfg.themes_dir;
+  auto themes = config::ThemePack::list_available_themes(themes_dir);
+  assert(!themes.empty());
+
+  config::ThemePack pack;
+  const bool pack_ok = config::ThemePack::load(themes_dir, cfg.theme, pack);
+  assert(pack_ok);
+
+  return wm::SessionManager(std::move(cfg), std::move(pack), themes_dir,
+                            std::move(themes), false);
+}
+
+void test_initial_state_and_boards() {
+  auto sm = make_test_session();
+
+  // First workspace is active by default, top bar is 40px, rail has no built-in clutter
+  assert(sm.active_board_index() == 0);
+  assert(!sm.config().boards[sm.active_board_index()].locked);
+  assert(sm.config().panel_top_height == 40);
+  assert(sm.config().window_header_height == 30);
+
+  const auto wa = sm.compute_workarea();
+  assert(wa.y == 40.0f);
+  assert(wa.width ==
+         static_cast<float>(sm.viewport_width() - sm.config().panel_right_width));
+
+  auto initial_model = sm.build_shell_model();
+  assert(initial_model->rail.empty());
+  assert(initial_model->top_height == 40.0f);
+
+  // Switch to second workspace
+  auto acts = sm.handle_shell_click("board-ws2");
+  assert(acts.size() == 1);
+  assert(std::holds_alternative<wm::SessionActionSwitchBoard>(acts[0]));
+  assert(sm.active_board_index() == 1);
+
+  // Clicking the already-active workspace starts inline renaming
+  auto rename_start = sm.handle_shell_click("board-ws2");
+  assert(rename_start.empty());
+  assert(sm.is_renaming_workspace());
+  auto edit_model = sm.build_shell_model();
+  assert(edit_model->boards[1].editing);
+
+  // Type a new name (Backspace + UTF-8 text + Enter commits)
+  std::vector<wm::SessionAction> rename_acts;
+  for (int i = 0; i < 12; ++i) {
+    assert(sm.handle_rename_input(
+        input::KeyInputEvent{input::KeyCode::Backspace, 0, 0,
+                             input::KeyAction::Pressed, 0, 0},
+        rename_acts));
+  }
+  assert(sm.handle_rename_input(input::TextInputEvent{"Dev", 0}, rename_acts));
+  assert(sm.handle_rename_input(
+      input::KeyInputEvent{input::KeyCode::Enter, 0, 0,
+                           input::KeyAction::Pressed, 0, 0},
+      rename_acts));
+  assert(!sm.is_renaming_workspace());
+  assert(rename_acts.size() == 1);
+  assert(std::holds_alternative<wm::SessionActionConfigureBoards>(rename_acts[0]));
+  assert(sm.config().boards[1].name == "Dev");
+
+  // Switch back to ws1 and request project save
+  acts = sm.handle_shell_click("board-ws1");
+  assert(acts.size() == 1);
+  auto save_user = sm.handle_shell_click("btn-save-project");
+  assert(save_user.size() == 1);
+  auto *sv = std::get_if<wm::SessionActionSaveProject>(&save_user[0]);
+  assert(sv != nullptr);
+  assert(sv->board_id == "ws1");
+
+  // Save completion populates shelf (deduplicated) and clicking opens it
+  sm.on_project_save_finished(true, "ws1.giraffa-project");
+  sm.on_project_save_finished(true, "ws1.giraffa-project");
+  assert(sm.shelf_items().size() == 1);
+
+  auto open_acts = sm.handle_shell_click("shelf-item-0");
+  assert(open_acts.size() == 1);
+  auto *op = std::get_if<wm::SessionActionOpenProjectFile>(&open_acts[0]);
+  assert(op != nullptr);
+  assert(op->filename == "ws1.giraffa-project");
+}
+
+void test_maximize_per_app_colors_and_destroy_cleanup() {
+  auto sm = make_test_session();
+  assert(!sm.rail_collapsed());
+
+  // Register a demo editor window with its own app_id
+  sm.on_window_created(42, "Notes", "giraffa-demo-editor");
+
+  // Maximize via typed shell hook
+  auto acts = sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 42});
+  assert(sm.maximized_surface() == 42);
+  assert(sm.rail_collapsed()); // auto_collapse_widgets_on_max
+  assert(acts.size() == 2);
+
+  // MergedHeader must use giraffa-demo-editor's sage palette, not default honey
+  const auto model = sm.build_shell_model();
+  assert(model->merged.active);
+  assert(model->merged.title == "Notes");
+  const auto expected_primary = raster::parse_hex_color(
+      sm.theme().tokens.colors_for_app("giraffa-demo-editor").primary_bg);
+  const auto default_primary =
+      raster::parse_hex_color(sm.theme().tokens.default_app_colors.primary_bg);
+  assert(expected_primary.r != default_primary.r ||
+         expected_primary.g != default_primary.g);
+  assert(model->merged.primary_bg.r == expected_primary.r &&
+         model->merged.primary_bg.g == expected_primary.g &&
+         model->merged.primary_bg.b == expected_primary.b);
+
+  // Destroying a maximized window must clear maximized state and restore rail
+  auto cleanup = sm.on_window_destroyed(42);
+  assert(sm.maximized_surface() == 0);
+  assert(!sm.rail_collapsed());
+  assert(cleanup.size() == 1);
+  assert(std::holds_alternative<wm::SessionActionSetWorkarea>(cleanup[0]));
+}
+
+void test_morph_widget_rail_modes_and_theme_cycle() {
+  auto sm = make_test_session();
+  sm.on_window_created(7, "Filer", "giraffa-filer");
+
+  // Morph into live widget -> docks surface into right ┐-panel card slot
+  auto morph_acts = sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::MorphToWidget, 7});
+  assert(!sm.rail_collapsed());
+  assert(morph_acts.size() == 3);
+  auto *dock = std::get_if<wm::SessionActionDockWidget>(&morph_acts[1]);
+  assert(dock && dock->surface_id == 7 && dock->visible);
+  const auto slot0 = sm.compute_morphed_widget_slot(0);
+  assert(dock->slot_rect.x == slot0.x && dock->slot_rect.y == slot0.y &&
+         dock->slot_rect.width == slot0.width &&
+         dock->slot_rect.height == slot0.height);
+
+  // ShellModel reserves live_body_height on the Morphed card
+  const auto model = sm.build_shell_model();
+  assert(!model->rail.empty() &&
+         model->rail[0].kind == raster::RailCardKind::Morphed &&
+         model->rail[0].live_body_height > 0.0f);
+
+  // Collapse rail -> keeps live HTML surface visible in compact miniature slot & notifies Mini mode
+  auto collapse_acts = sm.handle_shell_click("btn-toggle-rail");
+  assert(sm.rail_collapsed());
+  bool got_mini_dock = false;
+  bool got_mini = false;
+  for (const auto &a : collapse_acts) {
+    if (const auto *dk = std::get_if<wm::SessionActionDockWidget>(&a)) {
+      if (dk->surface_id == 7 && dk->visible && dk->slot_rect.width <= 36.0f &&
+          dk->slot_rect.height == 28.0f) {
+        got_mini_dock = true;
+      }
+    }
+    if (const auto *pm =
+            std::get_if<wm::SessionActionNotifyPresentationMode>(&a)) {
+      if (pm->surface_id == 7 &&
+          pm->mode == protocol::SurfacePresentationMode::Mini) {
+        got_mini = true;
+      }
+    }
+  }
+  assert(got_mini_dock);
+  assert(got_mini);
+
+  // Pop widget back out -> undocks back to framed window + Window mode
+  auto pop_acts = sm.handle_shell_click("popout-7");
+  assert(pop_acts.size() == 2);
+  auto *undock = std::get_if<wm::SessionActionUndockWidget>(&pop_acts[0]);
+  auto *pm = std::get_if<wm::SessionActionNotifyPresentationMode>(&pop_acts[1]);
+  assert(undock && undock->surface_id == 7);
+  assert(pm && pm->mode == protocol::SurfacePresentationMode::Window);
+
+  // Cycle theme
+  const std::string before_theme = sm.theme().tokens.name;
+  auto theme_acts = sm.handle_shell_click("btn-cycle-theme");
+  assert(theme_acts.size() == 1);
+  assert(std::holds_alternative<wm::SessionActionSetWindowTheme>(theme_acts[0]));
+  assert(sm.theme().tokens.name != before_theme);
+}
+
+void test_apply_wm_action_and_malformed_ids() {
+  auto sm = make_test_session();
+  // Malformed target ids must not throw or crash
+  assert(sm.handle_shell_click("popout-notanumber").empty());
+  assert(sm.handle_shell_click("shelf-item-999").empty());
+  assert(sm.handle_shell_click("board-nonexistent").empty());
+
+  // Apply WM actions against a real RasterEngine + WindowManager
+  raster::RasterEngine engine;
+  wm::WindowManager wm_inst(engine.scene(), sm.compute_workarea());
+  wm_inst.workspaces().configure_boards(sm.config().boards);
+
+  const auto resize_acts = sm.set_viewport(1600, 900);
+  assert(resize_acts.size() == 2);
+  for (const auto &a : resize_acts) {
+    assert(wm::apply_wm_action(a, engine, wm_inst, 9000));
+  }
+  assert(wm_inst.workarea().width ==
+         static_cast<float>(1600 - sm.config().panel_right_width));
+
+  // Maximize + unmaximize via merged header must keep visual_state rect in sync with geometry
+  raster::WindowCreateParams wp;
+  wp.id = 55;
+  wp.role = protocol::SurfaceRole::Toplevel;
+  wp.decoration = protocol::DecorationMode::Themed;
+  wp.title = "Notes";
+  wp.app_id = "giraffa-demo-editor";
+  wp.geometry = raster::RectF{140.0f, 90.0f, 520.0f, 400.0f};
+  auto *w55 = engine.scene().create_window(wp, nullptr);
+  assert(w55 != nullptr);
+  wm_inst.manage_window(55);
+  sm.on_window_created(55, "Notes", "giraffa-demo-editor");
+
+  for (const auto &a : sm.handle_shell_hook(
+           wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 55})) {
+    assert(wm::apply_wm_action(a, engine, wm_inst, 9000));
+  }
+  assert(w55->maximized);
+  assert(w55->decoration == protocol::DecorationMode::Custom);
+  const auto max_vis = wm_inst.visual_state(55)->rect.current();
+  assert(max_vis.width == w55->geometry.width);
+  assert(max_vis.height == w55->geometry.height);
+
+  for (const auto &a : sm.handle_shell_click("btn-merged-unmax")) {
+    assert(wm::apply_wm_action(a, engine, wm_inst, 9000));
+  }
+  assert(!w55->maximized);
+  assert(w55->decoration == protocol::DecorationMode::Themed);
+  assert(w55->geometry.width == 520.0f);
+  assert(wm_inst.visual_state(55)->rect.current().width == 520.0f);
+  assert(wm_inst.visual_state(55)->rect.current().x == w55->geometry.x);
+}
+
+void test_system_board_actions_and_flow_transformers() {
+  auto sm = make_test_session();
+
+  // Receive a flow item and verify trash policy cycling & shelf clear
+  sm.on_flow_item_received("note.html", "Converted");
+
+  // Cycle trash policy: suffix -> xattr -> vault -> suffix
+  const std::string p0 = sm.config().trash_policy;
+  (void)sm.handle_shell_click("sys-cycle-trash");
+  assert(sm.config().trash_policy != p0);
+  (void)sm.handle_shell_click("sys-cycle-trash");
+  (void)sm.handle_shell_click("sys-cycle-trash");
+  assert(sm.config().trash_policy == p0);
+
+  // Clear shelf
+  assert(!sm.shelf_items().empty());
+  (void)sm.handle_shell_click("sys-clear-shelf");
+  assert(sm.shelf_items().empty());
+
+  // FlowTransformerRegistry: Markdown -> HTML and PlainText -> Report
+  const auto reg = objects::FlowTransformerRegistry::create_default();
+  assert(reg.size() >= 2);
+
+  objects::FlowPayload md;
+  md.mime_type = "text/markdown";
+  md.suggested_name = "hello.md";
+  const std::string md_src = "# Hello\n\n- One\n- Two\n";
+  md.bytes.assign(md_src.begin(), md_src.end());
+  const auto md_res = reg.transform(md);
+  assert(md_res.has_value());
+  assert(md_res->output_mime == "text/html");
+  assert(md_res->output_filename == "hello.html");
+  const std::string md_html(md_res->output_bytes.begin(),
+                            md_res->output_bytes.end());
+  assert(md_html.find("<h1>Hello</h1>") != std::string::npos);
+  assert(md_html.find("<li>One</li>") != std::string::npos);
+
+  objects::FlowPayload log;
+  log.mime_type = "text/plain";
+  log.suggested_name = "build.log";
+  const std::string log_src = "line1\nline2\n";
+  log.bytes.assign(log_src.begin(), log_src.end());
+  const auto log_res = reg.transform(log);
+  assert(log_res.has_value());
+  assert(log_res->output_filename == "build.report.html");
+  const std::string log_html(log_res->output_bytes.begin(),
+                             log_res->output_bytes.end());
+  assert(log_html.find("<pre>line1\nline2\n</pre>") != std::string::npos);
+
+  // Dock launchers, dock window focus, and "+" new project board
+  sm.set_launchers({raster::ShellAppLauncher{"giraffa-filer", "Filer"}});
+  const auto m2 = sm.build_shell_model();
+  assert(m2->launchers.size() == 1 && m2->launchers[0].app_id == "giraffa-filer");
+
+  const auto la = sm.handle_shell_click("launch-giraffa-filer");
+  assert(la.size() == 1);
+  auto *launch_act = std::get_if<wm::SessionActionLaunchApp>(&la[0]);
+  assert(launch_act && launch_act->app_id == "giraffa-filer");
+
+  const auto fa = sm.handle_shell_click("dock-win-42");
+  assert(fa.size() == 1);
+  auto *focus_act = std::get_if<wm::SessionActionFocusWindow>(&fa[0]);
+  assert(focus_act && focus_act->surface_id == 42);
+
+  const std::size_t boards_before = sm.config().boards.size();
+  const auto ba = sm.handle_shell_click("btn-add-board");
+  assert(sm.config().boards.size() == boards_before + 1);
+  assert(ba.size() == 2);
+  assert(std::holds_alternative<wm::SessionActionConfigureBoards>(ba[0]));
+  assert(std::holds_alternative<wm::SessionActionSwitchBoard>(ba[1]));
+
+  // Native widget catalog, picker, auto-docking on create, pin-to-board, and close
+  sm.set_widget_catalog({raster::ShellWidgetCatalogItem{
+      "giraffa-widget-sysmon", "System Monitor"}});
+  assert(!sm.widget_picker_open());
+  (void)sm.handle_shell_click("btn-toggle-widget-picker");
+  assert(sm.widget_picker_open());
+
+  const auto add_w = sm.handle_shell_click("add-widget-giraffa-widget-sysmon");
+  assert(!sm.widget_picker_open());
+  assert(add_w.size() == 1);
+  auto *wlaunch = std::get_if<wm::SessionActionLaunchApp>(&add_w[0]);
+  assert(wlaunch && wlaunch->app_id == "giraffa-widget-sysmon");
+
+  // Native widget surface auto-docks into right rail and stays out of app dock
+  const auto wc_acts = sm.on_window_created(
+      99, "System Monitor", "giraffa-widget-sysmon", /*is_widget=*/true);
+  assert(!wc_acts.empty());
+  const auto mw = sm.build_shell_model();
+  assert(!mw->rail.empty() && mw->rail[0].is_native_widget &&
+         mw->rail[0].surface_id == 99);
+  for (const auto &d : mw->dock) {
+    assert(d.surface_id != 99);
+  }
+
+  // Pin widget onto active Project Board
+  const auto pin_acts = sm.handle_shell_click("pin-board-99");
+  assert(!pin_acts.empty());
+  auto *pin = std::get_if<wm::SessionActionPinWidgetToBoard>(&pin_acts[0]);
+  assert(pin && pin->surface_id == 99 && pin->board_rect.width > 100.0f);
+
+  // Close widget
+  const auto cls_acts = sm.handle_shell_click("close-widget-99");
+  assert(cls_acts.size() == 1);
+  auto *cls = std::get_if<wm::SessionActionCloseWindow>(&cls_acts[0]);
+  assert(cls && cls->surface_id == 99);
+
+  // Wallpapers: global, per-workspace override, and top-bar cycle button
+  sm.set_available_wallpapers(
+      {"share/wallpapers/giraffa-prism.svg",
+       "share/wallpapers/giraffa-horizon.svg"});
+  auto wp_m0 = sm.build_shell_model();
+  assert(wp_m0->has_wallpaper_picker);
+  assert(wp_m0->wallpaper_uri.empty());
+
+  (void)sm.handle_shell_click("btn-cycle-wallpaper");
+  auto wp_m1 = sm.build_shell_model();
+  assert(wp_m1->wallpaper_uri == "file://share/wallpapers/giraffa-prism.svg");
+
+  (void)sm.handle_shell_click("btn-cycle-wallpaper");
+  auto wp_m2 = sm.build_shell_model();
+  assert(wp_m2->wallpaper_uri == "file://share/wallpapers/giraffa-horizon.svg");
+
+  // Third click wraps back to solid canvas
+  (void)sm.handle_shell_click("btn-cycle-wallpaper");
+  auto wp_m3 = sm.build_shell_model();
+  assert(wp_m3->wallpaper_uri.empty());
+
+  // Always-present dock Apps button launches Filer in Start Menu (--apps) mode
+  const auto apps_acts = sm.handle_shell_click("btn-apps-menu");
+  assert(apps_acts.size() == 1);
+  auto *apps_la = std::get_if<wm::SessionActionLaunchApp>(&apps_acts[0]);
+  assert(apps_la != nullptr);
+  assert(apps_la->app_id == "giraffa-filer");
+  assert(!apps_la->extra_args.empty() && apps_la->extra_args[0] == "--apps");
+
+  // Minimize hook + dock toggle (focus -> minimize -> restore) + saved floating rect restore
+  sm.on_window_created(77, "Notes", "giraffa-demo-editor");
+  // New windows take focus; open a second one so 77 starts unfocused.
+  sm.on_window_created(78, "Build", "giraffa-build");
+  const auto f1 = sm.handle_shell_click("dock-win-77");
+  assert(f1.size() == 1 &&
+         std::holds_alternative<wm::SessionActionFocusWindow>(f1[0]));
+  // Clicking already-focused dock item minimizes it
+  const auto f2 = sm.handle_shell_click("dock-win-77");
+  assert(f2.size() == 1 &&
+         std::holds_alternative<wm::SessionActionMinimizeWindow>(f2[0]));
+  const auto dm = sm.build_shell_model();
+  bool found_min = false;
+  for (const auto &d : dm->dock) {
+    if (d.surface_id == 77) {
+      assert(d.minimized && !d.focused);
+      found_min = true;
+    }
+  }
+  assert(found_min);
+  // Clicking minimized dock item restores & focuses it
+  const auto f3 = sm.handle_shell_click("dock-win-77");
+  assert(f3.size() == 1 &&
+         std::holds_alternative<wm::SessionActionFocusWindow>(f3[0]));
+}
+
+void test_dock_pinning_reordering_and_widget_drag() {
+  auto sm = make_test_session();
+
+  // Pin apps and a file shortcut
+  assert(sm.pin_launcher(raster::ShellAppLauncher{"giraffa-filer", "Filer"}));
+  assert(sm.pin_launcher(raster::ShellAppLauncher{"giraffa-build", "Build"}));
+  // Duplicate without insert index is ignored
+  assert(!sm.pin_launcher(raster::ShellAppLauncher{"giraffa-filer", "Filer"}));
+  assert(sm.launchers().size() == 2);
+
+  // Insert file shortcut at index 1
+  raster::ShellAppLauncher doc_pin;
+  doc_pin.name = "README.md";
+  doc_pin.uri = "file:///tmp/README.md";
+  assert(sm.pin_launcher(doc_pin, 1));
+  assert(sm.launchers().size() == 3);
+  assert(sm.launchers()[1].uri == "file:///tmp/README.md");
+
+  // Reorder: move index 2 ("Build") to index 0
+  assert(sm.move_launcher(2, 0));
+  assert(sm.launchers()[0].app_id == "giraffa-build");
+  assert(sm.launchers()[1].app_id == "giraffa-filer");
+  assert(sm.launchers()[2].uri == "file:///tmp/README.md");
+
+  // Clicking pinned file shortcut emits SessionActionOpenUri
+  const auto open_acts = sm.handle_shell_click("launch-pin-2");
+  assert(open_acts.size() == 1);
+  auto *ou = std::get_if<wm::SessionActionOpenUri>(&open_acts[0]);
+  assert(ou != nullptr && ou->uri == "file:///tmp/README.md" && !ou->is_dir);
+
+  // Unpin via right-click target id (app and file pin)
+  (void)sm.handle_shell_click("unpin-pin-2");
+  assert(sm.launchers().size() == 2);
+  (void)sm.handle_shell_click("unpin-giraffa-build");
+  assert(sm.launchers().size() == 1 && sm.launchers()[0].app_id == "giraffa-filer");
+  assert(sm.unpin_launcher_by_ref("app://giraffa-filer"));
+  assert(sm.launchers().empty());
+
+  // Reorder docked widgets and pin at custom coordinates
+  (void)sm.on_window_created(101, "Clock", "giraffa-widget-clock", true);
+  (void)sm.on_window_created(102, "Sysmon", "giraffa-widget-sysmon", true);
+  auto m0 = sm.build_shell_model();
+  assert(m0->rail.size() == 2 && m0->rail[0].surface_id == 101 &&
+         m0->rail[1].surface_id == 102);
+
+  const auto reord = sm.reorder_morphed_widget(102, 0);
+  assert(reord.size() == 2);
+  auto m1 = sm.build_shell_model();
+  assert(m1->rail[0].surface_id == 102 && m1->rail[1].surface_id == 101);
+
+  const auto pinned = sm.pin_widget_at(102, 400.0f, 300.0f);
+  assert(!pinned.empty());
+  auto *pin_act = std::get_if<wm::SessionActionPinWidgetToBoard>(&pinned[0]);
+  assert(pin_act != nullptr && pin_act->surface_id == 102);
+  assert(pin_act->board_rect.x >= 12.0f && pin_act->board_rect.y >= 52.0f);
+  assert(sm.build_shell_model()->rail.size() == 1);
+}
+
+void test_pluggable_wallpaper_backend_and_config() {
+  auto sm = make_test_session();
+  assert(sm.config().window_buttons_position == "left");
+  assert(sm.config().window_grouping_policy == "none");
+  assert(sm.config().merged_header_align == "left");
+
+  // Verify Aqua theme pack loads and exposes data-driven glossy + aqua button tokens.
+  config::ThemePack aqua_pack;
+  assert(config::ThemePack::load(
+      std::string(GIRAFFA_PROJECT_ROOT) + "/themes", "aqua", aqua_pack));
+  assert(aqua_pack.tokens.buttons_style == "aqua");
+  assert(aqua_pack.tokens.glossy_chrome);
+
+  auto vfs = vfs::create_in_memory_vfs();
+  assert(vfs->mkdir_p("/wp"));
+
+  // Minimal valid 1x1 RGBA PNG (stored WITHOUT a .png extension to prove sniffing).
+  const std::vector<std::uint8_t> kPng1x1 = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+      0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+      0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+  assert(vfs->write_bytes("/wp/no_ext_png", kPng1x1));
+
+  // Minimal valid SVG
+  const std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"></svg>";
+  assert(vfs->write_bytes(
+      "/wp/bg.svg",
+      std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(svg.data()), svg.size())));
+
+  // Fake PNG (plain text with .png extension) must be rejected.
+  const std::string fake = "not actually a png";
+  assert(vfs->write_bytes(
+      "/wp/fake.png",
+      std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(fake.data()), fake.size())));
+
+  auto wb = wm::create_vfs_wallpaper_backend(*vfs, {"/wp"});
+  assert(wb->backend_name() == "vfs");
+
+  const auto png_res = wb->resolve("file:///wp/no_ext_png");
+  assert(png_res.has_value() && png_res->codec_name == "stb_image");
+  assert(wb->resolve("/wp/fake.png") == std::nullopt);
+
+  const auto listed = wb->list();
+  assert(listed.size() == 2);
+
+  // Register a custom decoder at runtime -> VfsWallpaperBackend picks it up automatically.
+  struct DummyGfxDecoder final : raster::IImageDecoder {
+    std::string_view name() const noexcept override { return "dummy-gfx"; }
+    bool sniff(std::span<const std::uint8_t> b) const override {
+      return b.size() >= 4 && b[0] == 'G' && b[1] == 'F' && b[2] == 'X' &&
+             b[3] == '1';
+    }
+    bool decode(std::span<const std::uint8_t>, raster::ImageBitmap &out) const override {
+      out.width = 1;
+      out.height = 1;
+      out.rgba = {255, 0, 0, 255};
+      return true;
+    }
+  };
+  raster::ImageDecoderRegistry::instance().add(std::make_shared<DummyGfxDecoder>());
+  const std::vector<std::uint8_t> custom_bytes = {'G', 'F', 'X', '1', 0};
+  assert(vfs->write_bytes("/wp/custom.gfx", custom_bytes));
+  const auto custom_res = wb->resolve("/wp/custom.gfx");
+  assert(custom_res.has_value() && custom_res->codec_name == "dummy-gfx");
+}
+
+void test_left_buttons_and_pluggable_tab_grouping() {
+  raster::RasterEngine engine;
+  auto theme = raster::WindowTheme::default_theme();
+  theme.buttons_position = raster::WindowButtonsPosition::Left;
+  engine.scene().set_window_theme(theme);
+
+  wm::WindowManager wm_inst(engine.scene(), raster::RectF{0, 40, 1000, 680});
+  wm_inst.set_grouping_policy(wm::make_window_grouping_policy("all"));
+  assert(wm_inst.grouping_policy()->policy_name() == "all");
+
+  auto make_win = [&](raster::SurfaceId id, const char *title, const char *app_id,
+                      raster::RectF geom) {
+    raster::WindowCreateParams wp;
+    wp.id = id;
+    wp.role = protocol::SurfaceRole::Toplevel;
+    wp.decoration = protocol::DecorationMode::Themed;
+    wp.title = title;
+    wp.app_id = app_id;
+    wp.geometry = geom;
+    assert(engine.scene().create_window(wp, nullptr) != nullptr);
+    wm_inst.manage_window(id);
+    return engine.scene().find_window(id);
+  };
+
+  auto *w1 = make_win(1, "Filer", "giraffa-filer", {50, 60, 600, 420});
+  // Verify window controls are at the very front (left) of the titlebar.
+  const auto c_rc = w1->chrome->element_rect("wm-btn-close");
+  const auto m_rc = w1->chrome->element_rect("wm-btn-minimize");
+  const auto x_rc = w1->chrome->element_rect("wm-btn-maximize");
+  const auto h_rc = w1->chrome->element_rect("wm-app-handle");
+  assert(c_rc.x < m_rc.x && m_rc.x < x_rc.x && x_rc.x + x_rc.width <= h_rc.x);
+
+  // Opening a second app groups it into w1 with per-app tabs and shared geometry.
+  auto *w2 = make_win(2, "Notes", "giraffa-demo-editor", {200, 200, 400, 300});
+  assert(wm_inst.is_window_grouped(1) && wm_inst.is_window_grouped(2));
+  assert(w1->grouped_hidden && !w1->visible);
+  assert(!w2->grouped_hidden && w2->visible);
+  assert(w2->geometry.width == 600.0f && w2->geometry.height == 420.0f);
+  assert(w2->tabs.size() == 2);
+  assert(w2->tabs[0].app_id == "giraffa-filer" && !w2->tabs[0].active);
+  assert(w2->tabs[1].app_id == "giraffa-demo-editor" && w2->tabs[1].active);
+
+  // Clicking first tab (or restoring via dock) switches back to w1.
+  wm_inst.restore_window(1);
+  assert(w1->visible && !w1->grouped_hidden);
+  assert(!w2->visible && w2->grouped_hidden);
+  assert(w1->tabs.size() == 2 && w1->tabs[0].active && !w1->tabs[1].active);
+
+  // Detaching w2 yields two separate standalone windows with cleared tab strips.
+  assert(wm_inst.detach_tab(2));
+  assert(!wm_inst.is_window_grouped(1) && !wm_inst.is_window_grouped(2));
+  assert(w1->visible && w2->visible);
+  assert(w1->tabs.empty() && w2->tabs.empty());
+
+  // Switch policy to "same_app": a third Filer groups with w1 (not w2).
+  wm_inst.set_grouping_policy(wm::make_window_grouping_policy("same_app"));
+  auto *w3 = make_win(3, "Filer 2", "giraffa-filer", {100, 100, 500, 400});
+  assert(wm_inst.is_window_grouped(1) && wm_inst.is_window_grouped(3));
+  assert(!wm_inst.is_window_grouped(2));
+  assert(w3->visible && w1->grouped_hidden);
+
+  // Closing active tab w3 reveals w1 immediately and dissolves the group.
+  wm_inst.request_close_window(3);
+  assert(w1->visible && !w1->grouped_hidden);
+  assert(w1->tabs.empty());
+  assert(!wm_inst.is_window_grouped(1));
+}
+
+void test_action_registry_downscaler_and_datatypes() {
+  // 1) IActionRegistry: direct vs translated vs destructive ordering + disconnect cleanup
+  objects::TypeRegistry types;
+  auto reg = objects::create_in_memory_action_registry();
+  assert(reg->registry_name() == "in-memory");
+
+  reg->register_actions(
+      0,
+      {
+          objects::ObjectAction{"sys.shred", "Shred", {}, {}, {"giraffa/fs.file"},
+                                true, 0},
+          objects::ObjectAction{"sys.open-dir", "Open Dir", {}, {},
+                                {"giraffa/fs.dir"}, false, 0},
+      });
+  reg->register_actions(
+      5,
+      {
+          objects::ObjectAction{"ed.open", "Edit", {}, {}, {"giraffa/fs.file"},
+                                false, 5},
+      });
+
+  objects::LivePresentation file_obj;
+  file_obj.object_type = "giraffa/fs.file";
+  file_obj.object_uri = "file:///tmp/notes/a.bin";
+  file_obj.label = "a.bin";
+
+  const auto hits = reg->query(file_obj, types);
+  assert(hits.size() == 3);
+  // Direct non-destructive first ("Edit"), then translated non-destructive ("Open Dir"),
+  // then destructive ("Shred").
+  assert(hits[0].action.action_id == "ed.open" &&
+         hits[0].translated_from_type.empty());
+  assert(hits[1].action.action_id == "sys.open-dir" &&
+         hits[1].translated_from_type == "giraffa/fs.file" &&
+         hits[1].target_object.object_uri == "file:///tmp/notes");
+  assert(hits[2].action.action_id == "sys.shred" && hits[2].action.destructive);
+
+  reg->unregister_client(5);
+  assert(reg->query(file_obj, types).size() == 2);
+
+  // 2) Dependency-free RGBA downscaler
+  raster::ImageBitmap src;
+  src.width = 16;
+  src.height = 16;
+  src.rgba.resize(16 * 16 * 4);
+  for (std::size_t i = 0; i < 16 * 16; ++i) {
+    src.rgba[i * 4 + 0] = 40;
+    src.rgba[i * 4 + 1] = 120;
+    src.rgba[i * 4 + 2] = 200;
+    src.rgba[i * 4 + 3] = 255;
+  }
+  raster::ImageBitmap dst;
+  assert(raster::downscale_rgba(src, 4, 4, dst));
+  assert(dst.width == 4 && dst.height == 4 && dst.rgba.size() == 64);
+  assert(dst.rgba[0] == 40 && dst.rgba[1] == 120 && dst.rgba[2] == 200 &&
+         dst.rgba[3] == 255);
+
+  // 3) AmigaOS-style DatatypeRegistry with a mock OS-agnostic IDynamicLibraryLoader
+  //    (simulates a custom GiraffaOS OpenLibrary loader with zero dlopen).
+  static const GiraffaDatatypeVTable kMockVt = {
+      GIRAFFA_DATATYPE_ABI_VERSION,
+      "giraffa.datatype.mock",
+      "Mock DataType",
+      "application/x-giraffa-mock",
+      "giraffa/fs.file",
+      ".mock",
+      [](const uint8_t *b, size_t n) -> int {
+        return (n >= 4 && b[0] == 'M' && b[1] == 'O' && b[2] == 'C' && b[3] == 'K')
+                   ? 1
+                   : 0;
+      },
+      nullptr,
+      [](const uint8_t *, size_t n, char *buf, size_t cap) -> size_t {
+        const std::string s = "Mock (" + std::to_string(n) + " bytes)";
+        const size_t cp = std::min(s.size(), cap - 1);
+        std::memcpy(buf, s.data(), cp);
+        buf[cp] = '\0';
+        return cp;
+      },
+  };
+  static auto mock_query = +[]() -> const GiraffaDatatypeVTable * {
+    return &kMockVt;
+  };
+  struct MockLib final : objects::IDynamicLibrary {
+    void *symbol(std::string_view name) noexcept override {
+      if (name == GIRAFFA_DATATYPE_QUERY_SYMBOL) {
+        return reinterpret_cast<void *>(mock_query);
+      }
+      return nullptr;
+    }
+    std::string_view path() const noexcept override { return "mem://mock.datatype"; }
+  };
+  struct MockLoader final : objects::IDynamicLibraryLoader {
+    std::string_view loader_name() const noexcept override { return "mock-os"; }
+    std::unique_ptr<objects::IDynamicLibrary>
+    open(std::string_view, std::string *) const override {
+      return std::make_unique<MockLib>();
+    }
+  };
+  objects::DatatypeRegistry mock_dt(std::make_shared<MockLoader>());
+  assert(mock_dt.load_module("mem://mock.datatype"));
+  const std::vector<std::uint8_t> mbytes = {'M', 'O', 'C', 'K', '!', '?'};
+  const auto *found_dt = mock_dt.identify(mbytes);
+  assert(found_dt != nullptr && found_dt->id == "giraffa.datatype.mock");
+  assert(objects::DatatypeRegistry::summarize(*found_dt, mbytes) ==
+         "Mock (6 bytes)");
+  mock_dt.register_subtypes_into(types);
+  assert(types.is_compatible("application/x-giraffa-mock", "giraffa/fs.file"));
+
+  // 4) Real POSIX `.datatype` module (`ppm.datatype`) if built
+  const std::string ppm_path =
+      std::string(GIRAFFA_BUILD_DATATYPES_DIR) + "/ppm.datatype";
+  if (std::filesystem::exists(ppm_path)) {
+    std::shared_ptr<const objects::IDynamicLibraryLoader> pl =
+        objects::create_posix_library_loader();
+    assert(pl != nullptr);
+    objects::DatatypeRegistry dt_reg(pl);
+    std::string err;
+    assert(dt_reg.load_module(ppm_path, &err));
+    const std::string ppm_hdr = "P6\n1 1\n255\n";
+    std::vector<std::uint8_t> ppm(ppm_hdr.begin(), ppm_hdr.end());
+    ppm.push_back(10);
+    ppm.push_back(200);
+    ppm.push_back(30);
+    const auto *pdt = dt_reg.identify(ppm);
+    assert(pdt != nullptr && pdt->id == "giraffa.datatype.ppm");
+    const auto dec = objects::DatatypeRegistry::decode_rgba(*pdt, ppm);
+    assert(dec.has_value() && dec->width == 1 && dec->height == 1);
+    assert(dec->rgba[0] == 10 && dec->rgba[1] == 200 && dec->rgba[2] == 30 &&
+           dec->rgba[3] == 255);
+    assert(objects::DatatypeRegistry::summarize(*pdt, ppm) ==
+           "PPM (P6 binary) 1x1");
+  }
+}
+
+} // namespace
+
+void test_apps_window_args_recents_and_shell_uris() {
+  auto sm = make_test_session();
+  sm.set_installed_apps({
+      wm::SessionAppEntry{"giraffa-demo-editor", "Live Notes", "Office", false},
+      wm::SessionAppEntry{"giraffa-build", "Build", "Development", false},
+      wm::SessionAppEntry{"giraffa-widget-clock", "Clock", "Widgets", true},
+  });
+
+  // Recent: most recent first, de-duplicated; the Apps window itself is skipped.
+  sm.on_window_created(301, "Build", "giraffa-build");
+  sm.on_window_created(302, "Notes", "giraffa-demo-editor");
+  sm.on_window_created(303, "Build 2", "giraffa-build");
+  sm.on_window_created(304, "Apps", "giraffa-filer");
+  assert(sm.recent_apps().size() == 2);
+  assert(sm.recent_apps()[0] == "giraffa-build");
+  assert(sm.recent_apps()[1] == "giraffa-demo-editor");
+
+  const auto args = sm.apps_window_args();
+  auto has_arg = [&](std::string_view prefix, std::string_view needle) {
+    for (const auto &a : args) {
+      if (a.starts_with(prefix)) {
+        return a.find(needle) != std::string::npos;
+      }
+    }
+    return false;
+  };
+  assert(args.front() == "--apps");
+  assert(has_arg("--running=", "giraffa-build"));
+  assert(has_arg("--recent=", "giraffa-build,giraffa-demo-editor"));
+
+  // shell://pin puts an installed app on the desktop; unknown ids are refused.
+  assert(!sm.is_on_desktop("giraffa-demo-editor"));
+  const auto pin = sm.handle_shell_uri("shell://pin/giraffa-demo-editor");
+  assert(pin.has_value());
+  assert(sm.is_on_desktop("giraffa-demo-editor"));
+  const auto bad = sm.handle_shell_uri("shell://pin/not-installed");
+  assert(bad.has_value() && bad->empty());
+  assert(!sm.is_on_desktop("not-installed"));
+  const auto unpin = sm.handle_shell_uri("shell://unpin/giraffa-demo-editor");
+  assert(unpin.has_value());
+  assert(!sm.is_on_desktop("giraffa-demo-editor"));
+
+  // Live status: a subscriber gets the current status once, then only changes.
+  sm.subscribe_app_status(900);
+  auto ups = sm.take_app_status_updates();
+  assert(ups.size() == 1);
+  const auto *n0 = std::get_if<wm::SessionActionNotifyAppStatus>(&ups[0]);
+  assert(n0 != nullptr && n0->surface_id == 900);
+  assert(std::find(n0->status.running.begin(), n0->status.running.end(),
+                   "giraffa-build") != n0->status.running.end());
+  assert(sm.take_app_status_updates().empty()); // nothing changed
+  (void)sm.handle_shell_uri("shell://pin/giraffa-build");
+  ups = sm.take_app_status_updates();
+  assert(ups.size() == 1);
+  const auto *n1 = std::get_if<wm::SessionActionNotifyAppStatus>(&ups[0]);
+  assert(n1 != nullptr &&
+         std::find(n1->status.on_desktop.begin(), n1->status.on_desktop.end(),
+                   "giraffa-build") != n1->status.on_desktop.end());
+  (void)sm.on_window_destroyed(301);
+  (void)sm.on_window_destroyed(303);
+  ups = sm.take_app_status_updates(); // Build no longer running
+  assert(ups.size() == 1);
+  (void)sm.on_window_destroyed(900);  // subscriber gone: no more pushes
+  (void)sm.handle_shell_uri("shell://unpin/giraffa-build");
+  assert(sm.take_app_status_updates().empty());
+
+  // Not a shell request: left to the normal open path.
+  assert(!sm.handle_shell_uri("file:///tmp/x").has_value());
+  assert(!sm.handle_shell_uri("shell://format/giraffa-build").has_value());
+}
+
+void test_widget_registry_slots_and_builtins() {
+  // Registry basics. The only built-in widget is Filer sync: the time is in
+  // the top panel and "Clock & Date" is the clock widget.
+  auto reg = wm::WidgetRegistry::with_builtins();
+  CHECK_W(reg.is_builtin(wm::kBuiltinFilerSyncWidget));
+  CHECK_W(!reg.is_builtin("shell.clock"));
+  CHECK_W(reg.find(wm::kBuiltinFilerSyncWidget)->supports(wm::WidgetSlot::Desktop));
+  CHECK_W(!reg.find(wm::kBuiltinFilerSyncWidget)->supports(wm::WidgetSlot::Rail));
+  CHECK_W(wm::parse_widget_slot("quick-settings") == wm::WidgetSlot::QuickSettings);
+  CHECK_W(!wm::parse_widget_slot("ceiling"));
+  CHECK_W(reg.for_slot(wm::WidgetSlot::Desktop).size() == 1);
+
+  auto sm = make_test_session();
+  sm.set_installed_apps({
+      wm::SessionAppEntry{"giraffa-widget-clock", "Clock & Date", "Widgets", true,
+                          {"rail", "desktop"}, "small"},
+      wm::SessionAppEntry{"giraffa-widget-tray", "Tray thing", "Widgets", true,
+                          {"tray", "bogus"}, "large"},
+      wm::SessionAppEntry{"shell.filer-sync", "Fake", "Widgets", true, {"rail"}, ""},
+      wm::SessionAppEntry{"shell.clock", "Old id", "Widgets", true, {"rail"}, ""},
+      wm::SessionAppEntry{"giraffa-build", "Build", "Development", false, {}, ""},
+  });
+  const auto &w = sm.widgets();
+  CHECK_W(w.find("giraffa-build") == nullptr);           // apps are not widgets
+  CHECK_W(w.find("giraffa-widget-clock")->provider == wm::WidgetProvider::External);
+  CHECK_W(w.find("giraffa-widget-clock")->size == wm::WidgetSize::Small);
+  const auto *tray = w.find("giraffa-widget-tray");
+  CHECK_W(tray && tray->slots.size() == 1 && tray->supports(wm::WidgetSlot::Tray));
+  CHECK_W(w.is_builtin("shell.filer-sync"));             // manifest cannot shadow it
+  CHECK_W(!w.find("shell.filer-sync")->supports(wm::WidgetSlot::Rail));
+  CHECK_W(w.find("shell.clock") == nullptr);             // nor take a shell.* id
+
+  // Built-ins start on the desktop and are painted from the model.
+  CHECK_W(sm.is_widget_placed(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
+  auto model = sm.build_shell_model();
+  CHECK_W(model->desktop_widgets == std::vector<std::string>{"shell.filer-sync"});
+
+  // Remove / place through the generic API.
+  CHECK_W(sm.remove_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
+  CHECK_W(!sm.remove_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
+  CHECK_W(!sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
+  CHECK_W(sm.place_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop).empty());
+  model = sm.build_shell_model();
+  CHECK_W(model->desktop_widgets.back() == "shell.filer-sync");
+  CHECK_W(sm.handle_shell_click("btn-desktop-toggle-clock").empty()); // gone
+
+  // Unsupported slot or unknown id: refused, nothing launched.
+  CHECK_W(sm.place_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Rail).empty());
+  CHECK_W(sm.place_widget("nope", wm::WidgetSlot::Desktop).empty());
+
+  // The external Clock app is its own widget now: placing it launches it.
+  const auto acts = sm.place_widget("giraffa-widget-clock", wm::WidgetSlot::Rail);
+  CHECK_W(acts.size() == 1 &&
+          std::get_if<wm::SessionActionLaunchApp>(&acts[0]) != nullptr &&
+          std::get_if<wm::SessionActionLaunchApp>(&acts[0])->app_id ==
+              "giraffa-widget-clock");
+  CHECK_W(sm.is_widget_placed(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
+
+  // shell:// requests reach built-ins too (they have no manifest).
+  CHECK_W(sm.handle_shell_uri("shell://unpin/shell.filer-sync").has_value());
+  CHECK_W(!sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
+  CHECK_W(sm.handle_shell_uri("shell://widget/shell.filer-sync").has_value());
+  CHECK_W(sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
+
+  // Ctrl+K lists built-in widgets.
+  sm.open_search();
+  bool found = false;
+  const auto search_model = sm.build_shell_model();
+  for (const auto &r : search_model->search_results) {
+    found = found || r.app_id == "shell.filer-sync";
+  }
+  sm.close_search();
+  CHECK_W(found);
+}
+
+void test_maximized_tab_handoff_keeps_merged_header() {
+  auto sm = make_test_session();
+  const bool rail_before = sm.build_shell_model()->rail_collapsed;
+  (void)sm.on_window_created(41, "Notes A", "giraffa-demo-editor");
+  (void)sm.on_window_created(42, "Notes B", "giraffa-demo-editor");
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 42});
+  CHECK_W(sm.build_shell_model()->merged.active);
+
+  // The maximized tab closes: the session drops the merged header...
+  (void)sm.on_window_destroyed(42);
+  CHECK_W(!sm.build_shell_model()->merged.active);
+  // ...and the WM reports that tab 41 took its place, still maximized.
+  const auto acts = sm.handle_shell_hook(
+      wm::ShellHookEvent{wm::ShellHookKind::MaximizedHandoff, 41});
+  CHECK_W(!acts.empty());
+  auto m = sm.build_shell_model();
+  CHECK_W(m->merged.active && m->merged.title == "Notes A");
+  CHECK_W(m->rail_collapsed);
+
+  // Restoring it brings the rail back to what it was before maximizing.
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 41});
+  m = sm.build_shell_model();
+  CHECK_W(!m->merged.active);
+  CHECK_W(m->rail_collapsed == rail_before);
+
+  // A handoff for an unknown window is ignored.
+  CHECK_W(sm.handle_shell_hook(
+              wm::ShellHookEvent{wm::ShellHookKind::MaximizedHandoff, 999}).empty());
+}
+
+void test_app_shell_items() {
+  std::cout << "Testing app tray / Quick Settings items...\n";
+  auto sm = make_test_session();
+  auto item = [](std::uint64_t client, std::string id, bool qs, std::string value) {
+    raster::ShellItemUpdate u;
+    u.client = client;
+    u.item_id = std::move(id);
+    u.quick_settings = qs;
+    u.icon = "build";
+    u.label = "Build";
+    u.value = std::move(value);
+    return u;
+  };
+  assert(sm.apply_shell_item(item(1, "status", false, "OK")));
+  assert(sm.apply_shell_item(item(1, "profile", true, "Debug")));
+  assert(sm.apply_shell_item(item(2, "status", false, "B's"))); // same id, other app
+  assert(sm.shell_item_count() == 3);
+
+  // Client 2 updating / removing "status" touches only its own item.
+  assert(sm.apply_shell_item(item(2, "status", false, "B2")));
+  auto rm = item(2, "status", false, "");
+  rm.remove = true;
+  assert(sm.apply_shell_item(rm));
+  assert(!sm.apply_shell_item(rm)); // already gone
+  assert(sm.shell_item_count() == 2);
+  {
+    const auto m = sm.build_shell_model();
+    assert(m->tray_items.size() == 1 && m->tray_items[0].value == "OK");
+    assert(m->quick_items.size() == 1 && m->quick_items[0].value == "Debug");
+  }
+
+  // Update in place keeps position and hit id.
+  const auto hit_before = sm.build_shell_model()->tray_items[0].hit_id;
+  assert(sm.apply_shell_item(item(1, "status", false, "FAILED")));
+  {
+    const auto m = sm.build_shell_model();
+    assert(m->tray_items[0].hit_id == hit_before && m->tray_items[0].value == "FAILED");
+  }
+
+  // Click -> activation for the owning connection.
+  const auto acts = sm.handle_shell_click(hit_before);
+  assert(acts.size() == 1);
+  const auto *act = std::get_if<wm::SessionActionActivateShellItem>(&acts[0]);
+  assert(act != nullptr && act->client == 1 && act->item_id == "status");
+  assert(sm.handle_shell_click("ext-item:9999").empty());
+
+  // Per-app limit.
+  for (int i = 0; i < 6; ++i) {
+    (void)sm.apply_shell_item(item(3, "i" + std::to_string(i), false, ""));
+  }
+  std::size_t c3 = sm.shell_item_count() - 2;
+  assert(c3 == wm::SessionManager::kMaxShellItemsPerClient);
+
+  // Disconnect removes all of that client's items.
+  sm.remove_client_shell_items(3);
+  sm.remove_client_shell_items(1);
+  assert(sm.shell_item_count() == 0);
+  assert(sm.build_shell_model()->tray_items.empty());
+  std::cout << "  [PASS] app shell items keyed per client\n";
+}
+
+void test_widget_slots_placement() {
+  std::cout << "Testing widget placement into slots (Apps window / Ctrl+K)...\n";
+  auto sm = make_test_session();
+  sm.set_installed_apps({
+      wm::SessionAppEntry{"giraffa-widget-clock", "Clock", "Widgets", true,
+                          {"rail", "desktop"}, "small"},
+      wm::SessionAppEntry{"giraffa-widget-sysmon", "Monitor", "Widgets", true,
+                          {"rail", "desktop"}, "large"},
+      wm::SessionAppEntry{"giraffa-widget-rail-only", "Rail only", "Widgets", true,
+                          {"rail"}, ""},
+  });
+  auto launches = [](const std::vector<wm::SessionAction> &acts) {
+    std::vector<std::string> ids;
+    for (const auto &a : acts) {
+      if (const auto *l = std::get_if<wm::SessionActionLaunchApp>(&a)) ids.push_back(l->app_id);
+    }
+    return ids;
+  };
+  auto pinned_rect = [](const std::vector<wm::SessionAction> &acts,
+                        raster::SurfaceId sid) -> std::optional<raster::RectF> {
+    for (const auto &a : acts) {
+      if (const auto *p = std::get_if<wm::SessionActionPinWidgetToBoard>(&a);
+          p && p->surface_id == sid) {
+        return p->board_rect;
+      }
+    }
+    return std::nullopt;
+  };
+
+  // shell://widget/<id>@desktop launches; the surface lands on the desktop.
+  auto acts = sm.handle_shell_uri("shell://widget/giraffa-widget-clock@desktop");
+  CHECK_W(acts.has_value() && launches(*acts) == std::vector<std::string>{"giraffa-widget-clock"});
+  acts = sm.on_window_created(301, "Clock", "giraffa-widget-clock", true);
+  const auto r1 = pinned_rect(*acts, 301);
+  CHECK_W(r1.has_value());
+  CHECK_W(r1->width == 176.0f && r1->height == 120.0f); // manifest size "small"
+  const auto wa = sm.compute_workarea();
+  CHECK_W(r1->x + r1->width <= wa.x + wa.width - 228.0f); // left of the built-in column
+  CHECK_W(sm.is_widget_placed("giraffa-widget-clock", wm::WidgetSlot::Desktop));
+  CHECK_W(!sm.is_widget_placed("giraffa-widget-clock", wm::WidgetSlot::Rail));
+  for (const auto &rc : sm.build_shell_model()->rail) {
+    CHECK_W(rc.kind != raster::RailCardKind::Morphed); // not docked in the panel
+  }
+  // Asking again does not launch a second copy.
+  CHECK_W(launches(sm.place_widget("giraffa-widget-clock", wm::WidgetSlot::Desktop)).empty());
+
+  // A large widget gets its own size and a spot that does not overlap.
+  acts = sm.handle_shell_uri("shell://widget/giraffa-widget-sysmon@desktop");
+  acts = sm.on_window_created(302, "Monitor", "giraffa-widget-sysmon", true);
+  const auto r2 = pinned_rect(*acts, 302);
+  CHECK_W(r2.has_value() && r2->width == 320.0f && r2->height == 220.0f);
+  const bool overlap = r1->x < r2->x + r2->width && r2->x < r1->x + r1->width &&
+                       r1->y < r2->y + r2->height && r2->y < r1->y + r1->height;
+  CHECK_W(!overlap);
+
+  // Default (no slot) still docks into the panel.
+  acts = sm.handle_shell_uri("shell://widget/giraffa-widget-rail-only");
+  CHECK_W(launches(*acts).size() == 1);
+  acts = sm.on_window_created(303, "Rail only", "giraffa-widget-rail-only", true);
+  CHECK_W(!pinned_rect(*acts, 303).has_value());
+  CHECK_W(sm.is_widget_placed("giraffa-widget-rail-only", wm::WidgetSlot::Rail));
+  // ...and a slot the manifest does not allow is refused.
+  CHECK_W(sm.handle_shell_uri("shell://widget/giraffa-widget-rail-only@desktop")->empty());
+  CHECK_W(!sm.is_widget_placed("giraffa-widget-rail-only", wm::WidgetSlot::Desktop));
+  CHECK_W(sm.handle_shell_uri("shell://widget/giraffa-widget-clock@ceiling")->empty());
+  CHECK_W(sm.handle_shell_uri("shell://pin/giraffa-widget-clock@desktop")->empty());
+
+  // Closing the desktop widget frees its slot.
+  (void)sm.on_window_destroyed(301);
+  CHECK_W(!sm.is_widget_placed("giraffa-widget-clock", wm::WidgetSlot::Desktop));
+
+  // Ctrl+K: one result per slot; picking "Desktop" places it there.
+  sm.open_search();
+  std::vector<wm::SessionAction> ignored;
+  (void)sm.handle_global_input(input::TextInputEvent{"clock", 0}, ignored);
+  const auto results = sm.compute_search_results();
+  std::optional<std::size_t> desk, panel;
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    if (results[i].id == "widget@desktop:giraffa-widget-clock") desk = i;
+    if (results[i].id == "widget@rail:giraffa-widget-clock") panel = i;
+  }
+  CHECK_W(desk.has_value() && panel.has_value());
+  CHECK_W(results[*desk].title.find("Desktop") != std::string::npos);
+  acts = sm.handle_shell_click("search-hit-" + std::to_string(*desk));
+  CHECK_W(launches(*acts) == std::vector<std::string>{"giraffa-widget-clock"});
+  acts = sm.on_window_created(304, "Clock", "giraffa-widget-clock", true);
+  CHECK_W(pinned_rect(*acts, 304).has_value());
+
+  // A widget already running in the panel moves to the desktop on request.
+  const auto refused = sm.place_widget("giraffa-widget-rail-only", wm::WidgetSlot::Desktop);
+  CHECK_W(refused.empty()); // not allowed there: refused, nothing moves
+  sm.set_installed_apps({
+      wm::SessionAppEntry{"giraffa-widget-rail-only", "Rail only", "Widgets", true,
+                          {"rail", "desktop"}, "medium"}});
+  const auto move = sm.place_widget("giraffa-widget-rail-only", wm::WidgetSlot::Desktop);
+  const auto moved = pinned_rect(move, 303);
+  CHECK_W(moved.has_value() && moved->width == 224.0f);
+  CHECK_W(launches(move).empty());
+  CHECK_W(sm.is_widget_placed("giraffa-widget-rail-only", wm::WidgetSlot::Desktop));
+  CHECK_W(!sm.is_widget_placed("giraffa-widget-rail-only", wm::WidgetSlot::Rail));
+  std::cout << "  [PASS] slots: desktop/panel placement, sizes, Ctrl+K per slot\n";
+}
+
+void test_settings_reload_and_notify() {
+  std::cout << "Testing Settings app hooks (reload, per-app notify)...\n";
+  auto sm = make_test_session();
+  const raster::SurfaceId clock_a = raster::surface_id_base(3) + 1;
+  const raster::SurfaceId clock_b = raster::surface_id_base(3) + 2; // same connection
+  const raster::SurfaceId other = raster::surface_id_base(4) + 1;
+  const raster::SurfaceId wl = raster::surface_id_base(0xFFFF0000ULL) + 1;
+  (void)sm.on_window_created(clock_a, "Clock", "giraffa-widget-clock", false);
+  (void)sm.on_window_created(clock_b, "Clock 2", "giraffa-widget-clock", false);
+  (void)sm.on_window_created(other, "Filer", "giraffa-filer", false);
+  (void)sm.on_window_created(wl, "Fake", "giraffa-widget-clock", false);
+
+  auto acts = sm.handle_shell_uri("shell://settings/changed/giraffa-widget-clock");
+  CHECK_W(acts.has_value() && acts->size() == 1);
+  const auto *n = std::get_if<wm::SessionActionNotifySettingsChanged>(&acts->front());
+  CHECK_W(n != nullptr && n->page_id == "giraffa-widget-clock");
+  CHECK_W(n && n->clients == std::vector<std::uint64_t>{3}); // once, not filer, not Wayland
+  CHECK_W(sm.handle_shell_uri("shell://settings/changed/../x")->empty());
+  CHECK_W(sm.handle_shell_uri("shell://settings/changed/nobody")->empty());
+
+  // Live apply: buttons side and theme change, keyboard / paths do not.
+  auto next = sm.config();
+  next.window_buttons_position = "right";
+  next.keyboard_layout = "us,ua";
+  const auto themes = config::ThemePack::list_available_themes(
+      std::string(GIRAFFA_PROJECT_ROOT) + "/" + sm.config().themes_dir);
+  for (const auto &t : themes) {
+    if (t != sm.config().theme) { next.theme = t; break; }
+  }
+  const std::string old_layout = sm.config().keyboard_layout;
+  const auto applied = sm.apply_settings(next);
+  CHECK_W(sm.config().window_buttons_position == "right");
+  CHECK_W(sm.config().keyboard_layout == old_layout); // after restart only
+  CHECK_W(themes.size() < 2 || sm.config().theme == next.theme);
+  bool theme_action = false;
+  for (const auto &a : applied) {
+    if (const auto *t = std::get_if<wm::SessionActionSetWindowTheme>(&a)) {
+      theme_action = t->theme.buttons_position == raster::WindowButtonsPosition::Right;
+    }
+  }
+  CHECK_W(theme_action);
+
+  // The top-bar button and Ctrl+K open the Settings app.
+  const auto open = sm.handle_shell_click("btn-open-settings");
+  CHECK_W(open.size() == 1);
+  const auto *l = std::get_if<wm::SessionActionLaunchApp>(&open.front());
+  CHECK_W(l != nullptr && l->app_id == "giraffa-settings");
+  std::cout << "  [PASS] notify only the app's own connections; live fields applied\n";
+}
+
+void test_wallpaper_source_wins_over_workspace() {
+  std::cout << "Testing wallpaper source vs per-workspace wallpapers...\n";
+  auto sm = make_test_session();
+  sm.set_wallpaper("file:///ws.png", /*current_workspace_only=*/true);
+  sm.set_board_wallpaper("", "file:///global.png");
+  CHECK_W(sm.active_wallpaper() == "file:///ws.png"); // manual: the workspace's own
+  sm.set_wallpaper_mode("carousel");
+  CHECK_W(sm.active_wallpaper() == "file:///global.png"); // a source wins everywhere
+  sm.set_wallpaper_mode("manual");
+  CHECK_W(sm.active_wallpaper() == "file:///ws.png"); // and the hand-picked one is kept
+  std::cout << "  [PASS]\n";
+}
+
+void test_powerbox_file_pick() {
+  std::cout << "Testing Powerbox file pick bookkeeping...\n";
+  auto sm = make_test_session();
+  const std::string tok = "0123456789abcdef0123456789abcdef";
+  auto acts = sm.begin_file_pick(5, 11, "Wallpaper", {"image/*", "a,b"}, false, tok);
+  CHECK_W(acts.size() == 1);
+  const auto *l = std::get_if<wm::SessionActionLaunchApp>(&acts[0]);
+  CHECK_W(l && l->app_id == "giraffa-filer");
+  // The token travels in the environment, never argv (readable by anyone).
+  CHECK_W(l && l->extra_args == (std::vector<std::string>{"--pick", "--pick-title=Wallpaper",
+                                                          "--accept=image/*"}));
+  CHECK_W(l && l->extra_env.size() == 1 && l->extra_env[0].first == "GIRAFFA_PICK_TOKEN" &&
+          l->extra_env[0].second == tok && l->pick_token == tok);
+  CHECK_W(sm.begin_file_pick(5, 12, "", {}, true, "short").empty()); // weak token refused
+
+  // Wrong token: nothing. Right token: answer to connection 5, request 11, once.
+  CHECK_W(sm.complete_file_pick("ffffffffffffffffffffffffffffffff", "file:///x").empty());
+  acts = sm.complete_file_pick(tok, "file:///home/me/a.png");
+  const auto *fp = acts.empty() ? nullptr : std::get_if<wm::SessionActionFilePicked>(&acts[0]);
+  CHECK_W(fp && fp->client == 5 && fp->request_id == 11 && fp->uri == "file:///home/me/a.png");
+  CHECK_W(sm.complete_file_pick(tok, "file:///again").empty()); // one-time
+  CHECK_W(sm.pending_file_picks() == 0);
+
+  // Non-file answers count as cancel; a second request cancels the first;
+  // folder picks pass --pick-folder; a disconnect forgets the pick.
+  const std::string t2 = std::string(32, 'b'), t3 = std::string(32, 'c');
+  (void)sm.begin_file_pick(5, 20, "", {}, true, t2);
+  acts = sm.begin_file_pick(5, 21, "", {}, true, t3);
+  const auto *cancel = std::get_if<wm::SessionActionFilePicked>(&acts[0]);
+  CHECK_W(cancel && cancel->request_id == 20 && cancel->uri.empty());
+  const auto *l2 = std::get_if<wm::SessionActionLaunchApp>(&acts.back());
+  CHECK_W(l2 && std::find(l2->extra_args.begin(), l2->extra_args.end(), "--pick-folder") !=
+                    l2->extra_args.end());
+  acts = sm.complete_file_pick(t3, "https://evil.example/x");
+  fp = std::get_if<wm::SessionActionFilePicked>(&acts[0]);
+  CHECK_W(fp && fp->request_id == 21 && fp->uri.empty());
+  (void)sm.begin_file_pick(9, 1, "", {}, false, t2);
+  sm.forget_client_file_picks(9);
+  CHECK_W(sm.pending_file_picks() == 0 && sm.complete_file_pick(t2, "file:///y").empty());
+  std::cout << "  [PASS]\n";
+}
+
+int main() {
+  test_powerbox_file_pick();
+  test_wallpaper_source_wins_over_workspace();
+  test_settings_reload_and_notify();
+  test_widget_slots_placement();
+  test_app_shell_items();
+  test_initial_state_and_boards();
+  test_maximize_per_app_colors_and_destroy_cleanup();
+  test_morph_widget_rail_modes_and_theme_cycle();
+  test_apply_wm_action_and_malformed_ids();
+  test_system_board_actions_and_flow_transformers();
+  test_dock_pinning_reordering_and_widget_drag();
+  test_pluggable_wallpaper_backend_and_config();
+  test_left_buttons_and_pluggable_tab_grouping();
+  test_action_registry_downscaler_and_datatypes();
+  test_apps_window_args_recents_and_shell_uris();
+  test_widget_registry_slots_and_builtins();
+  test_maximized_tab_handoff_keeps_merged_header();
+  std::cout << "[session_manager_test] All checks passed!\n";
+  return 0;
+}

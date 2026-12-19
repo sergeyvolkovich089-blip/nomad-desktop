@@ -1,4 +1,5 @@
 #include <giraffa/raster/scene.hxx>
+#include <giraffa/raster/shell_surface.hxx>
 
 #include <algorithm>
 #include <cmath>
@@ -63,9 +64,23 @@ input::CursorShape cursor_from_css_name(std::string_view name) noexcept {
   if (name == "crosshair") {
     return input::CursorShape::Crosshair;
   }
-  if (name == "not-allowed") {
+  if (name == "not-allowed" || name == "no-drop") {
     return input::CursorShape::NotAllowed;
   }
+  // Resize cursors (CSS names; also what Wayland cursor-shape maps to).
+  if (name == "n-resize" || name == "ns-resize" || name == "row-resize") {
+    return input::CursorShape::ResizeN;
+  }
+  if (name == "s-resize") return input::CursorShape::ResizeS;
+  if (name == "e-resize" || name == "ew-resize" || name == "col-resize") {
+    return input::CursorShape::ResizeE;
+  }
+  if (name == "w-resize") return input::CursorShape::ResizeW;
+  if (name == "ne-resize" || name == "nesw-resize") return input::CursorShape::ResizeNE;
+  if (name == "nw-resize" || name == "nwse-resize") return input::CursorShape::ResizeNW;
+  if (name == "se-resize") return input::CursorShape::ResizeSE;
+  if (name == "sw-resize") return input::CursorShape::ResizeSW;
+  if (name == "all-scroll") return input::CursorShape::Move;
   return input::CursorShape::Default;
 }
 
@@ -78,7 +93,15 @@ bool wants_raw_pointer(const Window &w) noexcept {
 
 } // namespace
 
-CompositorScene::CompositorScene() : m_Theme(WindowTheme::default_theme()) {}
+CompositorScene::CompositorScene()
+    : m_Actions(objects::create_in_memory_action_registry()),
+      m_Theme(WindowTheme::default_theme()) {}
+
+void CompositorScene::set_action_registry(
+    std::unique_ptr<objects::IActionRegistry> registry) {
+  m_Actions = registry ? std::move(registry)
+                       : objects::create_in_memory_action_registry();
+}
 
 bool CompositorScene::uses_themed_chrome(const Window &w) const noexcept {
   return w.role == protocol::SurfaceRole::Toplevel &&
@@ -98,7 +121,9 @@ std::uint8_t CompositorScene::detect_resize_edges(const Window &w, float wx,
              wx <= w.geometry.width) {
     edges |= input::EdgeRight;
   }
-  if (wy >= 0.0f && wy < kResizeBorderPx) {
+  const float top_border =
+      (m_Theme.layout == ChromeLayoutKind::TopBar) ? 3.0f : kResizeBorderPx;
+  if (wy >= 0.0f && wy < top_border) {
     edges |= input::EdgeTop;
   } else if (wy > w.geometry.height - kResizeBorderPx &&
              wy <= w.geometry.height) {
@@ -128,7 +153,7 @@ void CompositorScene::rebuild_chrome(Window &w) {
 
   if (!w.chrome) {
     w.chrome =
-        std::make_unique<WindowChrome>(m_Fonts);
+        std::make_unique<WindowChrome>(m_Fonts, &m_SharedResources);
     w.chrome->set_locale(m_SystemLocale);
   }
 
@@ -138,6 +163,8 @@ void CompositorScene::rebuild_chrome(Window &w) {
   state.focused = w.focused;
   state.maximized = w.maximized;
   state.is_wayland_client = (w.origin == ClientOrigin::Wayland);
+  state.color_override = w.color_override;
+  state.tabs = w.tabs;
 
   w.chrome_layout = w.chrome->relayout(
       m_Theme, state, w.titlebar_widgets,
@@ -150,7 +177,9 @@ void CompositorScene::set_window_theme(WindowTheme theme) {
   m_Theme = std::move(theme);
   for (auto &[id, win] : m_Windows) {
     if (win->content) {
-      win->content->set_theme_css(m_Theme.app_tokens_css);
+      win->content->set_theme_css(m_Theme.app_tokens_css_for(
+          win->app_id,
+          win->color_override ? &*win->color_override : nullptr));
     }
     win->chrome.reset();
     rebuild_chrome(*win);
@@ -191,7 +220,9 @@ CompositorScene::create_window(const WindowCreateParams &params,
 
   if (win->content) {
     win->content->set_locale(m_SystemLocale);
-    win->content->set_theme_css(m_Theme.app_tokens_css);
+    win->content->set_theme_css(m_Theme.app_tokens_css_for(
+        win->app_id,
+        win->color_override ? &*win->color_override : nullptr));
   }
 
   rebuild_chrome(*win);
@@ -244,7 +275,8 @@ bool CompositorScene::set_window_content(
   w->content = std::move(content);
   if (w->content) {
     w->content->set_locale(m_SystemLocale);
-    w->content->set_theme_css(m_Theme.app_tokens_css);
+    w->content->set_theme_css(m_Theme.app_tokens_css_for(
+        w->app_id, w->color_override ? &*w->color_override : nullptr));
     sync_content_viewport(*w);
   }
   return true;
@@ -291,6 +323,22 @@ bool CompositorScene::set_window_maximized(SurfaceId id, bool maximized) {
   return true;
 }
 
+bool CompositorScene::set_window_minimized(SurfaceId id, bool minimized) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->minimized = minimized;
+  w->visible = !minimized;
+  w->interactive = !minimized;
+  if (minimized && m_FocusedWindow == id) {
+    w->focused = false;
+    m_FocusedWindow = 0;
+    rebuild_chrome(*w);
+  }
+  return true;
+}
+
 bool CompositorScene::set_window_focused(SurfaceId id) {
   auto *target = find_window(id);
   if (target == nullptr) {
@@ -301,10 +349,16 @@ bool CompositorScene::set_window_focused(SurfaceId id) {
   }
   if (auto *prev = find_window(m_FocusedWindow)) {
     prev->focused = false;
+    if (prev->content) {
+      prev->content->set_focused(false);
+    }
     rebuild_chrome(*prev);
   }
   m_FocusedWindow = id;
   target->focused = true;
+  if (target->content) {
+    target->content->set_focused(true);
+  }
   rebuild_chrome(*target);
   return true;
 }
@@ -337,6 +391,21 @@ bool CompositorScene::set_window_locale(SurfaceId id,
   return true;
 }
 
+bool CompositorScene::set_window_color_override(
+    SurfaceId id, std::optional<config::AppHeaderColors> colors) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->color_override = std::move(colors);
+  if (w->content) {
+    w->content->set_theme_css(m_Theme.app_tokens_css_for(
+        w->app_id, w->color_override ? &*w->color_override : nullptr));
+  }
+  rebuild_chrome(*w);
+  return true;
+}
+
 bool CompositorScene::set_window_titlebar_widgets(
     SurfaceId id, std::vector<objects::LiveWidget> widgets) {
   auto *w = find_window(id);
@@ -344,6 +413,17 @@ bool CompositorScene::set_window_titlebar_widgets(
     return false;
   }
   w->titlebar_widgets = std::move(widgets);
+  rebuild_chrome(*w);
+  return true;
+}
+
+bool CompositorScene::set_window_tabs(SurfaceId id,
+                                      std::vector<WindowTabInfo> tabs) {
+  auto *w = find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  w->tabs = std::move(tabs);
   rebuild_chrome(*w);
   return true;
 }
@@ -441,14 +521,18 @@ CompositorScene::process_input(const input::InputEvent &event) {
         } else if constexpr (std::is_same_v<T, input::PointerScrollEvent>) {
           handle_pointer_scroll(ev, out);
         } else if constexpr (std::is_same_v<T, input::PointerLeaveEvent>) {
-          if (auto *prev = find_window(m_HoveredWindow); prev && prev->content) {
-            for (auto &ui : prev->content->on_pointer_leave()) {
-              out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+          if (auto *prev = find_window(m_HoveredWindow)) {
+            if (prev->chrome) {
+              (void)prev->chrome->on_pointer_leave();
+            }
+            if (prev->content) {
+              for (auto &ui : prev->content->on_pointer_leave()) {
+                out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+              }
             }
           }
+          cancel_active_grab();
           m_HoveredWindow = 0;
-          m_Highlight.reset();
-          m_EffectiveCursor = input::CursorShape::Default;
         } else if constexpr (std::is_same_v<T, input::KeyInputEvent>) {
           handle_key_event(ev, out);
         } else if constexpr (std::is_same_v<T, input::TextInputEvent>) {
@@ -462,6 +546,27 @@ CompositorScene::process_input(const input::InputEvent &event) {
 
 void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
                                           std::vector<SceneEvent> &out) {
+  // 0) Open native Live-Object context menu captures pointer hover
+  if (m_ContextMenu.open) {
+    constexpr float kMenuW = 228.0f;
+    constexpr float kHdrH = 24.0f;
+    constexpr float kItemH = 26.0f;
+    constexpr float kPad = 4.0f;
+    const float mx = m_ContextMenu.x;
+    const float my = m_ContextMenu.y;
+    m_ContextMenu.hovered_index = -1;
+    if (ev.x >= mx && ev.x < mx + kMenuW && ev.y >= my + kHdrH + kPad) {
+      const int idx = static_cast<int>((ev.y - (my + kHdrH + kPad)) / kItemH);
+      if (idx >= 0 && static_cast<std::size_t>(idx) < m_ContextMenu.items.size()) {
+        m_ContextMenu.hovered_index = idx;
+      }
+    }
+    m_EffectiveCursor = (m_ContextMenu.hovered_index >= 0)
+                            ? input::CursorShape::Pointer
+                            : input::CursorShape::Default;
+    return;
+  }
+
   // 1) Active Live Drag
   if (std::holds_alternative<LiveDragGrab>(m_Grab) || m_ActiveDrag.has_value()) {
     update_drag(ev.x, ev.y);
@@ -472,17 +577,40 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
   // 2) Pending Click-vs-Drag (promote to LiveDragGrab once threshold crossed!)
   if (auto *pd = std::get_if<PendingDragGrab>(&m_Grab)) {
     const float dist = std::hypot(ev.x - pd->start_x, ev.y - pd->start_y);
-    if (dist >= kDragThresholdPx && pd->presentation.has_value()) {
-      ActiveDragSession drag;
-      drag.source_surface_id = pd->source_surface_id;
-      drag.source_widget_id = pd->widget_id;
-      drag.object = *pd->presentation;
-      drag.pointer_x = ev.x;
-      drag.pointer_y = ev.y;
-      m_ActiveDrag = std::move(drag);
-      m_Grab = LiveDragGrab{};
-      update_drag(ev.x, ev.y);
-      m_EffectiveCursor = input::CursorShape::Grabbing;
+    if (dist >= kDragThresholdPx) {
+      if (pd->presentation.has_value()) {
+        if (!pd->from_chrome) {
+          if (auto *w = find_window(pd->source_surface_id); w && w->content) {
+            (void)w->content->on_pointer_leave();
+          }
+        }
+        ActiveDragSession drag;
+        drag.source_surface_id = pd->source_surface_id;
+        drag.source_widget_id = pd->widget_id;
+        drag.object = *pd->presentation;
+        drag.pointer_x = ev.x;
+        drag.pointer_y = ev.y;
+        m_ActiveDrag = std::move(drag);
+        m_Grab = LiveDragGrab{};
+        update_drag(ev.x, ev.y);
+        m_EffectiveCursor = input::CursorShape::Grabbing;
+      } else if (pd->from_chrome) {
+        if (auto *w = find_window(pd->source_surface_id); w && !w->maximized) {
+          const float off_x = pd->start_x - w->geometry.x;
+          const float off_y = pd->start_y - w->geometry.y;
+          if (w->chrome) {
+            (void)w->chrome->on_pointer_leave();
+          } else if (w->content) {
+            (void)w->content->on_pointer_leave();
+          }
+          m_Grab = WindowMoveGrab{w->id, off_x, off_y};
+          w->geometry.x = ev.x - off_x;
+          w->geometry.y = ev.y - off_y;
+          m_EffectiveCursor = input::CursorShape::Move;
+        } else {
+          m_Grab = GrabNone{};
+        }
+      }
     }
     return;
   }
@@ -562,9 +690,14 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
   const SurfaceId hit_id = hit ? hit->id : 0;
 
   if (m_HoveredWindow != 0 && m_HoveredWindow != hit_id) {
-    if (auto *prev = find_window(m_HoveredWindow); prev && prev->content) {
-      for (auto &ui : prev->content->on_pointer_leave()) {
-        out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+    if (auto *prev = find_window(m_HoveredWindow)) {
+      if (prev->chrome) {
+        (void)prev->chrome->on_pointer_leave();
+      }
+      if (prev->content) {
+        for (auto &ui : prev->content->on_pointer_leave()) {
+          out.emplace_back(SceneUiEvent{prev->id, std::move(ui)});
+        }
       }
     }
   }
@@ -616,17 +749,44 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
     }
   }
 
-  if (in_content && hit->content) {
-    const float cx = wx - cr.x;
-    const float cy = wy - cr.y;
-    if (wants_raw_pointer(*hit)) {
-      out.emplace_back(SceneRawInputEvent{
-          hit->id,
-          input::PointerMoveEvent{cx, cy, ev.modifiers, ev.timestamp_ns}});
+  if (in_content) {
+    if (hit->chrome) {
+      (void)hit->chrome->on_pointer_leave();
     }
-    for (auto &ui : hit->content->on_pointer_move(cx, cy, ev.modifiers)) {
-      out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+    if (hit->content) {
+      const float cx = wx - cr.x;
+      const float cy = wy - cr.y;
+      if (wants_raw_pointer(*hit)) {
+        out.emplace_back(SceneRawInputEvent{
+            hit->id,
+            input::PointerMoveEvent{cx, cy, ev.modifiers, ev.timestamp_ns}});
+      }
+      for (auto &ui : hit->content->on_pointer_move(cx, cy, ev.modifiers)) {
+        out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+      }
+      // Update Genera-style Who-Line readout when hovering a Live Presentation.
+      m_WhoLine.clear();
+      if (auto snap = hit->content->presentation_snapshot()) {
+        if (const auto *pe = snap->hit_test_presentation(cx, cy);
+            pe && pe->presentation.has_value() &&
+            !pe->presentation->object_type.empty() &&
+            pe->presentation->object_type != "giraffa/dock-pin") {
+          const auto &p = *pe->presentation;
+          const std::string lbl = p.label.empty() ? p.object_uri : p.label;
+          m_WhoLine = lbl + " [" + p.object_type + "]";
+          const auto acts = m_Actions->query(p, m_Types);
+          if (!acts.empty()) {
+            m_WhoLine += "  ·  RMB: " + std::to_string(acts.size()) +
+                         (acts.size() == 1 ? " action" : " actions");
+          }
+        }
+      }
     }
+  } else if (hit->chrome) {
+    m_WhoLine.clear();
+    (void)hit->chrome->on_pointer_move(wx, wy);
+  } else {
+    m_WhoLine.clear();
   }
 
   update_cursor_for_hover(hit, wx, wy);
@@ -637,6 +797,37 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
   const bool pressed = (ev.action == input::ButtonAction::Pressed);
   const bool is_left =
       (ev.button == static_cast<std::uint32_t>(input::MouseButton::Left));
+  const bool is_right_btn =
+      (ev.button == static_cast<std::uint32_t>(input::MouseButton::Right));
+
+  // ---- Handle open native Live-Object context menu ----
+  if (m_ContextMenu.open) {
+    if (pressed) {
+      constexpr float kMenuW = 228.0f;
+      constexpr float kHdrH = 24.0f;
+      constexpr float kItemH = 26.0f;
+      constexpr float kPad = 4.0f;
+      const float mx = m_ContextMenu.x;
+      const float my = m_ContextMenu.y;
+      if (is_left && ev.x >= mx && ev.x < mx + kMenuW &&
+          ev.y >= my + kHdrH + kPad) {
+        const int idx = static_cast<int>((ev.y - (my + kHdrH + kPad)) / kItemH);
+        if (idx >= 0 &&
+            static_cast<std::size_t>(idx) < m_ContextMenu.items.size()) {
+          const auto &chosen = m_ContextMenu.items[static_cast<std::size_t>(idx)];
+          out.emplace_back(SceneActionInvoked{
+              chosen.action.owner_client_id,
+              chosen.action.action_id,
+              chosen.target_object,
+              m_ContextMenu.source_surface_id,
+          });
+        }
+      }
+      close_context_menu();
+      m_EffectiveCursor = input::CursorShape::Default;
+    }
+    return;
+  }
 
   // ---- Handle button release for active Grabs ----
   if (!pressed) {
@@ -658,6 +849,10 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         const PendingDragGrab copy = *pd;
         m_Grab = GrabNone{};
         if (copy.from_chrome && !copy.widget_id.empty()) {
+          if (auto *w = find_window(copy.source_surface_id); w && w->chrome) {
+            (void)w->chrome->on_pointer_button(false, ev.x - w->geometry.x,
+                                               ev.y - w->geometry.y);
+          }
           out.emplace_back(
               SceneTitlebarWidgetActivated{copy.source_surface_id,
                                            copy.widget_id});
@@ -751,10 +946,11 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
     }
   }
 
-  // 2) Raise & focus on click for non-desktop windows
+  // 2) Raise & focus on click for non-desktop windows. Popups (menus) are
+  // raised but never take focus: their parent window stays active.
   if (pressed && hit->role != protocol::SurfaceRole::Desktop) {
     raise_window(hit->id);
-    if (m_FocusedWindow != hit->id) {
+    if (m_FocusedWindow != hit->id && hit->role != protocol::SurfaceRole::Popup) {
       const SurfaceId old_focused = m_FocusedWindow;
       set_window_focused(hit->id);
       if (old_focused != 0) {
@@ -766,6 +962,13 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
 
   // 3) Chrome / Titlebar controls, app-handle gestures, Live Widgets & outer 5px Resize Border
   if (hit->chrome) {
+    if (is_left) {
+      if (!in_content) {
+        (void)hit->chrome->on_pointer_button(pressed, wx, wy);
+      } else if (!pressed) {
+        (void)hit->chrome->on_pointer_leave();
+      }
+    }
     const bool is_right =
         (ev.button == static_cast<std::uint32_t>(input::MouseButton::Right));
     const bool is_middle =
@@ -788,7 +991,7 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         }
       }
 
-      // 3b) Window header buttons: Close (✕) and Maximize (⤢)
+      // 3b) Window header buttons: Close (✕), Maximize (⤢), Minimize (—)
       if (is_left) {
         const RectF close_rc =
             hit->chrome->element_rect("wm-btn-close");
@@ -803,6 +1006,35 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
           out.emplace_back(
               SceneWindowAction{hit->id, WindowChromeAction::ToggleMaximize});
           return;
+        }
+        const RectF min_rc =
+            hit->chrome->element_rect("wm-btn-minimize");
+        if (!min_rc.empty() && rect_contains(min_rc, wx, wy)) {
+          out.emplace_back(
+              SceneWindowAction{hit->id, WindowChromeAction::Minimize});
+          return;
+        }
+      }
+
+      // 3c) Grouped window tabs: LMB switches inactive tab, MMB closes, RMB detaches.
+      if (hit->tabs.size() > 1) {
+        if (const auto tab = hit->chrome->hit_test_tab(wx, wy);
+            tab.has_value() && tab->second != 0) {
+          if (is_left && tab->second != hit->id) {
+            out.emplace_back(
+                SceneWindowAction{tab->second, WindowChromeAction::SelectTab});
+            return;
+          }
+          if (is_middle) {
+            out.emplace_back(
+                SceneWindowAction{tab->second, WindowChromeAction::Close});
+            return;
+          }
+          if (is_right) {
+            out.emplace_back(
+                SceneWindowAction{tab->second, WindowChromeAction::DetachTab});
+            return;
+          }
         }
       }
     }
@@ -836,11 +1068,32 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
           return;
         }
 
-        // Titlebar / app-handle drag -> interactive window move!
-        if (!in_content && !hit->maximized) {
-          m_Grab = WindowMoveGrab{hit->id, wx, wy};
-          m_EffectiveCursor = input::CursorShape::Move;
-          return;
+        // Titlebar double-click -> ToggleMaximize; otherwise interactive window move!
+        if (!in_content) {
+          constexpr std::uint64_t kDoubleClickNs = 400'000'000ULL;
+          const bool is_double_click =
+              (m_LastTitlebarClickWin == hit->id) &&
+              (ev.timestamp_ns != 0) &&
+              (ev.timestamp_ns >= m_LastTitlebarClickNs) &&
+              ((ev.timestamp_ns - m_LastTitlebarClickNs) <= kDoubleClickNs) &&
+              (std::hypot(ev.x - m_LastTitlebarClickX,
+                          ev.y - m_LastTitlebarClickY) <= 6.0f);
+          if (is_double_click) {
+            m_LastTitlebarClickWin = 0;
+            m_LastTitlebarClickNs = 0;
+            out.emplace_back(
+                SceneWindowAction{hit->id, WindowChromeAction::ToggleMaximize});
+            return;
+          }
+          m_LastTitlebarClickWin = hit->id;
+          m_LastTitlebarClickNs = ev.timestamp_ns;
+          m_LastTitlebarClickX = ev.x;
+          m_LastTitlebarClickY = ev.y;
+          if (!hit->maximized) {
+            m_Grab = WindowMoveGrab{hit->id, wx, wy};
+            m_EffectiveCursor = input::CursorShape::Move;
+            return;
+          }
         }
       } else if (!in_content) {
         return;
@@ -854,9 +1107,34 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
     const float cy = wy - cr.y;
 
     if (pressed) {
-      // Check if pressing on a draggable Live Presentation in Mode 2 (when not in expectation mode)
+      // RMB on a Live Presentation opens the native Genera-style action context menu.
+      if (is_right_btn && !m_ActiveExpectation.active() &&
+          (hit->content->kind() == ContentKind::Document ||
+           hit->content->kind() == ContentKind::Native)) {
+        if (auto snap = hit->content->presentation_snapshot()) {
+          if (const auto *entry = snap->hit_test_presentation(cx, cy);
+              entry && entry->presentation.has_value() &&
+              entry->presentation->object_type != "giraffa/dock-pin") {
+            auto items = m_Actions->query(*entry->presentation, m_Types);
+            if (!items.empty()) {
+              m_ContextMenu.open = true;
+              m_ContextMenu.x = ev.x;
+              m_ContextMenu.y = ev.y;
+              m_ContextMenu.source_surface_id = hit->id;
+              m_ContextMenu.object = *entry->presentation;
+              m_ContextMenu.items = std::move(items);
+              m_ContextMenu.hovered_index = -1;
+              m_WhoLine.clear();
+              return;
+            }
+          }
+        }
+      }
+
+      // Check if pressing on a draggable Live Presentation in Mode 2 or Native shell (when not in expectation mode)
       if (is_left && !m_ActiveExpectation.active() &&
-          hit->content->kind() == ContentKind::Document) {
+          (hit->content->kind() == ContentKind::Document ||
+           hit->content->kind() == ContentKind::Native)) {
         if (auto snap = hit->content->presentation_snapshot()) {
           if (const auto *entry = snap->hit_test_presentation(cx, cy);
               entry && entry->presentation.has_value()) {
@@ -872,7 +1150,15 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         }
       }
 
-      m_Grab = ClientButtonGrab{hit->id, ev.button};
+      // Frameless pinned board widgets: click interacts with buttons, drag moves on board
+      // (and dragging back onto the right rail re-docks the widget).
+      if (is_left && hit->role == protocol::SurfaceRole::Widget &&
+          !hit->morphed_widget && !hit->chrome) {
+        m_Grab = PendingDragGrab{hit->id, "", std::nullopt, ev.x, ev.y,
+                                 /*from_chrome=*/true};
+      } else {
+        m_Grab = ClientButtonGrab{hit->id, ev.button};
+      }
     }
 
     if (wants_raw_pointer(*hit)) {
@@ -1071,9 +1357,29 @@ void CompositorScene::update_drag(float x, float y) {
     hl.screen_rect =
         RectF{base_x + target->bounds.x, base_y + target->bounds.y,
               target->bounds.width, target->bounds.height};
-    hl.badge_text = "Drop -> " + (target->presentation
-                                      ? target->presentation->label
-                                      : target->element_id);
+    std::string target_label;
+    if (target->presentation && !target->presentation->label.empty()) {
+      target_label = target->presentation->label;
+    } else if (target->element_id == "dock-drop") {
+      target_label = (m_ActiveDrag->object.object_type == "giraffa/dock-pin")
+                         ? "Reorder Dock"
+                         : "Pin to Dock";
+    } else if (target->element_id == "rail-drop") {
+      target_label = (m_ActiveDrag->object.object_type == "giraffa/rail-widget")
+                         ? "Reorder Widget"
+                         : "Widget Rail";
+    } else if (target->element_id == "stage-wallpaper") {
+      if (m_ActiveDrag->object.object_type == "giraffa/dock-pin") {
+        target_label = "Unpin from Dock";
+      } else if (m_ActiveDrag->object.object_type == "giraffa/rail-widget") {
+        target_label = "Pin to Desktop";
+      } else {
+        target_label = "Set Wallpaper";
+      }
+    } else {
+      target_label = target->element_id;
+    }
+    hl.badge_text = "Drop -> " + target_label;
     hl.is_drop_target = true;
     m_Highlight = std::move(hl);
   }
@@ -1177,6 +1483,10 @@ void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas) {
     w->content->paint(canvas, cr, radius);
   }
 
+  if (w->chrome) {
+    w->chrome->paint_border(canvas);
+  }
+
   canvas.restore();
 }
 
@@ -1200,6 +1510,95 @@ void CompositorScene::paint_all(ICanvas2D &canvas) {
     b.radius = Radii{6, 6, 6, 6};
     canvas.draw_borders(m_Highlight->screen_rect, b);
   }
+}
+
+void CompositorScene::paint_context_menu(ICanvas2D &canvas,
+                                         RectF bounds) const {
+  if (!m_ContextMenu.open || m_ContextMenu.items.empty()) {
+    return;
+  }
+  constexpr float kMenuW = 228.0f;
+  constexpr float kHdrH = 24.0f;
+  constexpr float kItemH = 26.0f;
+  constexpr float kPad = 4.0f;
+  const float menu_h =
+      kHdrH + kPad * 2.0f + kItemH * static_cast<float>(m_ContextMenu.items.size());
+  float mx = m_ContextMenu.x;
+  float my = m_ContextMenu.y;
+  if (!bounds.empty()) {
+    mx = std::clamp(mx, bounds.x + 6.0f,
+                    std::max(bounds.x + 6.0f, bounds.x + bounds.width - kMenuW - 6.0f));
+    my = std::clamp(my, bounds.y + 6.0f,
+                    std::max(bounds.y + 6.0f, bounds.y + bounds.height - menu_h - 6.0f));
+  }
+  // Keep stored coordinates aligned with clamped visual rect for hit-testing.
+  const_cast<ContextMenuState &>(m_ContextMenu).x = mx;
+  const_cast<ContextMenuState &>(m_ContextMenu).y = my;
+
+  const ShellStyle st = ShellStyle::from_tokens(m_Theme.tokens);
+  const RectF mr{mx, my, kMenuW, menu_h};
+  const Radii rad{7.0f, 7.0f, 7.0f, 7.0f};
+  canvas.draw_box_shadow(BoxShadow{mr, rad, 0, 6, 18, 0, Color{0, 0, 0, 110}, false});
+  canvas.fill_rect(mr, rad, st.card_bg);
+
+  // Header showing object label + type
+  canvas.fill_rect(RectF{mx, my, kMenuW, kHdrH}, Radii{7.0f, 7.0f, 0, 0},
+                   st.surface_low_bg);
+  canvas.fill_rect(RectF{mx, my + kHdrH - 1.0f, kMenuW, 1.0f}, {}, st.border);
+  std::string hdr = m_ContextMenu.object.label.empty()
+                        ? m_ContextMenu.object.object_type
+                        : m_ContextMenu.object.label;
+  if (hdr.size() > 26) {
+    hdr = hdr.substr(0, 25) + "\xE2\x80\xA6";
+  }
+  {
+    TextDrawParams tp;
+    tp.font_size = 10.0f;
+    tp.color = st.muted_fg;
+    tp.text = hdr;
+    tp.bounds = RectF{mx + 10.0f, my + 4.0f, kMenuW - 20.0f, 16.0f};
+    tp.baseline_y = my + 16.0f;
+    canvas.draw_text(tp);
+  }
+
+  float iy = my + kHdrH + kPad;
+  for (std::size_t i = 0; i < m_ContextMenu.items.size(); ++i) {
+    const auto &it = m_ContextMenu.items[i];
+    const RectF ir{mx + 4.0f, iy, kMenuW - 8.0f, kItemH};
+    const bool hov = (static_cast<int>(i) == m_ContextMenu.hovered_index);
+    if (hov) {
+      Color hbg = it.action.destructive ? st.close_bg : st.accent;
+      canvas.fill_rect(ir, Radii{4.0f, 4.0f, 4.0f, 4.0f}, hbg);
+    }
+    TextDrawParams tp;
+    tp.font_size = 11.5f;
+    tp.color = hov ? Color{255, 255, 255, 255}
+                   : (it.action.destructive ? st.close_bg : st.fg);
+    tp.text = it.action.label;
+    tp.bounds = RectF{ir.x + 8.0f, ir.y + 4.0f, ir.width - 16.0f, 18.0f};
+    tp.baseline_y = ir.y + 17.0f;
+    canvas.draw_text(tp);
+
+    if (!it.translated_from_type.empty() && !hov) {
+      TextDrawParams tag;
+      tag.font_size = 8.5f;
+      tag.color = st.muted_fg;
+      tag.text = "via dir";
+      tag.bounds = RectF{ir.x + ir.width - 42.0f, ir.y + 6.0f, 36.0f, 14.0f};
+      tag.baseline_y = ir.y + 16.0f;
+      canvas.draw_text(tag);
+    }
+    iy += kItemH;
+  }
+
+  Borders b;
+  for (BorderEdge *e : {&b.top, &b.right, &b.bottom, &b.left}) {
+    e->width = 1.0f;
+    e->style = BorderStyle::Solid;
+    e->color = st.border;
+  }
+  b.radius = rad;
+  canvas.draw_borders(mr, b);
 }
 
 } // namespace giraffa::raster

@@ -30,6 +30,10 @@ public:
 
   void clear() noexcept;
 
+  /// Copies every key of `other` over this document (other wins), keeping
+  /// values exactly as stored. Used to layer user overrides over a base file.
+  void merge_from(const ConfigDocument &other);
+
   // ---- Generic getters ----
   [[nodiscard]] bool has(std::string_view section,
                          std::string_view key) const noexcept;

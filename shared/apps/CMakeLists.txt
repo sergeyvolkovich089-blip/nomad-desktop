@@ -1,6 +1,8 @@
 set(APPS_SOURCES
     src/app_registry.cxx
     src/project_open.cxx
+    src/app_resources.cxx
+    src/session_env_launcher.cxx
 )
 
 # GIRAFFA_ENABLE_POSIX_IPC is declared in shared/ipc (ON on UNIX).

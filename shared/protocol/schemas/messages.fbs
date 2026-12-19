@@ -30,6 +30,11 @@ table CreateSurface {
   app_id: string;
   /// Surface participates in Native State Snapshot API (requires StatePersistence).
   state_persistence: bool = false;
+  /// Opt-in raw keyboard/text/pointer input events for Mode 2 Document surfaces.
+  want_raw_input: bool = false;
+  /// Opt-in `AppStatusChanged` pushes (e.g. the Apps window shows Running /
+  /// On desktop / Recent and keeps them current).
+  want_app_status: bool = false;
 }
 
 table DestroySurface {
@@ -100,6 +105,55 @@ union ClientMessage {
   AcceptTransfer,
   CompleteTransfer,
   SubmitStateSnapshot,
+  OpenObject,
+  PublishShellItem,
+  RequestFilePick,
+  CompleteFilePick,
+}
+
+enum ShellItemSlot : ubyte { Tray = 0, QuickSettings = 1 }
+
+/// An app's item in the shell's tray or Quick Settings. Items are data, not
+/// surfaces: the shell draws them and sends ShellItemActivated on click.
+/// Items belong to the connection that published them (keyed by item_id per
+/// connection) and disappear when it disconnects. Publishing the same id again
+/// updates the item; `remove` deletes it.
+table PublishShellItem {
+  item_id: string (required);
+  slot: ShellItemSlot = Tray;
+  /// Shell icon name: wifi, bluetooth, moon, sun, bell, sync, build, folder...
+  /// Unknown names fall back to the label's first letter.
+  icon: string;
+  label: string;
+  value: string;
+  active: bool = false;
+  remove: bool = false;
+}
+
+/// Powerbox: the app asks the user to choose a file or folder. The session
+/// shows its picker (Filer in pick mode); the answer (FilePicked) goes to
+/// this connection only. The app never browses the file system itself.
+table RequestFilePick {
+  request_id: uint64;
+  title: string;
+  /// MIME patterns the choice must match ("image/*", "text/plain"); empty = any.
+  accept: [string];
+  folder: bool = false;
+}
+
+/// The picker (launched by the session with a one-time token) reports the
+/// user's choice. Empty `uri` = cancelled. Unknown tokens are ignored.
+table CompleteFilePick {
+  token: string (required);
+  uri: string;
+}
+
+/// Client asks the trusted session to open a live object / file / `.giraffa-project`
+/// or launch a trusted app by id. Commands are always resolved through AppRegistry.
+table OpenObject {
+  target_uri: string (required);
+  mime_type: string;
+  preferred_app_id: string;
 }
 
 /// Reply to RequestStateSnapshot. Always sent (status=Unsupported when the client
@@ -115,6 +169,8 @@ table SubmitStateSnapshot {
   state_handle_index: int32 = -1;
   /// Command line used to relaunch the app when the project is reopened.
   restore_command: string;
+  /// Exact byte length inside `state_handle_index` when using out-of-band SHM.
+  state_size: uint64 = 0;
 }
 
 table ClientEnvelope {
@@ -184,6 +240,8 @@ table RestoreStateSnapshot {
   schema_version: string;
   state_bytes: [ubyte];
   state_handle_index: int32 = -1;
+  /// Exact byte length inside `state_handle_index` when using out-of-band SHM.
+  state_size: uint64 = 0;
 }
 
 /// Responsive Windows: the compositor morphed the surface (window <-> widget <-> mini).
@@ -191,6 +249,32 @@ table RestoreStateSnapshot {
 table PresentationModeChanged {
   surface_id: uint64;
   mode: SurfacePresentationMode = Window;
+}
+
+/// Session app status for surfaces created with `want_app_status`.
+/// Sent once after creation and whenever one of the lists changes.
+table AppStatusChanged {
+  surface_id: uint64;
+  running: [string];
+  on_desktop: [string];
+  recent: [string]; // most recent first
+}
+
+/// The user clicked one of this connection's PublishShellItem items.
+table ShellItemActivated {
+  item_id: string;
+}
+
+/// The Settings app saved new values for this app's settings page
+/// (`page_id` == the app id): re-read config::app_settings_path(page_id).
+table SettingsChanged {
+  page_id: string;
+}
+
+/// Answer to RequestFilePick: a file:// URI, or empty when cancelled.
+table FilePicked {
+  request_id: uint64;
+  uri: string;
 }
 
 union ServerMessage {
@@ -213,6 +297,10 @@ union ServerMessage {
   RequestStateSnapshot,
   RestoreStateSnapshot,
   PresentationModeChanged,
+  AppStatusChanged,
+  ShellItemActivated,
+  SettingsChanged,
+  FilePicked,
 }
 
 table ServerEnvelope {

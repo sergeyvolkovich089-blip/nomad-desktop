@@ -8,6 +8,20 @@ namespace giraffa::raster {
 
 namespace {
 
+/// Cuts `v` to at most `max` bytes without leaving half a UTF-8 sequence.
+std::string clip_utf8(std::string v, std::size_t max) {
+  if (v.size() <= max) {
+    return v;
+  }
+  std::size_t end = max;
+  // Step back to the start of the sequence that straddles the cut.
+  while (end > 0 && (static_cast<unsigned char>(v[end]) & 0xC0U) == 0x80U) {
+    --end;
+  }
+  v.resize(end);
+  return v;
+}
+
 i18n::LocaleId decode_locale_fb(const protocol::LocaleInfo *loc) {
   i18n::LocaleId out;
   if (loc == nullptr) {
@@ -229,7 +243,14 @@ bool RasterEngine::register_native_surface(
   params.role = role;
   params.decoration = protocol::DecorationMode::Custom;
   params.geometry = geometry;
+  if (role == protocol::SurfaceRole::Desktop) {
+    m_DesktopSurfaceId = id;
+  }
   return m_Scene.create_window(params, std::move(content)) != nullptr;
+}
+
+void RasterEngine::unregister_client_actions(ClientId client) {
+  m_Scene.actions().unregister_client(client);
 }
 
 bool RasterEngine::handle_client_packet(ipc::Packet &&packet,
@@ -408,6 +429,7 @@ bool RasterEngine::handle_client_packet_impl(
     if (req->app_id() != nullptr) {
       params.app_id = req->app_id()->str();
     }
+    params.want_raw_input = req->want_raw_input();
     const std::uint32_t w = req->size() ? req->size()->width() : 800;
     const std::uint32_t h = req->size() ? req->size()->height() : 600;
     params.geometry =
@@ -432,15 +454,44 @@ bool RasterEngine::handle_client_packet_impl(
         if (it->geometry) {
           m_Scene.set_window_geometry(req->surface_id(), *it->geometry);
         }
+        if (it->maximized) {
+          m_PendingChromeActions.push_back(SceneWindowAction{
+              req->surface_id(), WindowChromeAction::ToggleMaximize});
+        } else if (it->morphed_widget) {
+          m_PendingChromeActions.push_back(SceneWindowAction{
+              req->surface_id(), WindowChromeAction::MorphToWidget});
+        }
         if (persistent && !it->schema_version.empty()) {
-          flatbuffers::FlatBufferBuilder b(128 + it->state_bytes.size());
+          constexpr std::size_t kStateShmThreshold = 32 * 1024;
+          constexpr std::size_t kMaxStateShmBytes = 16 * 1024 * 1024;
+          std::vector<ipc::OsHandle> handles;
+          std::int32_t handle_idx = -1;
+          std::uint64_t state_size = 0;
+          bool use_shm = false;
+          if (it->state_bytes.size() > kStateShmThreshold &&
+              it->state_bytes.size() <= kMaxStateShmBytes && m_ShmAllocator) {
+            auto region = m_ShmAllocator->allocate(it->state_bytes.size(),
+                                                   "giraffa-state-restore");
+            if (region.valid()) {
+              std::memcpy(region.data(), it->state_bytes.data(),
+                          it->state_bytes.size());
+              handles.push_back(region.duplicate_handle());
+              handle_idx = 0;
+              state_size = static_cast<std::uint64_t>(it->state_bytes.size());
+              use_shm = true;
+            }
+          }
+          flatbuffers::FlatBufferBuilder b(
+              128 + (use_shm ? 0 : it->state_bytes.size()));
           const auto schema = b.CreateString(it->schema_version);
-          const auto bytes = b.CreateVector(it->state_bytes);
+          const auto bytes =
+              use_shm ? flatbuffers::Offset<flatbuffers::Vector<std::uint8_t>>{}
+                      : b.CreateVector(it->state_bytes);
           const auto rs = protocol::CreateRestoreStateSnapshot(
-              b, req->surface_id(), schema, bytes, -1);
+              b, req->surface_id(), schema, bytes, handle_idx, state_size);
           push_server_envelope(out_routed, req->surface_id(), b,
                                protocol::ServerMessage::RestoreStateSnapshot,
-                               rs.Union());
+                               rs.Union(), std::move(handles));
         }
         m_PendingRestores.erase(it);
       }
@@ -563,8 +614,34 @@ bool RasterEngine::handle_client_packet_impl(
     return true;
   }
 
-  case protocol::ClientMessage::RegisterObjectActions:
+  case protocol::ClientMessage::RegisterObjectActions: {
+    const auto *req = env->payload_as_RegisterObjectActions();
+    if (req == nullptr || req->actions() == nullptr) {
+      return true;
+    }
+    std::vector<objects::ObjectAction> list;
+    list.reserve(req->actions()->size());
+    for (const auto *ad : *req->actions()) {
+      if (ad == nullptr || ad->action_id() == nullptr ||
+          ad->label() == nullptr) {
+        continue;
+      }
+      objects::ObjectAction oa;
+      oa.action_id = ad->action_id()->str();
+      oa.label = ad->label()->str();
+      if (ad->i18n_key()) oa.i18n_key = ad->i18n_key()->str();
+      if (ad->icon_uri()) oa.icon_uri = ad->icon_uri()->str();
+      oa.destructive = ad->destructive();
+      if (ad->accepted_types()) {
+        for (const auto *t : *ad->accepted_types()) {
+          if (t) oa.accepted_types.push_back(t->str());
+        }
+      }
+      list.push_back(std::move(oa));
+    }
+    m_Scene.actions().register_actions(client, std::move(list), /*replace=*/true);
     return true;
+  }
 
   case protocol::ClientMessage::UpdatePresentationState: {
     const auto *req = env->payload_as_UpdatePresentationState();
@@ -983,14 +1060,115 @@ bool RasterEngine::handle_client_packet_impl(
     if (req->schema_version()) {
       sub.schema_version = req->schema_version()->str();
     }
-    if (req->state_bytes()) {
+    if (req->state_bytes() && req->state_bytes()->size() > 0) {
       sub.state_bytes.assign(req->state_bytes()->begin(),
                              req->state_bytes()->end());
+    } else if (req->state_handle_index() >= 0 && req->state_size() > 0) {
+      constexpr std::uint64_t kMaxStateShmBytes = 16 * 1024 * 1024;
+      const auto hidx = static_cast<std::size_t>(req->state_handle_index());
+      if (req->state_size() <= kMaxStateShmBytes &&
+          hidx < packet.handles.size() && packet.handles[hidx].valid() &&
+          m_ShmAllocator) {
+        auto region = m_ShmAllocator->map(
+            std::move(packet.handles[hidx]),
+            static_cast<std::size_t>(req->state_size()), false);
+        if (region.valid()) {
+          sub.state_bytes.assign(
+              region.data(),
+              region.data() + static_cast<std::size_t>(req->state_size()));
+        }
+      }
     }
     if (req->restore_command()) {
       sub.restore_command = req->restore_command()->str();
     }
     m_SubmittedSnapshots.push_back(std::move(sub));
+    return true;
+  }
+
+  case protocol::ClientMessage::OpenObject: {
+    const auto *req = env->payload_as_OpenObject();
+    if (req == nullptr || req->target_uri() == nullptr ||
+        req->target_uri()->size() == 0) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::MalformedMessage,
+                 "OpenObject requires non-empty target_uri");
+      return false;
+    }
+    ObjectOpenRequest open_req;
+    open_req.client = client;
+    open_req.target_uri = req->target_uri()->str();
+    if (req->mime_type()) {
+      open_req.mime_type = req->mime_type()->str();
+    }
+    if (req->preferred_app_id()) {
+      open_req.preferred_app_id = req->preferred_app_id()->str();
+    }
+    m_ObjectOpenRequests.push_back(std::move(open_req));
+    return true;
+  }
+
+  case protocol::ClientMessage::PublishShellItem: {
+    const auto *req = env->payload_as_PublishShellItem();
+    constexpr std::size_t kMaxId = 64;
+    constexpr std::size_t kMaxText = 96;
+    if (req == nullptr || req->item_id() == nullptr ||
+        req->item_id()->size() == 0 || req->item_id()->size() > kMaxId) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::MalformedMessage,
+                 "PublishShellItem requires an item_id of 1-64 bytes");
+      return false;
+    }
+    auto clip = [](const flatbuffers::String *s) {
+      return clip_utf8(s ? s->str() : std::string(), kMaxText);
+    };
+    ShellItemUpdate up;
+    up.client = client;
+    up.item_id = req->item_id()->str();
+    up.quick_settings = req->slot() == protocol::ShellItemSlot::QuickSettings;
+    up.icon = clip(req->icon());
+    up.label = clip(req->label());
+    up.value = clip(req->value());
+    up.active = req->active();
+    up.remove = req->remove();
+    m_ShellItemUpdates.push_back(std::move(up));
+    return true;
+  }
+
+  case protocol::ClientMessage::RequestFilePick: {
+    const auto *req = env->payload_as_RequestFilePick();
+    if (req == nullptr) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::MalformedMessage,
+                 "RequestFilePick is empty");
+      return false;
+    }
+    FilePickMessage m;
+    m.client = client;
+    m.request_id = req->request_id();
+    m.title = req->title() ? clip_utf8(req->title()->str(), 96) : std::string();
+    if (req->accept()) {
+      for (const auto *a : *req->accept()) {
+        if (a != nullptr && a->size() > 0 && a->size() <= 64 && m.accept.size() < 16) {
+          m.accept.push_back(a->str());
+        }
+      }
+    }
+    m.folder = req->folder();
+    m_FilePickMessages.push_back(std::move(m));
+    return true;
+  }
+
+  case protocol::ClientMessage::CompleteFilePick: {
+    const auto *req = env->payload_as_CompleteFilePick();
+    if (req == nullptr || req->token() == nullptr || req->token()->size() > 128) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::MalformedMessage,
+                 "CompleteFilePick requires a token");
+      return false;
+    }
+    FilePickMessage m;
+    m.client = client;
+    m.complete = true;
+    m.token = req->token()->str();
+    if (req->uri() != nullptr && req->uri()->size() <= 4096) m.uri = req->uri()->str();
+    m_FilePickMessages.push_back(std::move(m));
     return true;
   }
 
@@ -1053,11 +1231,26 @@ std::size_t RasterEngine::pending_restore_count() const noexcept {
   return m_PendingRestores.size();
 }
 
+std::vector<SceneWindowAction> RasterEngine::take_pending_chrome_actions() {
+  std::vector<SceneWindowAction> out;
+  out.swap(m_PendingChromeActions);
+  return out;
+}
+
+std::vector<ObjectOpenRequest> RasterEngine::take_object_open_requests() {
+  std::vector<ObjectOpenRequest> out;
+  out.swap(m_ObjectOpenRequests);
+  return out;
+}
+
 bool RasterEngine::notify_presentation_mode(
     SurfaceId id, protocol::SurfacePresentationMode mode) {
-  const auto *win = m_Scene.find_window(id);
+  auto *win = m_Scene.find_window(id);
   if (win == nullptr || win->origin != ClientOrigin::Giraffa) {
     return false;
+  }
+  if (win->content) {
+    win->content->set_presentation_mode(mode);
   }
   flatbuffers::FlatBufferBuilder b(64);
   const auto pm = protocol::CreatePresentationModeChanged(b, id, mode);
@@ -1065,6 +1258,73 @@ bool RasterEngine::notify_presentation_mode(
                        protocol::ServerMessage::PresentationModeChanged,
                        pm.Union());
   return true;
+}
+
+bool RasterEngine::notify_app_status(SurfaceId id,
+                                     const std::vector<std::string> &running,
+                                     const std::vector<std::string> &on_desktop,
+                                     const std::vector<std::string> &recent) {
+  auto *win = m_Scene.find_window(id);
+  if (win == nullptr || win->origin != ClientOrigin::Giraffa) {
+    return false;
+  }
+  flatbuffers::FlatBufferBuilder b(256);
+  const auto r = b.CreateVectorOfStrings(running);
+  const auto d = b.CreateVectorOfStrings(on_desktop);
+  const auto rc = b.CreateVectorOfStrings(recent);
+  const auto msg = protocol::CreateAppStatusChanged(b, id, r, d, rc);
+  push_server_envelope(m_PendingOut, id, b,
+                       protocol::ServerMessage::AppStatusChanged, msg.Union());
+  return true;
+}
+
+std::vector<ShellItemUpdate> RasterEngine::take_shell_item_updates() {
+  std::vector<ShellItemUpdate> out;
+  out.swap(m_ShellItemUpdates);
+  return out;
+}
+
+void RasterEngine::notify_shell_item_activated(ClientId client,
+                                               std::string_view item_id) {
+  if (client == 0) {
+    return; // in-process publishers have no connection to notify
+  }
+  flatbuffers::FlatBufferBuilder b(64 + item_id.size());
+  const auto id = b.CreateString(item_id.data(), item_id.size());
+  const auto msg = protocol::CreateShellItemActivated(b, id);
+  push_server_envelope(m_PendingOut, 0, b,
+                       protocol::ServerMessage::ShellItemActivated, msg.Union());
+  m_PendingOut.back().destination_client = client;
+}
+
+std::vector<FilePickMessage> RasterEngine::take_file_pick_messages() {
+  std::vector<FilePickMessage> out;
+  out.swap(m_FilePickMessages);
+  return out;
+}
+
+void RasterEngine::notify_file_picked(ClientId client, std::uint64_t request_id,
+                                      std::string_view uri) {
+  if (client == 0) {
+    return;
+  }
+  flatbuffers::FlatBufferBuilder b(64 + uri.size());
+  const auto u = b.CreateString(uri.data(), uri.size());
+  const auto msg = protocol::CreateFilePicked(b, request_id, u);
+  push_server_envelope(m_PendingOut, 0, b, protocol::ServerMessage::FilePicked, msg.Union());
+  m_PendingOut.back().destination_client = client;
+}
+
+void RasterEngine::notify_settings_changed(ClientId client, std::string_view page_id) {
+  if (client == 0) {
+    return;
+  }
+  flatbuffers::FlatBufferBuilder b(64 + page_id.size());
+  const auto id = b.CreateString(page_id.data(), page_id.size());
+  const auto msg = protocol::CreateSettingsChanged(b, id);
+  push_server_envelope(m_PendingOut, 0, b, protocol::ServerMessage::SettingsChanged,
+                       msg.Union());
+  m_PendingOut.back().destination_client = client;
 }
 
 void RasterEngine::drain_pending_outgoing(std::vector<RoutedPacket> &out) {
@@ -1165,21 +1425,23 @@ void RasterEngine::serialize_scene_events(
                   msg.Union());
             } else if (e.action == WindowChromeAction::ToggleMaximize ||
                        e.action == WindowChromeAction::MorphToWidget) {
-              // Notify session shell (destination_surface == 0 broadcast / shell hook)
-              flatbuffers::FlatBufferBuilder b(128);
-              const std::string tag =
-                  (e.action == WindowChromeAction::ToggleMaximize
-                       ? "wm-maximize:"
-                       : "wm-morph:") +
-                  std::to_string(e.surface_id);
-              const auto tid = b.CreateString(tag);
-              const protocol::PointF lpos(0.0f, 0.0f);
-              const auto ui = protocol::CreateUiEvent(
-                  b, e.surface_id, now_ns, protocol::UiEventKind::Click, tid, 0,
-                  &lpos, 0);
-              push_server_envelope(out_routed, 0, b,
-                                   protocol::ServerMessage::UiEvent,
-                                   ui.Union());
+              // Handled directly as typed ShellHookEvent by the WM / SessionManager;
+              // never broadcast as a synthetic UiEvent over client IPC.
+            }
+          } else if constexpr (std::is_same_v<T, SceneActionInvoked>) {
+            flatbuffers::FlatBufferBuilder b(256);
+            const auto aid_off = b.CreateString(e.action_id);
+            const auto pres_off = build_presentation_fb(b, e.object);
+            const auto msg = protocol::CreatePresentationActionInvoked(
+                b, aid_off, pres_off, e.source_surface_id);
+            const SurfaceId dst_surf =
+                (e.owner_client_id == 0) ? m_DesktopSurfaceId : 0;
+            const std::size_t idx = out_routed.size();
+            push_server_envelope(
+                out_routed, dst_surf, b,
+                protocol::ServerMessage::PresentationActionInvoked, msg.Union());
+            if (e.owner_client_id != 0 && idx < out_routed.size()) {
+              out_routed[idx].destination_client = e.owner_client_id;
             }
           } else if constexpr (std::is_same_v<T, SceneFocusChanged>) {
             flatbuffers::FlatBufferBuilder b(96);
@@ -1242,7 +1504,8 @@ void RasterEngine::serialize_scene_events(
                                    ? protocol::KeyState::Repeat
                                    : protocol::KeyState::Pressed);
                     const auto ke = protocol::CreateKeyEvent(
-                        b, raw.scancode, raw.keysym, ks, raw.modifiers);
+                        b, raw.scancode, raw.keysym, ks, raw.modifiers,
+                        static_cast<std::uint16_t>(raw.key));
                     const auto in = protocol::CreateInputEvent(
                         b, e.surface_id,
                         raw.timestamp_ns ? raw.timestamp_ns : now_ns,

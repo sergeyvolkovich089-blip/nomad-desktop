@@ -134,6 +134,30 @@ KeyTranslation BasicKeymap::translate(KeyCode key, KeyAction action,
 // InputQueue (coalescing + relative pointer clamping)
 // ============================================================================
 
+KeyTranslation BasicKeymap::process_key(KeyCode key, std::uint32_t /*native_code*/,
+                                        KeyAction action) {
+  std::lock_guard lock(m_Mutex);
+  KeyTranslation out = translate(key, action, m_Modifiers);
+  out.modifiers = m_Modifiers;
+  return out;
+}
+
+void BasicKeymap::release_all_keys() {
+  std::lock_guard lock(m_Mutex);
+  m_Modifiers &= (ModCapsLock | ModNumLock);
+}
+
+std::uint32_t BasicKeymap::modifiers() const {
+  std::lock_guard lock(m_Mutex);
+  return m_Modifiers;
+}
+
+#if !defined(GIRAFFA_HAS_XKBCOMMON)
+std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &) {
+  return nullptr;
+}
+#endif
+
 void InputQueue::set_screen_bounds(float width, float height) noexcept {
   std::lock_guard lock(m_Mutex);
   m_ScreenWidth = std::max(1.0f, width);

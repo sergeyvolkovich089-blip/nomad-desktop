@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -21,29 +22,83 @@ public:
   virtual void poll_events(std::vector<InputEvent> &out_events) = 0;
 };
 
+/// Result of one physical key going through the keymap service.
 struct KeyTranslation {
   std::uint32_t keysym = 0;
+  /// Text the key types (press only; empty for modifiers / shortcuts).
   std::string utf8;
+  /// ModifierBit mask after this key.
+  std::uint32_t modifiers = 0;
+  /// Active layout (0 = first) after this key.
+  std::uint32_t layout_group = 0;
 };
 
-/// Abstract OS-agnostic keymap translator (replaces hard xkbcommon dependency).
-/// A Linux host can implement this via xkbcommon; a custom OS can use BasicKeymap
-/// or load custom layout tables.
-class IKeymap {
+/// The system's single keyboard layout state (one per seat). Every key from
+/// every input source goes through it, so layouts, held modifiers and the
+/// active layout group are the same for native Giraffa apps (which get
+/// TextInputEvent from the shell) and Wayland apps (which get the same XKB
+/// keymap plus modifiers / group from here).
+///
+/// Implementations: BasicKeymap (built-in US table, any OS) and xkbcommon on
+/// Linux (create_xkb_keymap_service). The second OS can port xkbcommon (plain
+/// C; only needs XKB data, which can be compiled in) or use table layouts.
+/// Thread-safe.
+class IKeymapService {
 public:
-  virtual ~IKeymap() = default;
+  virtual ~IKeymapService() = default;
 
-  /// Updates modifier state and translates physical KeyCode to logical keysym + UTF-8.
-  virtual KeyTranslation translate(KeyCode key, KeyAction action,
-                                   std::uint32_t &in_out_modifiers) = 0;
+  /// Feeds one physical key. `native_code` is the platform scancode (Linux:
+  /// evdev) or 0, in which case `key` (HID) is used. Updates the shared state.
+  virtual KeyTranslation process_key(KeyCode key, std::uint32_t native_code,
+                                     KeyAction action) = 0;
+
+  /// Forgets held keys (e.g. the window lost the host keyboard): modifiers are
+  /// released; locks (Caps Lock) and the layout group stay.
+  virtual void release_all_keys() = 0;
+
+  [[nodiscard]] virtual std::uint32_t modifiers() const = 0;
+  [[nodiscard]] virtual std::uint32_t layout_group() const = 0;
+  /// Human-readable layout names in group order (for a layout indicator).
+  [[nodiscard]] virtual std::vector<std::string> layout_names() const = 0;
+  /// XKB v1 keymap text for clients that translate keys themselves (Wayland
+  /// apps); empty if this keymap cannot be described as XKB.
+  [[nodiscard]] virtual std::string keymap_text() const { return {}; }
 };
+
+/// Back-compat name.
+using IKeymap = IKeymapService;
 
 /// Pure C++ built-in US-QWERTY keymap (zero OS dependencies).
-class BasicKeymap final : public IKeymap {
+class BasicKeymap final : public IKeymapService {
 public:
+  /// Stateless translation with an explicit modifier mask (tests, tools).
   KeyTranslation translate(KeyCode key, KeyAction action,
-                           std::uint32_t &in_out_modifiers) override;
+                           std::uint32_t &in_out_modifiers);
+
+  KeyTranslation process_key(KeyCode key, std::uint32_t native_code,
+                             KeyAction action) override;
+  void release_all_keys() override;
+  [[nodiscard]] std::uint32_t modifiers() const override;
+  [[nodiscard]] std::uint32_t layout_group() const override { return 0; }
+  [[nodiscard]] std::vector<std::string> layout_names() const override {
+    return {"English (US)"};
+  }
+
+private:
+  mutable std::mutex m_Mutex;
+  std::uint32_t m_Modifiers = 0;
 };
+
+/// XKB layout names (RMLVO). Empty fields take libxkbcommon defaults.
+struct XkbNames {
+  std::string layout;  // "us,ua"
+  std::string variant;
+  std::string options; // "grp:alt_shift_toggle"
+};
+
+/// xkbcommon-backed keymap service; nullptr where xkbcommon is not available
+/// or the names do not compile.
+[[nodiscard]] std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &names);
 
 /// Thread-safe input queue with high-frequency pointer-move and scroll coalescing
 /// plus software pointer coordinate clamping for relative mouse drivers.

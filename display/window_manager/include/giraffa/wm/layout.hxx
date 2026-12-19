@@ -53,4 +53,11 @@ compute_master_stack_layout(std::size_t window_count, raster::RectF workarea,
 compute_overview_layout(std::size_t window_count, raster::RectF workarea,
                         const LayoutConfig &cfg = {});
 
+/// Overview grid for windows of the given sizes: each window is fitted into
+/// its cell with its own aspect ratio, centred, and never scaled above 1:1
+/// (stretching or upscaling makes previews look squashed and blurry).
+[[nodiscard]] std::vector<raster::RectF>
+compute_overview_layout(const std::vector<raster::RectF> &window_rects,
+                        raster::RectF workarea, const LayoutConfig &cfg = {});
+
 } // namespace giraffa::wm

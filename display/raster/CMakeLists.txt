@@ -4,6 +4,7 @@ giraffa_add_module(raster
         src/nanovg_canvas.cxx
         src/font_engine.cxx
         src/resource_store.cxx
+        src/image_decoder.cxx
         src/document_surface.cxx
         src/surface_content.cxx
         src/window_theme.cxx
@@ -24,3 +25,8 @@ giraffa_add_module(raster
         lunasvg::lunasvg
         nanovg::nanovg
 )
+
+if(TARGET WebP::webpdecoder)
+    target_link_libraries(raster PRIVATE WebP::webpdecoder)
+    target_compile_definitions(raster PUBLIC GIRAFFA_HAS_WEBP=1)
+endif()

@@ -1,11 +1,15 @@
 #include <giraffa/display/connection.hxx>
 #include <giraffa/protocol/codec.hxx>
 
+#include <cstring>
 #include <utility>
 
 namespace giraffa::display {
 
 namespace {
+
+constexpr std::size_t kStateShmThreshold = 32 * 1024;
+constexpr std::size_t kMaxStateShmBytes = 16 * 1024 * 1024;
 
 i18n::LocaleId decode_locale(const protocol::LocaleInfo *loc) {
   i18n::LocaleId out;
@@ -184,7 +188,8 @@ Connection::create_surface(const SurfaceCreateDesc &desc) {
   const protocol::Size size(desc.width, desc.height);
   const auto req = protocol::CreateCreateSurface(
       builder, id, desc.mode, desc.role, &size, desc.parent_surface_id,
-      title_off, desc.decoration, app_id_off, desc.state_persistence);
+      title_off, desc.decoration, app_id_off, desc.state_persistence,
+      desc.want_raw_input, desc.want_app_status);
 
   if (send_client_envelope(builder, protocol::ClientMessage::CreateSurface,
                            req.Union()) != ipc::TransportStatus::Ok) {
@@ -225,6 +230,35 @@ ipc::TransportStatus Connection::ping(std::uint64_t timestamp_ns) {
   const auto req = protocol::CreatePing(builder, timestamp_ns);
   return send_client_envelope(builder, protocol::ClientMessage::Ping,
                               req.Union());
+}
+
+ipc::TransportStatus Connection::register_object_actions(
+    const std::vector<objects::ObjectAction> &actions) {
+  flatbuffers::FlatBufferBuilder builder(256 + actions.size() * 96);
+  std::vector<flatbuffers::Offset<protocol::ObjectActionDesc>> offs;
+  offs.reserve(actions.size());
+  for (const auto &a : actions) {
+    const auto id_off = builder.CreateString(a.action_id);
+    const auto lbl_off = builder.CreateString(a.label);
+    const auto i18n_off = a.i18n_key.empty()
+                              ? flatbuffers::Offset<flatbuffers::String>{}
+                              : builder.CreateString(a.i18n_key);
+    const auto icon_off = a.icon_uri.empty()
+                              ? flatbuffers::Offset<flatbuffers::String>{}
+                              : builder.CreateString(a.icon_uri);
+    std::vector<flatbuffers::Offset<flatbuffers::String>> type_offs;
+    type_offs.reserve(a.accepted_types.size());
+    for (const auto &t : a.accepted_types) {
+      type_offs.push_back(builder.CreateString(t));
+    }
+    const auto types_vec = builder.CreateVector(type_offs);
+    offs.push_back(protocol::CreateObjectActionDesc(
+        builder, id_off, lbl_off, i18n_off, icon_off, types_vec, a.destructive));
+  }
+  const auto vec = builder.CreateVector(offs);
+  const auto req = protocol::CreateRegisterObjectActions(builder, vec);
+  return send_client_envelope(
+      builder, protocol::ClientMessage::RegisterObjectActions, req.Union());
 }
 
 ipc::TransportStatus
@@ -289,15 +323,34 @@ ipc::TransportStatus
 Connection::submit_state_snapshot(std::uint64_t snapshot_id,
                                   SurfaceId surface_id,
                                   const StateSnapshotReply &reply) {
-  flatbuffers::FlatBufferBuilder builder(128 + reply.state_bytes.size() +
-                                         reply.schema_version.size() +
-                                         reply.restore_command.size());
+  std::vector<ipc::OsHandle> handles;
+  std::int32_t handle_idx = -1;
+  std::uint64_t state_size = 0;
+  bool use_shm = false;
+
+  if (reply.state_bytes.size() > kStateShmThreshold &&
+      reply.state_bytes.size() <= kMaxStateShmBytes && m_ShmAllocator) {
+    auto region = m_ShmAllocator->allocate(reply.state_bytes.size(),
+                                           "giraffa-state-snap");
+    if (region.valid()) {
+      std::memcpy(region.data(), reply.state_bytes.data(),
+                  reply.state_bytes.size());
+      handles.push_back(region.duplicate_handle());
+      handle_idx = 0;
+      state_size = static_cast<std::uint64_t>(reply.state_bytes.size());
+      use_shm = true;
+    }
+  }
+
+  flatbuffers::FlatBufferBuilder builder(
+      128 + (use_shm ? 0 : reply.state_bytes.size()) +
+      reply.schema_version.size() + reply.restore_command.size());
   const auto schema_off =
       reply.schema_version.empty()
           ? flatbuffers::Offset<flatbuffers::String>{}
           : builder.CreateString(reply.schema_version);
   const auto bytes_off =
-      reply.state_bytes.empty()
+      (use_shm || reply.state_bytes.empty())
           ? flatbuffers::Offset<flatbuffers::Vector<std::uint8_t>>{}
           : builder.CreateVector(reply.state_bytes);
   const auto cmd_off =
@@ -306,9 +359,80 @@ Connection::submit_state_snapshot(std::uint64_t snapshot_id,
           : builder.CreateString(reply.restore_command);
   const auto req = protocol::CreateSubmitStateSnapshot(
       builder, snapshot_id, surface_id, schema_off, reply.status, bytes_off,
-      -1, cmd_off);
+      handle_idx, cmd_off, state_size);
   return send_client_envelope(
-      builder, protocol::ClientMessage::SubmitStateSnapshot, req.Union());
+      builder, protocol::ClientMessage::SubmitStateSnapshot, req.Union(),
+      std::move(handles));
+}
+
+ipc::TransportStatus Connection::publish_shell_item(const ShellItemDesc &item) {
+  flatbuffers::FlatBufferBuilder b(128 + item.item_id.size() + item.label.size() +
+                                   item.value.size() + item.icon.size());
+  const auto id = b.CreateString(item.item_id);
+  const auto icon = b.CreateString(item.icon);
+  const auto label = b.CreateString(item.label);
+  const auto value = b.CreateString(item.value);
+  const auto req = protocol::CreatePublishShellItem(
+      b, id,
+      item.quick_settings ? protocol::ShellItemSlot::QuickSettings
+                          : protocol::ShellItemSlot::Tray,
+      icon, label, value, item.active, /*remove=*/false);
+  return send_client_envelope(b, protocol::ClientMessage::PublishShellItem,
+                              req.Union());
+}
+
+ipc::TransportStatus Connection::request_file_pick(std::uint64_t request_id,
+                                                   std::string_view title,
+                                                   const std::vector<std::string> &accept,
+                                                   bool folder) {
+  flatbuffers::FlatBufferBuilder b(128 + title.size());
+  const auto t = b.CreateString(title.data(), title.size());
+  std::vector<flatbuffers::Offset<flatbuffers::String>> acc;
+  for (const auto &a : accept) acc.push_back(b.CreateString(a));
+  const auto av = b.CreateVector(acc);
+  const auto req = protocol::CreateRequestFilePick(b, request_id, t, av, folder);
+  return send_client_envelope(b, protocol::ClientMessage::RequestFilePick, req.Union());
+}
+
+ipc::TransportStatus Connection::complete_file_pick(std::string_view token,
+                                                    std::string_view uri) {
+  flatbuffers::FlatBufferBuilder b(64 + token.size() + uri.size());
+  const auto t = b.CreateString(token.data(), token.size());
+  const auto u = b.CreateString(uri.data(), uri.size());
+  const auto req = protocol::CreateCompleteFilePick(b, t, u);
+  return send_client_envelope(b, protocol::ClientMessage::CompleteFilePick, req.Union());
+}
+
+ipc::TransportStatus Connection::remove_shell_item(std::string_view item_id) {
+  flatbuffers::FlatBufferBuilder b(64 + item_id.size());
+  const auto id = b.CreateString(item_id.data(), item_id.size());
+  const auto req = protocol::CreatePublishShellItem(
+      b, id, protocol::ShellItemSlot::Tray, 0, 0, 0, false, /*remove=*/true);
+  return send_client_envelope(b, protocol::ClientMessage::PublishShellItem,
+                              req.Union());
+}
+
+ipc::TransportStatus
+Connection::open_object(std::string_view target_uri, std::string_view mime_type,
+                        std::string_view preferred_app_id) {
+  flatbuffers::FlatBufferBuilder builder(128 + target_uri.size() +
+                                         mime_type.size() +
+                                         preferred_app_id.size());
+  const auto uri_off =
+      builder.CreateString(target_uri.data(), target_uri.size());
+  const auto mime_off =
+      mime_type.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(mime_type.data(), mime_type.size());
+  const auto app_off =
+      preferred_app_id.empty()
+          ? flatbuffers::Offset<flatbuffers::String>{}
+          : builder.CreateString(preferred_app_id.data(),
+                                 preferred_app_id.size());
+  const auto req =
+      protocol::CreateOpenObject(builder, uri_off, mime_off, app_off);
+  return send_client_envelope(builder, protocol::ClientMessage::OpenObject,
+                              req.Union());
 }
 
 void Connection::adopt_surface_id_base(SurfaceId base) noexcept {
@@ -599,6 +723,18 @@ void Connection::dispatch_envelope(const protocol::ServerEnvelope &env,
                                 rs->state_bytes()->end());
       }
       info.state_handle = take_handle(handles, rs->state_handle_index());
+      if (info.state_bytes.empty() && info.state_handle.valid() &&
+          rs->state_size() > 0 && rs->state_size() <= kMaxStateShmBytes &&
+          m_ShmAllocator) {
+        auto region = m_ShmAllocator->map(
+            info.state_handle.duplicate(),
+            static_cast<std::size_t>(rs->state_size()), false);
+        if (region.valid()) {
+          info.state_bytes.assign(
+              region.data(),
+              region.data() + static_cast<std::size_t>(rs->state_size()));
+        }
+      }
       m_Callbacks.on_state_restore(std::move(info));
     }
     break;
@@ -608,6 +744,46 @@ void Connection::dispatch_envelope(const protocol::ServerEnvelope &env,
         pm && m_Callbacks.on_presentation_mode_changed) {
       m_Callbacks.on_presentation_mode_changed(
           PresentationModeChangedInfo{pm->surface_id(), pm->mode()});
+    }
+    break;
+  }
+  case protocol::ServerMessage::FilePicked: {
+    if (const auto *fp = env.payload_as_FilePicked(); fp && m_Callbacks.on_file_picked) {
+      m_Callbacks.on_file_picked(fp->request_id(), fp->uri() ? fp->uri()->str() : std::string());
+    }
+    break;
+  }
+  case protocol::ServerMessage::SettingsChanged: {
+    if (const auto *sc = env.payload_as_SettingsChanged();
+        sc && sc->page_id() && m_Callbacks.on_settings_changed) {
+      m_Callbacks.on_settings_changed(sc->page_id()->str());
+    }
+    break;
+  }
+  case protocol::ServerMessage::ShellItemActivated: {
+    if (const auto *ia = env.payload_as_ShellItemActivated();
+        ia && ia->item_id() && m_Callbacks.on_shell_item_activated) {
+      m_Callbacks.on_shell_item_activated(ia->item_id()->str());
+    }
+    break;
+  }
+  case protocol::ServerMessage::AppStatusChanged: {
+    if (const auto *as = env.payload_as_AppStatusChanged();
+        as && m_Callbacks.on_app_status_changed) {
+      auto strings = [](const auto *vec) {
+        std::vector<std::string> out;
+        if (vec != nullptr) {
+          for (const auto *s : *vec) {
+            if (s != nullptr) {
+              out.push_back(s->str());
+            }
+          }
+        }
+        return out;
+      };
+      m_Callbacks.on_app_status_changed(AppStatusInfo{
+          as->surface_id(), strings(as->running()), strings(as->on_desktop()),
+          strings(as->recent())});
     }
     break;
   }

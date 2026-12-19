@@ -8,6 +8,7 @@
 #include <giraffa/ipc/posix_transport.hxx>
 #endif
 
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -52,137 +53,71 @@ constexpr std::string_view kDocumentHtml = R"(
 <!DOCTYPE html>
 <html>
   <body>
-    <div class="app">
-      <div class="hero">
-        <div class="badge">GIRAFFA</div>
-        <div>
-          <div class="title" data-i18n="app.title">Giraffa Live Notes</div>
-          <div class="subtitle" data-i18n="app.subtitle">Hybrid HTML+CSS &amp; Pixel Surface Demo</div>
+    <div id="app-root" class="g-app">
+      <div class="g-toolbar hero">
+        <div class="g-stack-sm">
+          <div class="g-title" data-i18n="app.title">Giraffa Live Notes</div>
+          <div class="g-subtitle subtitle" data-i18n="app.subtitle">Hybrid HTML+CSS &amp; Pixel Surface Demo</div>
+        </div>
+        <span class="g-badge g-badge-accent">GIRAFFA</span>
+      </div>
+
+      <div class="g-pad g-stack-lg g-grow">
+        <div class="g-card">
+          <div class="g-row g-between">
+            <span class="g-label" data-i18n="label.counter">Clicks:</span>
+            <span id="counter-value" class="val g-mono">0</span>
+          </div>
+          <div id="btn-inc" class="g-btn g-btn-primary" data-i18n="btn.increment">Increment Counter</div>
+        </div>
+
+        <div class="g-card g-card-accent g-card-interactive live-box"
+             id="live-note-chip"
+             data-obj-type="giraffa/export.save-source"
+             data-obj-ref="giraffa://demo-editor/notes/hello.md"
+             data-obj-label="hello.md"
+             data-obj-offers="text/markdown, text/plain">
+          <div class="g-row g-between">
+            <span class="g-section-title g-accent-text">LIVE OBJECT</span>
+            <span class="g-caption g-mono">text/markdown</span>
+          </div>
+          <div class="g-label">hello.md</div>
+          <div class="g-muted hint" data-i18n="label.hint">Drag the Save widget in the titlebar onto a Desktop folder!</div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="row">
-          <span class="lbl" data-i18n="label.counter">Clicks:</span>
-          <span id="counter-value" class="val">0</span>
-        </div>
-        <div id="btn-inc" class="btn" data-i18n="btn.increment">Increment Counter</div>
-      </div>
-
-      <div class="card live-box"
-           id="live-note-chip"
-           data-obj-type="giraffa/export.save-source"
-           data-obj-ref="giraffa://demo-editor/notes/hello.md"
-           data-obj-label="hello.md"
-           data-obj-offers="text/markdown, text/plain">
-        <div class="chip-tag">LIVE OBJECT</div>
-        <div class="chip-name">hello.md (text/markdown)</div>
-        <div class="hint" data-i18n="label.hint">Drag the Save widget in the titlebar onto a Desktop folder!</div>
-      </div>
-
-      <div id="status-bar" class="status" data-i18n="status.ready">Ready — Mode 2 (HTML+CSS)</div>
+      <div id="status-bar" class="g-statusbar status" data-i18n="status.ready">Ready — Mode 2 (HTML+CSS)</div>
     </div>
   </body>
 </html>
 )";
 
 constexpr std::string_view kDocumentCss = R"(
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  padding: 16px;
-  background: #0f172a;
-  color: #e2e8f0;
-  font-family: Roboto, sans-serif;
-  font-size: 14px;
-}
-.app {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.hero {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px;
-  border-radius: 10px;
-  background: #1e293b;
-  border: 1px solid #334155;
-}
-.badge {
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #0284c7;
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 700;
-}
-.title {
-  font-size: 16px;
-  font-weight: 700;
-  color: #f8fafc;
-}
-.subtitle {
-  font-size: 12px;
-  color: #94a3b8;
-}
-.card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: 10px;
-  background: #1e293b;
-  border: 1px solid #334155;
-}
-.row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-.lbl { color: #cbd5e1; font-size: 14px; }
 .val {
   padding: 2px 10px;
-  border-radius: 6px;
-  background: #0f172a;
-  color: #38bdf8;
-  font-size: 16px;
+  border-radius: var(--giraffa-radius-control, 4px);
+  background: var(--giraffa-surface-low);
+  border: 1px solid var(--giraffa-border);
+  color: var(--giraffa-win-accent-text);
+  font-size: 15px;
   font-weight: 700;
-}
-.btn {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: #2563eb;
-  color: #ffffff;
-  font-weight: 700;
-}
-.live-box {
-  border-color: #0284c7;
-}
-.chip-tag {
-  font-size: 10px;
-  font-weight: 700;
-  color: #38bdf8;
-}
-.chip-name {
-  font-size: 14px;
-  font-weight: 700;
-  color: #f8fafc;
-}
-.hint {
-  font-size: 12px;
-  color: #94a3b8;
 }
 .status {
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #020617;
-  color: #22c55e;
-  font-size: 12px;
+  color: var(--giraffa-ok-text);
+}
+body.giraffa-mode-widget .subtitle,
+body.giraffa-mode-widget .hint,
+body.giraffa-mode-widget .live-box,
+body.giraffa-mode-widget .status {
+  display: none;
+}
+body.giraffa-mode-widget .g-pad {
+  padding: 8px;
+}
+body.giraffa-mode-mini .hero,
+body.giraffa-mode-mini .live-box,
+body.giraffa-mode-mini .status {
+  display: none;
 }
 )";
 
@@ -296,8 +231,6 @@ int main(int argc, char **argv) {
   desc.height = 420;
   desc.title = "Giraffa Live Notes";
   desc.app_id = "giraffa-demo-editor";
-  // Opt into project restore (geometry + state); without snapshot callbacks
-  // libdisplay answers Unsupported, so the WM saves layout only.
   desc.state_persistence = true;
 
   auto surface_opt = conn.create_surface(desc);
@@ -436,6 +369,92 @@ int main(int argc, char **argv) {
       (void)surface.commit(frame_token++);
     }
   };
+
+  cb.on_state_snapshot_requested =
+      [&](const display::StateSnapshotRequestInfo &req)
+      -> std::optional<display::StateSnapshotReply> {
+    if (req.surface_id != surface.id()) {
+      return std::nullopt;
+    }
+    const std::string payload =
+        "counter=" + std::to_string(counter) + "\n" +
+        "locale=" + std::string(is_uk ? "uk" : "en") + "\n" +
+        "mode=" + std::string(is_pixel_mode ? "pixel" : "document") + "\n";
+    display::StateSnapshotReply reply;
+    reply.status = protocol::SnapshotStatus::Ok;
+    reply.schema_version = "giraffa.notes.v1";
+    reply.state_bytes.assign(payload.begin(), payload.end());
+    return reply;
+  };
+
+  cb.on_state_restore = [&](display::StateRestoreInfo &&info) {
+    if (info.surface_id != surface.id() ||
+        info.schema_version != "giraffa.notes.v1") {
+      return;
+    }
+    const std::string payload(info.state_bytes.begin(), info.state_bytes.end());
+    std::size_t pos = 0;
+    while (pos < payload.size()) {
+      const std::size_t nl = payload.find('\n', pos);
+      const std::string_view line =
+          (nl == std::string::npos)
+              ? std::string_view(payload).substr(pos)
+              : std::string_view(payload).substr(pos, nl - pos);
+      pos = (nl == std::string::npos) ? payload.size() : nl + 1;
+      const std::size_t eq = line.find('=');
+      if (eq == std::string_view::npos) {
+        continue;
+      }
+      const std::string_view key = line.substr(0, eq);
+      const std::string_view val = line.substr(eq + 1);
+      if (key == "counter") {
+        int parsed = 0;
+        const auto [ptr, ec] =
+            std::from_chars(val.data(), val.data() + val.size(), parsed);
+        if (ec == std::errc{} && ptr == val.data() + val.size()) {
+          counter = parsed;
+        }
+      } else if (key == "locale") {
+        is_uk = (val == "uk");
+      } else if (key == "mode") {
+        is_pixel_mode = (val == "pixel");
+      }
+    }
+
+    (void)surface.set_locale(
+        i18n::LocaleId::from_tag(is_uk ? "uk-UA" : "en-US"));
+    auto w = build_titlebar_widgets(is_uk, is_pixel_mode);
+    (void)surface.set_titlebar_widgets(w);
+    if (is_pixel_mode) {
+      (void)surface.set_mode(protocol::SurfaceMode::Pixel);
+      if (mode1_buf && mode1_buf->valid()) {
+        fill_mode1_wave_rgba(*mode1_buf, 0.0f);
+        (void)surface.attach_buffer(*mode1_buf);
+      }
+    } else {
+      (void)surface.set_mode(protocol::SurfaceMode::Document);
+      auto patch = surface.begin_patch();
+      patch.set_text("counter-value", std::to_string(counter));
+      patch.set_text("status-bar", "Restored project state");
+      (void)patch.send();
+    }
+    (void)surface.commit(frame_token++);
+  };
+
+  cb.on_presentation_mode_changed =
+      [&](const display::PresentationModeChangedInfo &ev) {
+        if (ev.surface_id != surface.id() || is_pixel_mode) {
+          return;
+        }
+        auto patch = surface.begin_patch();
+        patch.toggle_class(
+            "app-root", "giraffa-mode-widget",
+            ev.mode == protocol::SurfacePresentationMode::Widget);
+        patch.toggle_class("app-root", "giraffa-mode-mini",
+                           ev.mode == protocol::SurfacePresentationMode::Mini);
+        (void)patch.send();
+        (void)surface.commit(frame_token++);
+      };
 
   conn.set_callbacks(std::move(cb));
 

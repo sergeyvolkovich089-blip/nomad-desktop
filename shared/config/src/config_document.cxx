@@ -176,6 +176,20 @@ bool ConfigDocument::load_file(std::string_view path) {
   return parse(ss.str());
 }
 
+void ConfigDocument::merge_from(const ConfigDocument &other) {
+  for (const auto &sec : other.m_SectionOrder) {
+    const auto it = other.m_Sections.find(sec);
+    if (it == other.m_Sections.end()) continue;
+    if (m_Sections.find(sec) == m_Sections.end()) {
+      m_SectionOrder.push_back(sec);
+    }
+    auto &dst = m_Sections[sec];
+    for (const auto &[k, v] : it->second) {
+      dst[k] = v;
+    }
+  }
+}
+
 bool ConfigDocument::save_file(std::string_view path) const {
   std::ofstream ofs{std::string(path), std::ios::trunc};
   if (!ofs) {

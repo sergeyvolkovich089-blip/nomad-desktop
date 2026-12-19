@@ -103,6 +103,7 @@ void LaunchMemoryStore::record_launch(std::string_view app_id,
   auto &rec = m_Records[std::string(app_id)];
   rec.app_id = std::string(app_id);
   ++rec.launch_count;
+  rec.last_used = ++m_LastUsedSeq;
   if (!context.empty()) {
     rec.last_context = std::string(context);
   }
@@ -151,12 +152,35 @@ std::vector<AppLaunchMemory> LaunchMemoryStore::sorted_by_frequency() const {
   return out;
 }
 
+std::vector<std::string>
+LaunchMemoryStore::recent_app_ids(std::size_t limit) const {
+  std::vector<const AppLaunchMemory *> used;
+  for (const auto &[_, rec] : m_Records) {
+    if (rec.last_used != 0) {
+      used.push_back(&rec);
+    }
+  }
+  std::sort(used.begin(), used.end(),
+            [](const AppLaunchMemory *a, const AppLaunchMemory *b) {
+              return a->last_used > b->last_used;
+            });
+  std::vector<std::string> out;
+  for (const auto *rec : used) {
+    if (out.size() >= limit) {
+      break;
+    }
+    out.push_back(rec->app_id);
+  }
+  return out;
+}
+
 config::ConfigDocument LaunchMemoryStore::to_document() const {
   config::ConfigDocument doc;
   for (const auto &rec : sorted_by_frequency()) {
     const std::string sec = "app." + rec.app_id;
     doc.set_int(sec, "launch_count",
                 static_cast<std::int64_t>(rec.launch_count));
+    doc.set_int(sec, "last_used", static_cast<std::int64_t>(rec.last_used));
     doc.set_string(sec, "last_context", rec.last_context);
     doc.set_string_list(sec, "open_tabs", rec.open_tabs);
     doc.set_int(sec, "last_x", rec.last_x);
@@ -169,6 +193,7 @@ config::ConfigDocument LaunchMemoryStore::to_document() const {
 
 void LaunchMemoryStore::load_from_document(const config::ConfigDocument &doc) {
   m_Records.clear();
+  m_LastUsedSeq = 0;
   for (const auto &sec : doc.sections()) {
     if (!sec.starts_with("app.") || sec.size() <= 4) {
       continue;
@@ -178,6 +203,9 @@ void LaunchMemoryStore::load_from_document(const config::ConfigDocument &doc) {
     rec.launch_count =
         static_cast<std::uint64_t>(std::max<std::int64_t>(
             0, doc.get_int_or(sec, "launch_count", 0)));
+    rec.last_used = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, doc.get_int_or(sec, "last_used", 0)));
+    m_LastUsedSeq = std::max(m_LastUsedSeq, rec.last_used);
     rec.last_context = doc.get_string_or(sec, "last_context", "");
     rec.open_tabs = doc.get_string_list(sec, "open_tabs");
     rec.last_x = static_cast<std::int32_t>(doc.get_int_or(sec, "last_x", 120));

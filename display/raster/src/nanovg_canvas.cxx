@@ -218,6 +218,82 @@ void NanoVGCanvas::draw_borders(RectF rect, const Borders &borders) {
               rect.y + rect.height);
 }
 
+void NanoVGCanvas::draw_gradient_border(RectF rect, Radii radius, float width,
+                                        const LinearGradient &gradient) {
+  if (m_Ctx == nullptr || rect.empty() || width <= 0.0f ||
+      gradient.stops.empty()) {
+    return;
+  }
+  const Color c0 = gradient.stops.front().color;
+  const Color c1 = gradient.stops.back().color;
+  if (c0.is_transparent() && c1.is_transparent()) {
+    return;
+  }
+
+  const float half = width * 0.5f;
+  const RectF inset{rect.x + half, rect.y + half,
+                    std::max(0.0f, rect.width - width),
+                    std::max(0.0f, rect.height - width)};
+  const Radii r{std::max(0.0f, radius.top_left - half),
+                std::max(0.0f, radius.top_right - half),
+                std::max(0.0f, radius.bottom_right - half),
+                std::max(0.0f, radius.bottom_left - half)};
+
+  NVGpaint paint =
+      nvgLinearGradient(m_Ctx, gradient.x0, gradient.y0, gradient.x1,
+                        gradient.y1, to_nvg_color(c0), to_nvg_color(c1));
+  nvgBeginPath(m_Ctx);
+  add_rounded_rect_path(inset, r);
+  nvgStrokeWidth(m_Ctx, width);
+  nvgStrokePaint(m_Ctx, paint);
+  nvgStroke(m_Ctx);
+}
+
+void NanoVGCanvas::fill_inverted_corner(RectF corner_box, Corner corner,
+                                        Color color) {
+  if (m_Ctx == nullptr || corner_box.empty() || color.is_transparent()) {
+    return;
+  }
+  const float r = std::min(corner_box.width, corner_box.height);
+  if (r <= 0.0f) {
+    return;
+  }
+  const float x = corner_box.x;
+  const float y = corner_box.y;
+  constexpr float kHalfPi = NVG_PI * 0.5f;
+
+  nvgBeginPath(m_Ctx);
+  switch (corner) {
+  case Corner::TopLeft:
+    nvgMoveTo(m_Ctx, x, y + r);
+    nvgLineTo(m_Ctx, x, y);
+    nvgLineTo(m_Ctx, x + r, y);
+    nvgArc(m_Ctx, x + r, y + r, r, -kHalfPi, -NVG_PI, NVG_CCW);
+    break;
+  case Corner::TopRight:
+    nvgMoveTo(m_Ctx, x, y);
+    nvgLineTo(m_Ctx, x + r, y);
+    nvgLineTo(m_Ctx, x + r, y + r);
+    nvgArc(m_Ctx, x, y + r, r, 0.0f, -kHalfPi, NVG_CCW);
+    break;
+  case Corner::BottomRight:
+    nvgMoveTo(m_Ctx, x + r, y);
+    nvgLineTo(m_Ctx, x + r, y + r);
+    nvgLineTo(m_Ctx, x, y + r);
+    nvgArc(m_Ctx, x, y, r, kHalfPi, 0.0f, NVG_CCW);
+    break;
+  case Corner::BottomLeft:
+    nvgMoveTo(m_Ctx, x + r, y + r);
+    nvgLineTo(m_Ctx, x, y + r);
+    nvgLineTo(m_Ctx, x, y);
+    nvgArc(m_Ctx, x + r, y, r, NVG_PI, kHalfPi, NVG_CCW);
+    break;
+  }
+  nvgClosePath(m_Ctx);
+  nvgFillColor(m_Ctx, to_nvg_color(color));
+  nvgFill(m_Ctx);
+}
+
 void NanoVGCanvas::draw_box_shadow(const BoxShadow &shadow) {
   if (m_Ctx == nullptr || shadow.box.empty() || shadow.color.is_transparent()) {
     return;

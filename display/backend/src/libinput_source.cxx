@@ -256,13 +256,43 @@ void LibinputSource::poll_events(std::vector<input::InputEvent> &out_events) {
       const std::uint64_t ts_ns =
           libinput_event_keyboard_get_time_usec(kev) * 1000ULL;
 
-      const auto translated =
-          m_Impl->keymap->translate(kc, action, m_Impl->modifiers);
-      out_events.emplace_back(input::KeyInputEvent{
-          kc, scancode, translated.keysym, action, m_Impl->modifiers, ts_ns});
+      // The system keymap service: layouts, modifiers and group are shared
+      // with every app (native and Wayland).
+      const auto translated = m_Impl->keymap->process_key(kc, scancode, action);
+      m_Impl->modifiers = translated.modifiers;
+      out_events.emplace_back(input::KeyInputEvent{kc, scancode, translated.keysym, action,
+                                                   m_Impl->modifiers, ts_ns,
+                                                   translated.layout_group});
       if (action == input::KeyAction::Pressed && !translated.utf8.empty()) {
         out_events.emplace_back(input::TextInputEvent{translated.utf8, ts_ns});
       }
+      break;
+    }
+
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END: {
+      auto *gev = libinput_event_get_gesture_event(ev);
+      const auto fingers = static_cast<std::uint32_t>(
+          std::max(1, libinput_event_gesture_get_finger_count(gev)));
+      const std::uint64_t ts_ns =
+          libinput_event_gesture_get_time_usec(gev) * 1000ULL;
+      input::GesturePhase phase = input::GesturePhase::Update;
+      float dx = 0.0f;
+      float dy = 0.0f;
+      if (type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN) {
+        phase = input::GesturePhase::Begin;
+      } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE) {
+        phase = input::GesturePhase::Update;
+        dx = static_cast<float>(libinput_event_gesture_get_dx(gev));
+        dy = static_cast<float>(libinput_event_gesture_get_dy(gev));
+      } else {
+        phase = libinput_event_gesture_get_cancelled(gev)
+                    ? input::GesturePhase::Cancelled
+                    : input::GesturePhase::End;
+      }
+      out_events.emplace_back(input::TouchpadSwipeEvent{
+          phase, fingers, dx, dy, m_Impl->modifiers, ts_ns});
       break;
     }
 

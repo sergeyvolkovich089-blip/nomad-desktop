@@ -212,6 +212,10 @@ public:
       const std::uint8_t pattern =
           (pass + 1 == n) ? 0x00U : static_cast<std::uint8_t>(0xA5U ^ (pass * 37U));
       std::fill(it->second.data.begin(), it->second.data.end(), pattern);
+      // Forks hold data too (icons, manifests, app state): wipe them all.
+      for (auto &[name, bytes] : it->second.forks) {
+        std::fill(bytes.begin(), bytes.end(), pattern);
+      }
     }
     m_Files.erase(it);
     return true;
@@ -251,10 +255,65 @@ public:
     return it->second.xattrs.erase(std::string(name)) > 0;
   }
 
+  bool supports_forks() const noexcept override { return true; }
+
+  std::vector<std::string> list_forks(std::string_view path) const override {
+    std::vector<std::string> out;
+    auto it = m_Files.find(normalize_path(path));
+    if (it == m_Files.end()) {
+      return out;
+    }
+    for (const auto &[name, bytes] : it->second.forks) {
+      out.push_back(name);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  }
+
+  std::optional<std::vector<std::uint8_t>>
+  read_fork(std::string_view path, std::string_view fork) const override {
+    auto it = m_Files.find(normalize_path(path));
+    if (it == m_Files.end()) {
+      return std::nullopt;
+    }
+    auto fit = it->second.forks.find(std::string(fork));
+    if (fit == it->second.forks.end()) {
+      return std::nullopt;
+    }
+    return fit->second;
+  }
+
+  bool write_fork(std::string_view path, std::string_view fork,
+                  std::span<const std::uint8_t> data) override {
+    if (!valid_fork_name(fork)) {
+      return false;
+    }
+    auto it = m_Files.find(normalize_path(path));
+    if (it == m_Files.end()) {
+      return false;
+    }
+    it->second.forks[std::string(fork)].assign(data.begin(), data.end());
+    return true;
+  }
+
+  bool remove_fork(std::string_view path, std::string_view fork) override {
+    auto it = m_Files.find(normalize_path(path));
+    if (it == m_Files.end()) {
+      return false;
+    }
+    return it->second.forks.erase(std::string(fork)) > 0;
+  }
+
 private:
+  static bool valid_fork_name(std::string_view fork) {
+    return !fork.empty() && fork.find('/') == std::string_view::npos &&
+           fork.find("::") == std::string_view::npos;
+  }
+
   struct FileNode {
     std::vector<std::uint8_t> data;
     std::unordered_map<std::string, std::string> xattrs;
+    std::unordered_map<std::string, std::vector<std::uint8_t>> forks;
   };
 
   std::unordered_set<std::string> m_Dirs;
@@ -470,6 +529,9 @@ std::string infer_mime_type(std::string_view filename, EntryKind kind) {
   if (ext == "jpg" || ext == "jpeg") {
     return "image/jpeg";
   }
+  if (ext == "webp") {
+    return "image/webp";
+  }
   if (ext == "json") {
     return "application/json";
   }
@@ -481,6 +543,15 @@ std::string infer_mime_type(std::string_view filename, EntryKind kind) {
     return "text/plain";
   }
   return "giraffa/fs.file";
+}
+
+ForkPath split_fork_path(std::string_view path) {
+  const auto pos = path.rfind("::");
+  if (pos == std::string_view::npos) {
+    return ForkPath{std::string(path), {}};
+  }
+  return ForkPath{std::string(path.substr(0, pos)),
+                  std::string(path.substr(pos + 2))};
 }
 
 std::unique_ptr<IVfsBackend> create_in_memory_vfs() {

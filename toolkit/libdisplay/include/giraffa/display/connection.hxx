@@ -4,6 +4,7 @@
 #include <giraffa/display/types.hxx>
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/ipc/transport.hxx>
+#include <giraffa/objects/action_registry.hxx>
 
 #include <atomic>
 #include <cstdint>
@@ -74,6 +75,9 @@ public:
 
   // ---- Global Live Presentation & Transfer operations ----
   [[nodiscard]] ipc::TransportStatus
+  register_object_actions(const std::vector<objects::ObjectAction> &actions);
+
+  [[nodiscard]] ipc::TransportStatus
   update_presentation_state(std::string_view object_uri, bool stale,
                             std::string_view new_label = {});
 
@@ -92,6 +96,32 @@ public:
   [[nodiscard]] ipc::TransportStatus
   submit_state_snapshot(std::uint64_t snapshot_id, SurfaceId surface_id,
                         const StateSnapshotReply &reply);
+
+  /// Asks the trusted session to open `target_uri` (e.g. a `.giraffa-project`
+  /// or a file) via the session's trusted AppRegistry.
+  [[nodiscard]] ipc::TransportStatus
+  open_object(std::string_view target_uri, std::string_view mime_type = {},
+              std::string_view preferred_app_id = {});
+
+  /// Publishes or updates (same item_id) a tray chip / Quick Settings tile.
+  /// Items belong to this connection and vanish when it closes; the shell
+  /// accepts a few per app.
+  [[nodiscard]] ipc::TransportStatus publish_shell_item(const ShellItemDesc &item);
+
+  /// Removes one of this connection's shell items.
+  [[nodiscard]] ipc::TransportStatus remove_shell_item(std::string_view item_id);
+
+  /// Powerbox: asks the user to choose a file (or a folder). The session
+  /// shows its picker; the answer arrives in `on_file_picked(request_id, uri)`
+  /// with a file:// URI, or an empty one if the user cancelled.
+  /// `accept`: MIME patterns such as "image/*"; empty = any file.
+  [[nodiscard]] ipc::TransportStatus request_file_pick(std::uint64_t request_id,
+                                                       std::string_view title,
+                                                       const std::vector<std::string> &accept,
+                                                       bool folder = false);
+  /// For the picker only (Filer started with --pick=<token>): report the choice.
+  [[nodiscard]] ipc::TransportStatus complete_file_pick(std::string_view token,
+                                                        std::string_view uri);
 
   /// Receives and dispatches one ServerEnvelope from the compositor.
   [[nodiscard]] ipc::TransportStatus poll_once(std::int32_t timeout_ms = 0);

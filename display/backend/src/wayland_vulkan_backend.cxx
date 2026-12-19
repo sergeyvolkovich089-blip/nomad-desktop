@@ -101,6 +101,8 @@ struct WaylandVulkanBackend::Impl {
   xkb_keymap *xkb_km = nullptr;
   xkb_state *xkb_st = nullptr;
   input::BasicKeymap fallback_keymap;
+  /// System keymap service; when set, the host's keymap is only a fallback.
+  std::shared_ptr<input::IKeymapService> keymap_service;
 
   // Window & input state
   std::uint32_t width = 1280;
@@ -141,6 +143,9 @@ struct WaylandVulkanBackend::Impl {
   VkRenderPass render_pass = VK_NULL_HANDLE;
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   std::vector<VkCommandBuffer> cmd_buffers;
+  /// Separate buffer for NanoVG texture uploads, which can happen mid-frame
+  /// (font atlas growth) and must never touch the frame being recorded.
+  VkCommandBuffer upload_cmd = VK_NULL_HANDLE;
 
   VkSemaphore image_available_sem = VK_NULL_HANDLE;
   VkSemaphore render_finished_sem = VK_NULL_HANDLE;
@@ -288,8 +293,15 @@ struct WaylandVulkanBackend::Impl {
 
   static void on_keyboard_enter(void *, wl_keyboard *, std::uint32_t,
                                 wl_surface *, wl_array *) {}
-  static void on_keyboard_leave(void *, wl_keyboard *, std::uint32_t,
-                                wl_surface *) {}
+  static void on_keyboard_leave(void *data, wl_keyboard *, std::uint32_t,
+                                wl_surface *) {
+    // Keys released outside our window never reach us: forget held keys.
+    auto *self = static_cast<Impl *>(data);
+    if (self->keymap_service) {
+      self->keymap_service->release_all_keys();
+      self->modifiers = self->keymap_service->modifiers();
+    }
+  }
 
   static void on_keyboard_key(void *data, wl_keyboard * /*kb*/,
                               std::uint32_t /*serial*/, std::uint32_t time_ms,
@@ -304,7 +316,15 @@ struct WaylandVulkanBackend::Impl {
 
     std::uint32_t sym = 0;
     std::string utf8;
-    if (self->xkb_st != nullptr) {
+    std::uint32_t group = 0;
+    if (self->keymap_service) {
+      // Same layouts / group as a standalone session ([keyboard] config).
+      const auto tr = self->keymap_service->process_key(kc, key, act);
+      sym = tr.keysym;
+      utf8 = tr.utf8;
+      group = tr.layout_group;
+      self->modifiers = tr.modifiers;
+    } else if (self->xkb_st != nullptr) {
       const xkb_keycode_t xkb_code = key + 8;
       sym = static_cast<std::uint32_t>(
           xkb_state_key_get_one_sym(self->xkb_st, xkb_code));
@@ -323,7 +343,7 @@ struct WaylandVulkanBackend::Impl {
     }
 
     self->staged_events.emplace_back(
-        input::KeyInputEvent{kc, key, sym, act, self->modifiers, ts_ns});
+        input::KeyInputEvent{kc, key, sym, act, self->modifiers, ts_ns, group});
     if (act == input::KeyAction::Pressed && !utf8.empty()) {
       self->staged_events.emplace_back(input::TextInputEvent{utf8, ts_ns});
     }
@@ -335,8 +355,8 @@ struct WaylandVulkanBackend::Impl {
                                     std::uint32_t latched, std::uint32_t locked,
                                     std::uint32_t group) {
     auto *self = static_cast<Impl *>(data);
-    if (self->xkb_st == nullptr) {
-      return;
+    if (self->keymap_service || self->xkb_st == nullptr) {
+      return; // the keymap service tracks modifiers from the keys themselves
     }
     xkb_state_update_mask(self->xkb_st, depressed, latched, locked, 0, 0,
                           group);
@@ -573,6 +593,10 @@ struct WaylandVulkanBackend::Impl {
                            static_cast<std::uint32_t>(cmd_buffers.size()),
                            cmd_buffers.data());
       cmd_buffers.clear();
+    }
+    if (upload_cmd != VK_NULL_HANDLE) {
+      vkFreeCommandBuffers(vk_device, cmd_pool, 1, &upload_cmd);
+      upload_cmd = VK_NULL_HANDLE;
     }
     for (VkFramebuffer fb : framebuffers) {
       vkDestroyFramebuffer(vk_device, fb, nullptr);
@@ -813,6 +837,15 @@ struct WaylandVulkanBackend::Impl {
       return false;
     }
 
+    VkCommandBufferAllocateInfo up{};
+    up.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    up.commandPool = cmd_pool;
+    up.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    up.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(vk_device, &up, &upload_cmd) != VK_SUCCESS) {
+      return false;
+    }
+
     current_frame = 0;
     VKNVGCreateInfo nvg_ci{};
     nvg_ci.gpu = vk_gpu;
@@ -821,6 +854,7 @@ struct WaylandVulkanBackend::Impl {
     nvg_ci.cmdBuffer = cmd_buffers.data();
     nvg_ci.swapchainImageCount = actual_count;
     nvg_ci.currentFrame = &current_frame;
+    nvg_ci.uploadCmdBuffer = upload_cmd;
 
     nvg = nvgCreateVk(nvg_ci, NVG_ANTIALIAS | NVG_STENCIL_STROKES, vk_queue);
     if (nvg == nullptr) {
@@ -1042,6 +1076,11 @@ bool WaylandVulkanBackend::register_font(
     return m_Impl->canvas->register_font(font_id, name, font_bytes);
   }
   return true;
+}
+
+void WaylandVulkanBackend::set_keymap_service(
+    std::shared_ptr<input::IKeymapService> keymap) {
+  m_Impl->keymap_service = std::move(keymap);
 }
 
 void WaylandVulkanBackend::set_cursor(input::CursorShape shape) {

@@ -56,6 +56,46 @@ struct PendingWindowRestore {
   std::string schema_version; // empty = layout-only
   std::vector<std::uint8_t> state_bytes;
   std::optional<RectF> geometry;
+  bool maximized = false;
+  bool morphed_widget = false;
+};
+
+/// Client request to open an object / file / `.giraffa-project` through the
+/// session's trusted AppRegistry.
+struct ObjectOpenRequest {
+  ClientId client = 0;
+  std::string target_uri;
+  std::string mime_type;
+  std::string preferred_app_id;
+};
+
+/// An app's tray / Quick Settings item (PublishShellItem), or its removal.
+/// `client` is the publishing connection: items are keyed by (client, item_id),
+/// so one app can never replace or remove another app's item.
+/// A Powerbox file-pick message from a client (RequestFilePick or
+/// CompleteFilePick), stamped with its connection.
+struct FilePickMessage {
+  ClientId client = 0;
+  bool complete = false;
+  // RequestFilePick
+  std::uint64_t request_id = 0;
+  std::string title;
+  std::vector<std::string> accept;
+  bool folder = false;
+  // CompleteFilePick
+  std::string token;
+  std::string uri;
+};
+
+struct ShellItemUpdate {
+  ClientId client = 0;
+  std::string item_id;
+  bool quick_settings = false; // false: tray
+  std::string icon;
+  std::string label;
+  std::string value;
+  bool active = false;
+  bool remove = false;
 };
 
 /// Thin Giraffa FlatBuffers protocol adapter driving a protocol-agnostic CompositorScene.
@@ -157,9 +197,41 @@ public:
   void clear_pending_restores() noexcept;
   [[nodiscard]] std::size_t pending_restore_count() const noexcept;
 
+  /// Drains deferred chrome actions emitted by project restore (e.g. maximize
+  /// or morph-to-widget once the restored surface is created).
+  [[nodiscard]] std::vector<SceneWindowAction> take_pending_chrome_actions();
+
+  /// Drains OpenObject requests submitted by clients for the session host.
+  [[nodiscard]] std::vector<ObjectOpenRequest> take_object_open_requests();
+
+  /// PublishShellItem requests received since the last call.
+  [[nodiscard]] std::vector<ShellItemUpdate> take_shell_item_updates();
+
+  /// Tells connection `client` its item `item_id` was clicked. The event goes
+  /// to that connection only (never broadcast). Queued like notify_app_status.
+  void notify_shell_item_activated(ClientId client, std::string_view item_id);
+
+  /// Powerbox messages received since the last call.
+  [[nodiscard]] std::vector<FilePickMessage> take_file_pick_messages();
+  /// Answers connection `client`'s RequestFilePick (empty uri = cancelled).
+  void notify_file_picked(ClientId client, std::uint64_t request_id, std::string_view uri);
+
+  /// Tells connection `client` that its app's settings page `page_id` was
+  /// saved by the Settings app (to that connection only).
+  void notify_settings_changed(ClientId client, std::string_view page_id);
+
   /// Responsive Windows: notifies the client that its surface was morphed.
   bool notify_presentation_mode(SurfaceId id,
                                 protocol::SurfacePresentationMode mode);
+
+  /// Sends the session's app status to a native client surface that asked for
+  /// it (`want_app_status`). Returns false if the surface is gone.
+  bool notify_app_status(SurfaceId id, const std::vector<std::string> &running,
+                         const std::vector<std::string> &on_desktop,
+                         const std::vector<std::string> &recent);
+
+  /// Removes all semantic object actions registered by `client` (on disconnect).
+  void unregister_client_actions(ClientId client);
 
   /// Moves packets produced outside of handle_client_packet_routed()/input
   /// dispatch (snapshot requests, mode changes) into `out`.
@@ -305,10 +377,15 @@ private:
   std::vector<std::pair<std::uint64_t, SurfaceId>> m_OutstandingSnapshots;
   std::vector<SubmittedStateSnapshot> m_SubmittedSnapshots;
   std::vector<PendingWindowRestore> m_PendingRestores;
+  std::vector<SceneWindowAction> m_PendingChromeActions;
+  std::vector<ObjectOpenRequest> m_ObjectOpenRequests;
+  std::vector<ShellItemUpdate> m_ShellItemUpdates;
+  std::vector<FilePickMessage> m_FilePickMessages;
   std::vector<RoutedPacket> m_PendingOut;
 
   std::uint64_t m_NextServerSeq = 1;
   TransferId m_NextTransferId = 1;
+  SurfaceId m_DesktopSurfaceId = 0;
 };
 
 } // namespace giraffa::raster

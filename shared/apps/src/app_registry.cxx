@@ -1,4 +1,5 @@
 #include <giraffa/apps/app_registry.hxx>
+#include <giraffa/apps/app_resources.hxx>
 #include <giraffa/config/config_document.hxx>
 
 #include <algorithm>
@@ -6,7 +7,8 @@
 
 namespace giraffa::apps {
 
-std::optional<AppManifest> AppManifest::parse(std::string_view text) {
+std::optional<AppManifest> AppManifest::parse(std::string_view text,
+                                              std::string_view default_exec) {
   config::ConfigDocument doc;
   if (!doc.parse(text)) {
     return std::nullopt;
@@ -14,6 +16,9 @@ std::optional<AppManifest> AppManifest::parse(std::string_view text) {
   AppManifest m;
   m.id = doc.get_string_or("app", "id", "");
   m.exec = doc.get_string_list("app", "exec");
+  if (m.exec.empty() && !default_exec.empty()) {
+    m.exec = {std::string(default_exec)};
+  }
   if (m.id.empty() || m.exec.empty() || m.exec.front().empty()) {
     return std::nullopt;
   }
@@ -22,6 +27,28 @@ std::optional<AppManifest> AppManifest::parse(std::string_view text) {
   m.accepts = doc.get_string_list("app", "accepts");
   m.state_persistence = doc.get_bool_or("app", "state_persistence", false);
   m.single_instance = doc.get_bool_or("app", "single_instance", false);
+  m.is_widget = (doc.get_string_or("app", "role", "app") == "widget");
+  m.category = doc.get_string_or(
+      "app", "category",
+      doc.get_string_or("app", "class", m.is_widget ? "Widgets" : "Utilities"));
+  if (m.is_widget) {
+    m.slots = doc.get_string_list("widget", "slots");
+    if (m.slots.empty()) {
+      m.slots = {"rail", "desktop"}; // what widgets could do before slots existed
+    }
+    m.size = doc.get_string_or("widget", "size", "medium");
+    if (m.size != "small" && m.size != "medium" && m.size != "large") {
+      m.size = "medium";
+    }
+  }
+  if (!doc.keys("settings").empty()) {
+    config::SettingsPage page;
+    if (config::parse_settings_schema(doc, m.id, "", page) && page.id == m.id) {
+      page.owner_app_id = m.id;
+      if (page.title == page.id) page.title = m.name;
+      m.settings = std::move(page);
+    }
+  }
   return m;
 }
 
@@ -56,6 +83,16 @@ std::size_t AppRegistry::load_dir(const vfs::IVfsBackend &vfs,
   return added;
 }
 
+std::size_t AppRegistry::load_from(const IAppResources &resources) {
+  std::size_t added = 0;
+  for (auto &m : resources.discover()) {
+    if (add(std::move(m))) {
+      ++added;
+    }
+  }
+  return added;
+}
+
 bool AppRegistry::add(AppManifest m) {
   if (m.id.empty() || find(m.id) != nullptr) {
     return false;
@@ -79,6 +116,16 @@ AppRegistry::apps_for_type(std::string_view type) const {
   for (const auto &m : m_Apps) {
     if (std::find(m.accepts.begin(), m.accepts.end(), type) !=
         m.accepts.end()) {
+      out.push_back(&m);
+    }
+  }
+  return out;
+}
+
+std::vector<const AppManifest *> AppRegistry::widgets() const {
+  std::vector<const AppManifest *> out;
+  for (const auto &m : m_Apps) {
+    if (m.is_widget) {
       out.push_back(&m);
     }
   }

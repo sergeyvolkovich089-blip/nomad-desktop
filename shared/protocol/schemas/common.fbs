@@ -57,6 +57,7 @@ enum SurfaceRole : uint8 {
   Subsurface = 3,
   Cursor = 4,
   Desktop = 5,
+  Widget = 6,
 }
 
 /// Controls whether the WM renders HTML+CSS themed window chrome (and titlebar

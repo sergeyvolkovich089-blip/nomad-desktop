@@ -52,6 +52,9 @@ public:
                             float scale_factor) = 0;
   virtual void set_locale(const i18n::LocaleId &locale) = 0;
   virtual void set_theme_css(std::string_view css) = 0;
+  /// Optional Mode 2 presentation mode (`window` / `widget` / `mini`) and focus state.
+  virtual void set_presentation_mode(protocol::SurfacePresentationMode /*mode*/) {}
+  virtual void set_focused(bool /*focused*/) {}
   virtual void update_presentation_state(std::string_view object_uri,
                                          bool stale,
                                          std::string_view new_label) = 0;
@@ -120,11 +123,18 @@ public:
 
   [[nodiscard]] ImageId image_id() const noexcept { return m_ImageId; }
 
+  /// CSS cursor name the app asked for over this surface ("text", "pointer"...).
+  void set_cursor_name(std::string name) { m_CursorName = std::move(name); }
+  [[nodiscard]] std::string_view cursor_name() const noexcept override {
+    return m_CursorName;
+  }
+
   void paint(ICanvas2D &canvas, RectF dst_rect,
              Radii clip_radius = {}) override;
 
 private:
   ImageId m_ImageId = 0;
+  std::string m_CursorName = "default";
   PixelFrame m_Frame;
   mutable ImageBitmap m_RgbaCache;
   mutable std::uint64_t m_RgbaCacheGen = 0;
@@ -149,6 +159,8 @@ public:
                     float scale_factor) override;
   void set_locale(const i18n::LocaleId &locale) override;
   void set_theme_css(std::string_view css) override;
+  void set_presentation_mode(protocol::SurfacePresentationMode mode) override;
+  void set_focused(bool focused) override;
   void update_presentation_state(std::string_view object_uri, bool stale,
                                  std::string_view new_label) override;
 

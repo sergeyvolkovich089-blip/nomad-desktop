@@ -50,11 +50,13 @@ void test_manifest_parse_and_registry() {
       "id = \"giraffa-filer\"\n"
       "name = \"Filer\"\n"
       "icon = \"folder\"\n"
+      "category = \"System\"\n"
       "exec = [\"/opt/giraffa/giraffa_filer\", \"--root\", \"/home\"]\n"
       "accepts = [\"giraffa/fs.dir\"]\n"
       "state_persistence = true\n");
   CHECK(m.has_value());
   CHECK(m->id == "giraffa-filer" && m->name == "Filer" && m->icon == "folder");
+  CHECK(m->category == "System");
   CHECK((m->exec == std::vector<std::string>{"/opt/giraffa/giraffa_filer",
                                              "--root", "/home"}));
   CHECK(m->state_persistence && !m->single_instance);
@@ -62,6 +64,20 @@ void test_manifest_parse_and_registry() {
   // Missing id or exec -> rejected.
   CHECK(!apps::AppManifest::parse("[app]\nexec = [\"x\"]\n"));
   CHECK(!apps::AppManifest::parse("[app]\nid = \"a\"\n"));
+
+  // Widget slots and size; defaults keep the old rail+desktop behaviour.
+  const auto wg = apps::AppManifest::parse(
+      "[app]\nid = \"w\"\nrole = \"widget\"\nexec = [\"w\"]\n"
+      "[widget]\nslots = [\"tray\", \"quick-settings\"]\nsize = \"small\"\n");
+  CHECK(wg && wg->is_widget && wg->slots.size() == 2 &&
+        wg->slots[0] == "tray" && wg->size == "small");
+  const auto wd = apps::AppManifest::parse(
+      "[app]\nid = \"w\"\nrole = \"widget\"\nexec = [\"w\"]\n"
+      "[widget]\nsize = \"huge\"\n");
+  CHECK(wd && wd->slots.size() == 2 && wd->slots[0] == "rail" &&
+        wd->slots[1] == "desktop" && wd->size == "medium");
+  const auto ap = apps::AppManifest::parse("[app]\nid = \"a\"\nexec = [\"a\"]\n");
+  CHECK(ap && ap->slots.empty() && ap->size.empty());
 
   auto v = vfs::create_in_memory_vfs();
   CHECK(v->mkdir_p("/apps"));
@@ -187,12 +203,71 @@ void test_posix_launcher() {
   std::cout << "   [PASS] spawn, missing binary rejected, reaped\n";
 }
 
+void test_plan_object_open() {
+  std::cout << "4) plan_object_open resolves trusted manifests by id or mime...\n";
+  apps::AppRegistry reg;
+  apps::AppManifest notes;
+  notes.id = "giraffa-notes";
+  notes.name = "Notes";
+  notes.exec = {"/usr/bin/giraffa_notes"};
+  notes.accepts = {"text/markdown", "text/plain"};
+  CHECK(reg.add(notes));
+
+  // Preferred app id wins
+  const auto r1 = apps::plan_object_open("file:///tmp/a.md", "text/plain",
+                                         "giraffa-notes", reg, "/tmp/g.sock");
+  CHECK(r1 && r1->app_id == "giraffa-notes" &&
+        r1->argv[0] == "/usr/bin/giraffa_notes");
+
+  // MIME lookup when no preferred id
+  const auto r2 = apps::plan_object_open("file:///tmp/b.md", "text/markdown",
+                                         "", reg, "/tmp/g.sock");
+  CHECK(r2 && r2->app_id == "giraffa-notes");
+
+  // Unknown MIME / empty URI rejected
+  CHECK(!apps::plan_object_open("file:///tmp/x.bin", "application/octet-stream",
+                                "", reg, "/tmp/g.sock"));
+  CHECK(!apps::plan_object_open("", "text/markdown", "giraffa-notes", reg,
+                                "/tmp/g.sock"));
+  std::cout << "   [PASS] OpenObject trusted registry resolution\n";
+}
+
 } // namespace
+
+void test_session_env_launcher() {
+  std::cout << "5) Session env (WAYLAND_DISPLAY) reaches launched apps only...\n";
+  auto fake = std::make_unique<FakeLauncher>();
+  auto *raw = fake.get();
+  auto l = apps::with_session_env(std::move(fake), {{"WAYLAND_DISPLAY", "wayland-7"},
+                                                    {"GIRAFFA_DISPLAY", "/session"}});
+  CHECK(l != nullptr);
+  apps::LaunchRequest rq;
+  rq.app_id = "x";
+  rq.argv = {"true"};
+  rq.env = {{"GIRAFFA_DISPLAY", "/from-request"}};
+  CHECK(l->launch(rq).has_value());
+  const auto &got = raw->requests.at(0).env;
+  auto value = [&](const char *k) {
+    std::string v;
+    int n = 0;
+    for (const auto &[key, val] : got) {
+      if (key == k) { v = val; ++n; }
+    }
+    CHECK(n == 1); // never duplicated
+    return v;
+  };
+  CHECK(value("WAYLAND_DISPLAY") == "wayland-7");
+  CHECK(value("GIRAFFA_DISPLAY") == "/from-request"); // request wins
+  CHECK(apps::with_session_env(nullptr, {}) == nullptr);
+  std::cout << "   [PASS] env added per launch, request overrides\n";
+}
 
 int main() {
   test_manifest_parse_and_registry();
   test_project_plan_ignores_untrusted_commands();
   test_posix_launcher();
+  test_plan_object_open();
+  test_session_env_launcher();
   std::cout << "All apps tests passed.\n";
   return 0;
 }

@@ -116,3 +116,109 @@ giraffa_add_module(apps_test EXECUTABLE
 )
 
 add_test(NAME apps_test COMMAND apps_test)
+
+giraffa_add_module(apps_view_test EXECUTABLE
+    SOURCES
+        apps_view_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/filer/apps_view.cxx
+    DEPENDS
+        Giraffa::apps
+        Giraffa::input
+)
+target_include_directories(apps_view_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/filer)
+
+add_test(NAME apps_view_test COMMAND apps_view_test)
+
+giraffa_add_module(folder_art_test EXECUTABLE
+    SOURCES
+        folder_art_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/filer/folder_art.cxx
+    DEPENDS
+        Giraffa::raster
+        Giraffa::vfs
+)
+target_include_directories(folder_art_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/filer)
+target_compile_definitions(folder_art_test PRIVATE
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+)
+
+add_test(NAME folder_art_test COMMAND folder_art_test)
+
+giraffa_add_module(resources_test EXECUTABLE
+    SOURCES
+        resources_test.cxx
+    DEPENDS
+        Giraffa::raster
+        Giraffa::apps
+        Giraffa::vfs
+)
+
+target_compile_definitions(resources_test PRIVATE
+    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
+    GIRAFFA_DEFAULT_APPS_DIR="${GIRAFFA_APPS_DIR}"
+)
+
+add_test(NAME resources_test COMMAND resources_test)
+
+giraffa_add_module(session_manager_test EXECUTABLE
+    SOURCES
+        session_manager_test.cxx
+    DEPENDS
+        Giraffa::wm_core
+)
+
+target_compile_definitions(session_manager_test PRIVATE
+    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
+    GIRAFFA_BUILD_DATATYPES_DIR="${CMAKE_BINARY_DIR}/datatypes"
+)
+
+add_test(NAME session_manager_test COMMAND session_manager_test)
+
+find_package(PkgConfig QUIET)
+if(TARGET wayland_frontend AND PkgConfig_FOUND)
+    pkg_check_modules(WL_CLIENT_TEST QUIET IMPORTED_TARGET wayland-client)
+    if(WL_CLIENT_TEST_FOUND)
+        giraffa_add_module(wayland_frontend_test EXECUTABLE
+            SOURCES
+                wayland_frontend_test.cxx
+            DEPENDS
+                Giraffa::wayland_frontend
+                Giraffa::wm_core
+                PkgConfig::WL_CLIENT_TEST
+        )
+        add_dependencies(wayland_frontend_test wayland_frontend_client_protocol)
+        target_include_directories(wayland_frontend_test PRIVATE "${GIRAFFA_WL_GENERATED_DIR}")
+        target_compile_definitions(wayland_frontend_test PRIVATE
+            GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf")
+        add_test(NAME wayland_frontend_test COMMAND wayland_frontend_test)
+    endif()
+endif()
+
+giraffa_add_module(settings_view_test EXECUTABLE
+    SOURCES
+        settings_view_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/settings/settings_view.cxx
+    DEPENDS
+        Giraffa::apps
+        Giraffa::config
+)
+target_include_directories(settings_view_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/settings)
+
+add_test(NAME settings_view_test COMMAND settings_view_test)
+
+# Real-GPU regression test for NanoVG's Vulkan backend (skips without a GPU).
+if(TARGET nanovg::vk)
+    add_executable(nanovg_vk_atlas_test nanovg_vk_atlas_test.cxx)
+    target_link_libraries(nanovg_vk_atlas_test PRIVATE nanovg::vk)
+    target_compile_definitions(nanovg_vk_atlas_test PRIVATE
+        GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf")
+    add_test(NAME nanovg_vk_atlas_test COMMAND nanovg_vk_atlas_test)
+endif()
+
+giraffa_add_module(wallpaper_source_test EXECUTABLE
+    SOURCES
+        wallpaper_source_test.cxx
+    DEPENDS
+        Giraffa::wm_core
+)
+add_test(NAME wallpaper_source_test COMMAND wallpaper_source_test)

@@ -157,4 +157,23 @@ std::vector<raster::RectF> compute_overview_layout(std::size_t window_count,
   return out;
 }
 
+std::vector<raster::RectF>
+compute_overview_layout(const std::vector<raster::RectF> &window_rects,
+                        raster::RectF workarea, const LayoutConfig &cfg) {
+  auto cells = compute_overview_layout(window_rects.size(), workarea, cfg);
+  for (std::size_t i = 0; i < cells.size(); ++i) {
+    const auto &src = window_rects[i];
+    if (src.width <= 0.0f || src.height <= 0.0f) {
+      continue; // unknown size: keep the cell
+    }
+    const auto &cell = cells[i];
+    const float s = std::min({cell.width / src.width, cell.height / src.height, 1.0f});
+    const float w = src.width * s;
+    const float h = src.height * s;
+    cells[i] = raster::RectF{cell.x + (cell.width - w) * 0.5f,
+                             cell.y + (cell.height - h) * 0.5f, w, h};
+  }
+  return cells;
+}
+
 } // namespace giraffa::wm

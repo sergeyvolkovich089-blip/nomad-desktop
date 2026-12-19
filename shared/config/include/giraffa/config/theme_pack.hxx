@@ -18,14 +18,17 @@ render_template(std::string_view tmpl,
 /// with automatic HTML/CSS template inheritance from `<themes_dir>/base/`.
 struct ThemePack {
   ThemeTokens tokens;
+  /// Shared Mode 2 application UI-kit stylesheet (`kit.css`), inherited from
+  /// `themes/base/kit.css` unless overridden by the theme directory.
+  std::string kit_css;
+  /// Optional legacy HTML/CSS templates (no longer required for native chrome/shell).
   std::string window_html_template;
   std::string window_css_template;
   std::string session_html_template;
   std::string session_css_template;
 
   [[nodiscard]] bool valid() const noexcept {
-    return !tokens.shell_bg.empty() && !window_html_template.empty() &&
-           !window_css_template.empty();
+    return !tokens.shell_bg.empty();
   }
 
   /// Builds base token variable map for `render_template(...)`.

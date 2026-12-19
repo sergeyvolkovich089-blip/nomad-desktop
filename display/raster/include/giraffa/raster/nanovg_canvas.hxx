@@ -41,6 +41,10 @@ public:
   void fill_radial_gradient(RectF rect, Radii radius,
                             const RadialGradient &gradient) override;
   void draw_borders(RectF rect, const Borders &borders) override;
+  void draw_gradient_border(RectF rect, Radii radius, float width,
+                            const LinearGradient &gradient) override;
+  void fill_inverted_corner(RectF corner_box, Corner corner,
+                            Color color) override;
   void draw_box_shadow(const BoxShadow &shadow) override;
   void draw_text(const TextDrawParams &params) override;
   void draw_image(ImageId image_id, RectF dst_rect, Radii clip_radius = {},

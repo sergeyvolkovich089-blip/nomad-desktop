@@ -6,12 +6,14 @@
 #include <giraffa/raster/surface_content.hxx>
 #include <giraffa/raster/window_theme.hxx>
 #include <giraffa/vfs/launch_memory.hxx>
+#include <giraffa/vfs/thumbnail_backend.hxx>
 #include <giraffa/vfs/trash_policy.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
 #include <giraffa/wm/window_manager.hxx>
 #include <giraffa/wm/workspace.hxx>
 
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
@@ -20,6 +22,14 @@
 using namespace giraffa;
 
 namespace {
+
+void check_thumb(bool ok, const char *expr, int line) {
+  if (!ok) {
+    std::cerr << "[FAIL] line " << line << ": " << expr << '\n';
+    std::exit(1);
+  }
+}
+#define CHECK_THUMB(expr) check_thumb((expr), #expr, __LINE__)
 
 std::vector<std::uint8_t> to_bytes(std::string_view s) {
   return std::vector<std::uint8_t>(s.begin(), s.end());
@@ -35,11 +45,13 @@ int main() {
       std::string(GIRAFFA_PROJECT_ROOT) + "/config/session.conf";
   assert(config::SessionConfig::load_file(cfg_path, cfg));
   assert(cfg.theme == "material-dark");
+  assert(cfg.panel_top_height == 40);
   assert(cfg.window_header_height == 30);
-  assert(cfg.panel_right_collapsed_width == 32);
+  assert(cfg.panel_right_collapsed_width == 36);
   assert(cfg.panel_inner_corner_radius == 24);
-  assert(cfg.boards.size() >= 2);
-  assert(cfg.boards[0].locked == true); // System board is locked
+  assert(cfg.panel_widgets.empty());
+  assert(cfg.boards.size() >= 3);
+  assert(!cfg.boards[0].locked); // Workspaces are user-editable by default
 
   // Round-trip serialize -> parse
   const std::string serialized = cfg.to_document().serialize();
@@ -58,19 +70,39 @@ int main() {
   config::ThemePack pack;
   assert(config::ThemePack::load(themes_dir, "material-dark", pack));
   assert(pack.valid());
+  assert(!pack.kit_css.empty());
   const auto wt =
       raster::WindowTheme::from_theme_pack(pack, cfg.window_header_height);
   assert(wt.titlebar_height == 30);
   assert(wt.tokens.colors_for_app("giraffa-filer").primary_bg == "#EAD39C");
   assert(wt.tokens.btn_maximize_bg == "#7DC399");
-  std::cout << "   [PASS] SessionConfig + 4 ThemePacks + 30px WindowTheme\n";
+  assert(!wt.tokens.role_palette.empty());
+  assert(!wt.tokens.colors_for_app("com.example.thirdparty").primary_bg.empty());
 
-  // 2) Test predefined immutable OS boards protection in WorkspaceManager
-  std::cout << "2) Testing immutable OS boards (SystemLocked) protection...\n";
+  // Light theme must produce distinct surface vs elevated steps and include UI kit
+  config::ThemePack light_pack;
+  assert(config::ThemePack::load(themes_dir, "material-light", light_pack));
+  assert(light_pack.valid());
+  const auto lwt =
+      raster::WindowTheme::from_theme_pack(light_pack, cfg.window_header_height);
+  const std::string light_css = lwt.app_tokens_css_for("giraffa-filer");
+  assert(light_css.find("--giraffa-on-win-primary:") != std::string::npos);
+  assert(light_css.find("--giraffa-win-accent-text:") != std::string::npos);
+  assert(light_css.find("--giraffa-surface-hover:") != std::string::npos);
+  assert(light_css.find(".g-btn") != std::string::npos);
+  assert(light_css.find("--giraffa-surface: #FFFFFF;") == std::string::npos);
+  std::cout << "   [PASS] SessionConfig + ThemePacks + UI kit + 30px WindowTheme\n";
+
+  // 2) Test locked-board protection and user workspace add/remove in WorkspaceManager
+  std::cout << "2) Testing locked board protection & workspace add/remove...\n";
   wm::WorkspaceManager wsm;
-  wsm.configure_boards(cfg.boards);
+  std::vector<config::BoardConfig> locked_test_boards = cfg.boards;
+  locked_test_boards.insert(
+      locked_test_boards.begin(),
+      config::BoardConfig{"sys", "System", true, "#7DC399", {}});
+  wsm.configure_boards(locked_test_boards);
   assert(wsm.is_locked(0));
-  assert(!wsm.remove_board(0)); // Locked OS board MUST refuse deletion!
+  assert(!wsm.remove_board(0)); // Locked board MUST refuse deletion!
   const std::size_t before_cnt = wsm.count();
   const auto extra_id = wsm.add_board("temp", "Temp Lab");
   assert(wsm.count() == before_cnt + 1);
@@ -136,6 +168,13 @@ int main() {
   auto top = lms2.sorted_by_frequency();
   assert(top.size() == 2);
   assert(top[0].app_id == "giraffa-filer" && top[0].launch_count == 2);
+  // Recency survives the round trip and keeps counting after load.
+  auto recent = lms2.recent_app_ids(5);
+  assert(recent.size() == 2 && recent[0] == "giraffa-notes" &&
+         recent[1] == "giraffa-filer");
+  lms2.record_launch("giraffa-filer");
+  recent = lms2.recent_app_ids(1);
+  assert(recent.size() == 1 && recent[0] == "giraffa-filer");
 
   vfs::ProjectSnapshot snap;
   snap.project_name = "GiraffaOS";
@@ -292,6 +331,94 @@ int main() {
   }
   assert(got_close);
   std::cout << "   [PASS] Scroll+scrollbar, RMB tab-close, Maximize, Drag-morph & MMB close\n";
+
+  // 6. Isolated IThumbnailBackend (stub) + per-window color override flow
+  std::cout << "6) Testing isolated IThumbnailBackend & window color-flow tokens...\n";
+  {
+    auto mem = vfs::create_in_memory_vfs();
+    assert(mem->mkdir_p("/home/docs"));
+    assert(mem->mkdir_p("/home/docs/sub"));
+    assert(mem->write_bytes("/home/docs/cover.png", to_bytes("png")));
+    assert(mem->write_bytes("/home/docs/main.cxx", to_bytes("int main(){}")));
+    assert(mem->write_bytes("/home/docs/notes.md", to_bytes("# Notes")));
+    assert(mem->write_bytes("/home/docs/demo.giraffa-project", to_bytes("{}")));
+    assert(mem->write_bytes("/home/docs/.hidden", to_bytes("secret")));
+    assert(mem->write_bytes("/home/docs/old.txt.trashed", to_bytes("trash")));
+
+    auto thumb = vfs::create_stub_thumbnail_backend();
+    assert(thumb->backend_name() == "stub");
+
+    vfs::DirEntry img_ent{"cover.png", "/home/docs/cover.png",
+                          vfs::EntryKind::File, 3, "image/png"};
+    const auto img_res = thumb->request_thumbnail(*mem, img_ent);
+    assert(img_res.kind == vfs::ThumbnailKind::ImageUri);
+    assert(img_res.uri == "file:///home/docs/cover.png");
+
+    vfs::DirEntry proj_ent{"demo.giraffa-project",
+                           "/home/docs/demo.giraffa-project",
+                           vfs::EntryKind::File, 2, "giraffa/project.snapshot"};
+    const auto proj_res = thumb->request_thumbnail(*mem, proj_ent);
+    assert(proj_res.kind == vfs::ThumbnailKind::Badge);
+    assert(proj_res.badge == "PROJ");
+
+    // Folder preview skips hidden & .trashed items and caps at max_items=4
+    const auto fp = thumb->preview_folder(*mem, "/home/docs", 4, 36);
+    assert(fp.total_items == 5); // 4 files + 1 subdir
+    assert(fp.items.size() == 4);
+    assert(fp.items[0].kind == vfs::EntryKind::File);
+
+    // Pictures come first, in a stable per-folder pseudo-random order.
+    CHECK_THUMB(mem->mkdir_p("/home/pics"));
+    for (const char *n : {"a.txt", "b.png", "c.jpg", "d.webp", "e.png", "f.md"}) {
+      const std::string path = std::string("/home/pics/") + n;
+      const std::string body = "x";
+      CHECK_THUMB(mem->write_bytes(path, std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(body.data()), body.size())));
+    }
+    CHECK_THUMB(mem->mkdir_p("/home/pics/sub"));
+    const auto pics1 = thumb->preview_folder(*mem, "/home/pics", 6, 36);
+    const auto pics2 = thumb->preview_folder(*mem, "/home/pics", 6, 36);
+    CHECK_THUMB(pics1.total_items == 7 && pics1.items.size() == 6);
+    for (std::size_t i = 0; i < 4; ++i) { // the 4 pictures lead
+      CHECK_THUMB(pics1.items[i].thumbnail.kind == vfs::ThumbnailKind::ImageUri);
+      CHECK_THUMB(pics1.items[i].name == pics2.items[i].name); // stable
+    }
+    CHECK_THUMB(pics1.items[4].name == "a.txt" && pics1.items[5].name == "f.md");
+    // Different folders shuffle differently (same names, other path).
+    CHECK_THUMB(mem->mkdir_p("/home/pics2"));
+    for (const char *n : {"b.png", "c.jpg", "d.webp", "e.png"}) {
+      const std::string body = "x";
+      CHECK_THUMB(mem->write_bytes(std::string("/home/pics2/") + n,
+          std::span<const std::uint8_t>(
+              reinterpret_cast<const std::uint8_t *>(body.data()), body.size())));
+    }
+    const auto other = thumb->preview_folder(*mem, "/home/pics2", 4, 36);
+    bool differs = false;
+    for (std::size_t i = 0; i < 4; ++i) {
+      differs = differs || other.items[i].name != pics1.items[i].name;
+    }
+    CHECK_THUMB(differs);
+
+    // Per-window color override generates distinct --giraffa-win-secondary / --giraffa-win-tint
+    config::AppHeaderColors custom_col;
+    custom_col.primary_bg = "#F2B8B5";
+    custom_col.primary_fg = "#3B1211";
+    custom_col.slash_bg = "#D69B98";
+    custom_col.secondary_bg = "#B84A62";
+    custom_col.secondary_fg = "#FFF8F8";
+
+    const std::string css_default =
+        scene.window_theme().app_tokens_css_for("giraffa-filer", nullptr);
+    const std::string css_override =
+        scene.window_theme().app_tokens_css_for("giraffa-filer", &custom_col);
+    assert(css_default.find("--giraffa-surface-elevated:") != std::string::npos);
+    assert(css_default.find("--giraffa-border-strong:") != std::string::npos);
+    assert(css_override.find("--giraffa-win-secondary: #B84A62;") !=
+           std::string::npos);
+    assert(css_override != css_default);
+    assert(scene.set_window_color_override(42, custom_col));
+  }
+  std::cout << "   [PASS] Isolated IThumbnailBackend & window color-flow tokens\n";
 
   std::cout << "All config, theme pack, locked board, VFS, trash & snapshot tests passed.\n";
   return 0;

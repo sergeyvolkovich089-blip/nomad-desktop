@@ -2,6 +2,7 @@
 
 #include <giraffa/i18n/translator.hxx>
 #include <giraffa/input/events.hxx>
+#include <giraffa/objects/action_registry.hxx>
 #include <giraffa/objects/presentations.hxx>
 #include <giraffa/protocol/common_generated.h>
 #include <giraffa/raster/canvas.hxx>
@@ -42,6 +43,8 @@ struct WindowCreateParams {
   SurfaceId parent_id = 0;
   std::string title;
   std::string app_id;
+  /// Optional per-window color override; flows smoothly from chrome into app tokens.
+  std::optional<config::AppHeaderColors> color_override;
   RectF geometry{0.0f, 0.0f, 800.0f, 600.0f};
   float scale_factor = 1.0f;
   bool want_raw_input = false;
@@ -59,11 +62,18 @@ struct Window {
 
   std::string title;
   std::string app_id;
+  /// Optional per-window color override; flows smoothly from chrome into app tokens.
+  std::optional<config::AppHeaderColors> color_override;
   RectF geometry{0.0f, 0.0f, 800.0f, 600.0f};
   float scale_factor = 1.0f;
   bool focused = true;
   bool maximized = false;
-  /// When false (e.g. morphed into a live widget on the ┐-panel), skipped during render & hit_test.
+  bool minimized = false;
+  /// True while the window is docked as a live responsive widget in the ┐-panel.
+  bool morphed_widget = false;
+  /// True while the window is an inactive tab inside a tabbed window group.
+  bool grouped_hidden = false;
+  /// When false (e.g. morphed into a collapsed 32px rail pill), skipped during render & hit_test.
   bool visible = true;
   /// When false (e.g. window belongs to an inactive workspace), hit_test skips it
   /// while animations may still render it during workspace slide transitions.
@@ -78,6 +88,7 @@ struct Window {
   std::unique_ptr<WindowChrome> chrome;
   ChromeLayout chrome_layout;
   std::vector<objects::LiveWidget> titlebar_widgets;
+  std::vector<WindowTabInfo> tabs;
 
   [[nodiscard]] RectF content_rect_local() const noexcept {
     if (chrome && !chrome_layout.client_viewport.empty()) {
@@ -178,6 +189,9 @@ enum class WindowChromeAction : std::uint8_t {
   ToggleMaximize = 1,
   CloseTab = 2,
   MorphToWidget = 3,
+  Minimize = 4,
+  SelectTab = 5,
+  DetachTab = 6,
 };
 
 struct SceneWindowAction {
@@ -185,11 +199,18 @@ struct SceneWindowAction {
   WindowChromeAction action = WindowChromeAction::Close;
 };
 
+struct SceneActionInvoked {
+  std::uint64_t owner_client_id = 0;
+  std::string action_id;
+  objects::LivePresentation object;
+  SurfaceId source_surface_id = 0;
+};
+
 using SceneEvent =
     std::variant<SceneUiEvent, SceneTitlebarWidgetActivated,
                  ScenePresentationPicked, ScenePresentationDrop,
                  SceneRawInputEvent, SceneWindowConfigured, SceneFocusChanged,
-                 SceneWindowAction>;
+                 SceneWindowAction, SceneActionInvoked>;
 
 /// Protocol-agnostic Compositor Scene, Window Manager, and Input Grab Router.
 /// Consumes normalized `giraffa::input::InputEvent`s from any OS input HAL.
@@ -215,6 +236,35 @@ public:
   [[nodiscard]] const objects::TypeRegistry &types() const noexcept {
     return m_Types;
   }
+
+  /// Pluggable Genera-style semantic verb registry.
+  [[nodiscard]] objects::IActionRegistry &actions() noexcept { return *m_Actions; }
+  [[nodiscard]] const objects::IActionRegistry &actions() const noexcept {
+    return *m_Actions;
+  }
+  void set_action_registry(std::unique_ptr<objects::IActionRegistry> registry);
+
+  /// Genera-style mouse-documentation line ("Who-Line") for the hovered live object.
+  [[nodiscard]] const std::string &who_line() const noexcept { return m_WhoLine; }
+
+  /// Native compositor RMB context menu for a Live Presentation.
+  struct ContextMenuState {
+    bool open = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    SurfaceId source_surface_id = 0;
+    objects::LivePresentation object;
+    std::vector<objects::ResolvedObjectAction> items;
+    int hovered_index = -1;
+  };
+  [[nodiscard]] const ContextMenuState &context_menu() const noexcept {
+    return m_ContextMenu;
+  }
+  void close_context_menu() noexcept {
+    m_ContextMenu.open = false;
+    m_ContextMenu.hovered_index = -1;
+  }
+  void paint_context_menu(ICanvas2D &canvas, RectF bounds = {}) const;
 
   // ---- System theme & locale ----
   void set_window_theme(WindowTheme theme);
@@ -247,11 +297,15 @@ public:
   bool set_window_title(SurfaceId id, std::string title);
   bool set_window_decoration(SurfaceId id, protocol::DecorationMode mode);
   bool set_window_maximized(SurfaceId id, bool maximized);
+  bool set_window_minimized(SurfaceId id, bool minimized);
   bool set_window_focused(SurfaceId id);
   bool raise_window(SurfaceId id);
   bool set_window_locale(SurfaceId id, const i18n::LocaleId &locale);
+  bool set_window_color_override(SurfaceId id,
+                                 std::optional<config::AppHeaderColors> colors);
   bool set_window_titlebar_widgets(SurfaceId id,
                                    std::vector<objects::LiveWidget> widgets);
+  bool set_window_tabs(SurfaceId id, std::vector<WindowTabInfo> tabs);
 
   // ---- Genera Live Presentations & Context Sensitivity ----
   void set_input_expectation(InputExpectation expectation);
@@ -295,6 +349,12 @@ public:
   [[nodiscard]] std::optional<SurfaceId> moving_window() const noexcept {
     if (const auto *mg = std::get_if<WindowMoveGrab>(&m_Grab)) {
       return mg->window_id;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<SurfaceId> resizing_window() const noexcept {
+    if (const auto *rg = std::get_if<WindowResizeGrab>(&m_Grab)) {
+      return rg->window_id;
     }
     return std::nullopt;
   }
@@ -364,6 +424,9 @@ private:
   FontEngine m_Fonts;
   ResourceStore m_SharedResources;
   objects::TypeRegistry m_Types;
+  std::unique_ptr<objects::IActionRegistry> m_Actions;
+  ContextMenuState m_ContextMenu;
+  std::string m_WhoLine;
   WindowTheme m_Theme;
   i18n::LocaleId m_SystemLocale;
 
@@ -379,6 +442,12 @@ private:
   input::CursorShape m_EffectiveCursor = input::CursorShape::Default;
 
   ImageId m_NextPixelImageId = 0x10000000ULL;
+
+  // Double-click detection on window titlebars (toggle maximize)
+  SurfaceId m_LastTitlebarClickWin = 0;
+  std::uint64_t m_LastTitlebarClickNs = 0;
+  float m_LastTitlebarClickX = 0.0f;
+  float m_LastTitlebarClickY = 0.0f;
 };
 
 } // namespace giraffa::raster

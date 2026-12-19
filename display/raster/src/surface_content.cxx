@@ -143,6 +143,15 @@ void DocumentSurfaceContent::set_theme_css(std::string_view css) {
   m_Document.set_theme_css(std::string(css));
 }
 
+void DocumentSurfaceContent::set_presentation_mode(
+    protocol::SurfacePresentationMode mode) {
+  m_Document.set_presentation_mode(mode);
+}
+
+void DocumentSurfaceContent::set_focused(bool focused) {
+  m_Document.set_focused(focused);
+}
+
 void DocumentSurfaceContent::update_presentation_state(
     std::string_view object_uri, bool stale, std::string_view new_label) {
   m_Document.update_presentation_state(object_uri, stale, new_label);
@@ -153,6 +162,85 @@ DocumentSurfaceContent::presentation_snapshot() {
   return m_Document.ensure_presentation_snapshot();
 }
 
+namespace {
+
+/// Thin forwarding canvas that applies window bottom-corner `Radii` to
+/// full-viewport / edge-touching fills in Mode 2 documents so client
+/// backgrounds never poke out past rounded window corners under scissor clip.
+class ViewportCornerCanvas final : public ICanvas2D {
+public:
+  ViewportCornerCanvas(ICanvas2D &dst, float vp_w, float vp_h, Radii rad)
+      : m_Dst(dst), m_W(vp_w), m_H(vp_h), m_Rad(rad) {}
+
+  void save() override { m_Dst.save(); }
+  void restore() override { m_Dst.restore(); }
+  void clip_rect(RectF rect, Radii radius = {}) override {
+    m_Dst.clip_rect(rect, radius);
+  }
+  void concat_transform(Transform2D matrix) override {
+    m_Dst.concat_transform(matrix);
+  }
+  void multiply_opacity(float alpha) override { m_Dst.multiply_opacity(alpha); }
+
+  void fill_rect(RectF rect, Radii radius, Color color) override {
+    if (rect.y + rect.height >= m_H - 2.0f) {
+      if (rect.x <= 2.0f) {
+        radius.bottom_left = std::max(radius.bottom_left, m_Rad.bottom_left);
+      }
+      if (rect.x + rect.width >= m_W - 2.0f) {
+        radius.bottom_right = std::max(radius.bottom_right, m_Rad.bottom_right);
+      }
+    }
+    m_Dst.fill_rect(rect, radius, color);
+  }
+
+  void fill_linear_gradient(RectF rect, Radii radius,
+                            const LinearGradient &gradient) override {
+    m_Dst.fill_linear_gradient(rect, radius, gradient);
+  }
+  void fill_radial_gradient(RectF rect, Radii radius,
+                            const RadialGradient &gradient) override {
+    m_Dst.fill_radial_gradient(rect, radius, gradient);
+  }
+  void draw_borders(RectF rect, const Borders &borders) override {
+    m_Dst.draw_borders(rect, borders);
+  }
+  void draw_box_shadow(const BoxShadow &shadow) override {
+    m_Dst.draw_box_shadow(shadow);
+  }
+  void draw_text(const TextDrawParams &params) override {
+    m_Dst.draw_text(params);
+  }
+  void draw_image(ImageId image_id, RectF dst_rect, Radii clip_radius = {},
+                  float opacity = 1.0f) override {
+    m_Dst.draw_image(image_id, dst_rect, clip_radius, opacity);
+  }
+  void upload_image(ImageId image_id, const ImageBitmap &bitmap) override {
+    m_Dst.upload_image(image_id, bitmap);
+  }
+  void release_image(ImageId image_id) override {
+    m_Dst.release_image(image_id);
+  }
+  void draw_scrollbar(RectF track_rect, RectF thumb_rect, Color track_color,
+                      Color thumb_color, bool thin = false) override {
+    m_Dst.draw_scrollbar(track_rect, thumb_rect, track_color, thumb_color, thin);
+  }
+  void draw_checkbox_mark(RectF rect, Color color) override {
+    m_Dst.draw_checkbox_mark(rect, color);
+  }
+  void draw_combobox_chevron(RectF rect, Color color) override {
+    m_Dst.draw_combobox_chevron(rect, color);
+  }
+
+private:
+  ICanvas2D &m_Dst;
+  float m_W = 0.0f;
+  float m_H = 0.0f;
+  Radii m_Rad;
+};
+
+} // namespace
+
 void DocumentSurfaceContent::paint(ICanvas2D &canvas, RectF dst_rect,
                                    Radii clip_radius) {
   if (!m_Document.has_document() || dst_rect.empty()) {
@@ -162,7 +250,13 @@ void DocumentSurfaceContent::paint(ICanvas2D &canvas, RectF dst_rect,
   canvas.clip_rect(dst_rect, clip_radius);
   canvas.concat_transform(
       Transform2D{1.0f, 0.0f, 0.0f, 1.0f, dst_rect.x, dst_rect.y});
-  m_Document.paint(canvas);
+  if (clip_radius.bottom_left > 0.0f || clip_radius.bottom_right > 0.0f) {
+    ViewportCornerCanvas wrapped(canvas, dst_rect.width, dst_rect.height,
+                                 clip_radius);
+    m_Document.paint(wrapped);
+  } else {
+    m_Document.paint(canvas);
+  }
   canvas.restore();
 }
 

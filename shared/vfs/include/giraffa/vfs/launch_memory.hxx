@@ -16,6 +16,9 @@ namespace giraffa::vfs {
 struct AppLaunchMemory {
   std::string app_id;
   std::uint64_t launch_count = 0;
+  /// Order of last use across all apps (higher = more recent); 0 = never.
+  /// A sequence rather than a clock, so it needs no OS time source.
+  std::uint64_t last_used = 0;
   std::string last_context; // e.g. last directory or open file URI
   std::vector<std::string> open_tabs;
   std::int32_t last_x = 120;
@@ -36,6 +39,8 @@ public:
   [[nodiscard]] std::optional<AppLaunchMemory>
   find(std::string_view app_id) const;
   [[nodiscard]] std::vector<AppLaunchMemory> sorted_by_frequency() const;
+  /// App ids by last use, most recent first; at most `limit` entries.
+  [[nodiscard]] std::vector<std::string> recent_app_ids(std::size_t limit) const;
 
   [[nodiscard]] config::ConfigDocument to_document() const;
   void load_from_document(const config::ConfigDocument &doc);
@@ -45,6 +50,7 @@ public:
 
 private:
   std::unordered_map<std::string, AppLaunchMemory> m_Records;
+  std::uint64_t m_LastUsedSeq = 0;
 };
 
 /// Presentation state of a window inside a saved `.giraffa-project` snapshot.

@@ -90,6 +90,10 @@ public:
   [[nodiscard]] std::span<const std::uint8_t>
   font_bytes(FontId id) const noexcept;
 
+  /// Returns the 1-based registered face ID backing `id` (matching backend
+  /// `register_font` order), or `0` when no face is registered.
+  [[nodiscard]] FontId face_id(FontId id) const noexcept;
+
   [[nodiscard]] std::string default_family() const { return m_DefaultFamily; }
   void set_default_family(std::string family) {
     m_DefaultFamily = std::move(family);

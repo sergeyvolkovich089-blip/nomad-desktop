@@ -26,12 +26,14 @@ std::string to_lower_ascii(std::string_view s) {
 }
 
 std::string trim_family_token(std::string_view tok) {
-  while (!tok.empty() && (std::isspace(static_cast<unsigned char>(tok.front())) ||
-                          tok.front() == '"' || tok.front() == '\'')) {
+  while (!tok.empty() &&
+         (std::isspace(static_cast<unsigned char>(tok.front())) ||
+          tok.front() == '"' || tok.front() == '\'')) {
     tok.remove_prefix(1);
   }
-  while (!tok.empty() && (std::isspace(static_cast<unsigned char>(tok.back())) ||
-                          tok.back() == '"' || tok.back() == '\'')) {
+  while (!tok.empty() &&
+         (std::isspace(static_cast<unsigned char>(tok.back())) ||
+          tok.back() == '"' || tok.back() == '\'')) {
     tok.remove_suffix(1);
   }
   return to_lower_ascii(tok);
@@ -297,9 +299,10 @@ FontId FontEngine::resolve_font(const FontSpec &spec,
       const int scaled =
           static_cast<int>(std::lround(inst.spec.size_px * kHbScale));
       hb_font_set_scale(inst.hb_font, scaled, scaled);
-      hb_font_set_ppem(inst.hb_font,
-                       static_cast<unsigned int>(std::lround(inst.spec.size_px)),
-                       static_cast<unsigned int>(std::lround(inst.spec.size_px)));
+      hb_font_set_ppem(
+          inst.hb_font,
+          static_cast<unsigned int>(std::lround(inst.spec.size_px)),
+          static_cast<unsigned int>(std::lround(inst.spec.size_px)));
     }
   }
 
@@ -395,6 +398,14 @@ std::span<const std::uint8_t> FontEngine::font_bytes(FontId id) const noexcept {
   }
   const auto &bytes = m_Faces[it->second.face_index].bytes;
   return {bytes.data(), bytes.size()};
+}
+
+FontId FontEngine::face_id(FontId id) const noexcept {
+  auto it = m_Instances.find(id);
+  if (it == m_Instances.end() || it->second.face_index == kNoFace) {
+    return 0;
+  }
+  return static_cast<FontId>(it->second.face_index + 1);
 }
 
 } // namespace giraffa::raster

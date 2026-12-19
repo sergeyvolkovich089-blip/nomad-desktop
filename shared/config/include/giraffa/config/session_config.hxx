@@ -17,6 +17,7 @@ struct BoardConfig {
   std::string name;
   bool locked = false;
   std::string accent_color;
+  std::string wallpaper; // Optional per-workspace wallpaper path override
   std::vector<std::string> services; // OS service ids when locked == true
 };
 
@@ -40,15 +41,24 @@ struct ThemeTokens {
   std::string muted_fg;
   std::string border;
   std::string accent;
+  std::string btn_minimize_bg;
+  std::string btn_minimize_fg;
   std::string btn_maximize_bg;
   std::string btn_maximize_fg;
   std::string btn_close_bg;
   std::string btn_close_fg;
   std::uint32_t inner_corner_radius = 24;
   std::uint32_t default_header_height = 30;
+  std::uint32_t window_radius = 12;
+  /// Optional data-driven chrome style tokens (`[style]` section in theme.conf).
+  std::string buttons_style = "flat"; // flat | aqua
+  bool glossy_chrome = false;
 
   AppHeaderColors default_app_colors;
   std::unordered_map<std::string, AppHeaderColors> app_colors;
+  /// Ordered fallback accent palette (`[role.<name>]`) assigned deterministically
+  /// to apps that do not declare an explicit `[app.<id>]` override.
+  std::vector<AppHeaderColors> role_palette;
 
   [[nodiscard]] const AppHeaderColors &
   colors_for_app(std::string_view app_id) const noexcept;
@@ -71,22 +81,50 @@ struct SessionConfig {
   // [session]
   std::string theme;
   std::string locale;
+  std::string wallpaper;               // Default wallpaper path (empty = solid canvas)
+  std::string wallpaper_fit = "cover"; // cover | contain | stretch
   bool live_desktop_memory = true;
   std::vector<BoardConfig> boards;
 
+  // [wallpaper] Where the desktop-wide wallpaper comes from (Settings app).
+  //   manual   - set by hand: drop on the desktop, "Set as Wallpaper", panel button
+  //   file     - one image file (`file`)
+  //   carousel - images from `carousel_dir` and/or `carousel_files`, changed
+  //              every `interval_min` minutes, optionally shuffled
+  //   url      - an image downloaded from `url` (http/https), cached, and
+  //              re-downloaded every `url_refresh_hours` (0 = once)
+  // Per-workspace wallpapers set by hand still win on their workspace.
+  std::string wallpaper_mode = "manual";
+  std::string wallpaper_file;
+  std::string wallpaper_carousel_dir;
+  std::vector<std::string> wallpaper_carousel_files;
+  std::uint32_t wallpaper_interval_min = 15;
+  bool wallpaper_shuffle = false;
+  std::string wallpaper_url;
+  std::uint32_t wallpaper_url_refresh_hours = 0;
+
   // [panel] — Monolithic mirrored-L (┐) panel
-  std::uint32_t panel_top_height = 34;
+  std::uint32_t panel_top_height = 40;
   std::uint32_t panel_right_width = 236;
-  std::uint32_t panel_right_collapsed_width = 32;
+  std::uint32_t panel_right_collapsed_width = 36;
   std::uint32_t panel_inner_corner_radius = 24;
   bool panel_right_collapsed = false;
   bool merge_maximized_header = true;
+  std::string merged_header_align = "left"; // left | center
   bool auto_collapse_widgets_on_max = true;
   std::vector<std::string> panel_widgets;
 
   // [window.chrome]
   std::uint32_t window_header_height = 30;
   bool focus_accent_active_only = true;
+  std::string window_buttons_position = "left"; // left | right
+  std::string window_grouping_policy = "none";   // all | same_app | none
+
+  // [keyboard] XKB names for apps that bring their own keymap handling
+  // (Wayland apps). Empty = libxkbcommon defaults / XKB_DEFAULT_* env.
+  std::string keyboard_layout;  // e.g. "us,ua"
+  std::string keyboard_variant;
+  std::string keyboard_options; // e.g. "grp:alt_shift_toggle"
 
   // [fs.trash]
   std::string trash_policy; // suffix | xattr | vault
@@ -99,6 +137,12 @@ struct SessionConfig {
   [[nodiscard]] static bool load_file(std::string_view path,
                                       SessionConfig &out);
   bool save(std::string_view path) const;
+  /// Loads `path`, then layers `overrides_path` (written by the Settings app)
+  /// over it when that file exists, taking only the keys the Settings app
+  /// offers (config::shell_settings_pages). The base file is never rewritten.
+  [[nodiscard]] static bool load_layered(std::string_view path,
+                                         std::string_view overrides_path,
+                                         SessionConfig &out);
 };
 
 } // namespace giraffa::config
