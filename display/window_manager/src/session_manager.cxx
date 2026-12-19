@@ -2055,9 +2055,13 @@ SessionManager::compute_search_results() const {
     };
     std::stable_sort(all.begin(), all.end(),
                      [&](const auto &a, const auto &b) { return rank(a) < rank(b); });
-    if (all.size() > 4 * raster::kLauncherColumns) {
-      all.resize(4 * raster::kLauncherColumns); // the rest: type, or All Apps
+    constexpr std::size_t kMaxTiles = 4 * raster::kLauncherColumns;
+    if (all.size() >= kMaxTiles) {
+      all.resize(kMaxTiles - 1);
     }
+    // The way to everything else: widgets, pinning, the programs cut off above.
+    all.push_back(raster::ShellSearchResult{"cmd:apps", "All Apps", "", "CMD", "",
+                                            false, false, false});
     return all;
   }
 
@@ -2227,6 +2231,23 @@ SessionManager::execute_search_result(const raster::ShellSearchResult &res,
 
 bool SessionManager::handle_global_input(
     const input::InputEvent &ev, std::vector<SessionAction> &out_actions) {
+  // A release goes where its press went. Otherwise the app that saw Ctrl go
+  // down before Ctrl+K opened the launcher would never see it come up.
+  const auto *key = std::get_if<input::KeyInputEvent>(&ev);
+  if (key != nullptr && key->action == input::KeyAction::Released) {
+    return std::erase(m_ConsumedKeys, key->key) > 0;
+  }
+  const bool consumed = handle_shell_input(ev, out_actions);
+  if (key != nullptr && consumed &&
+      std::find(m_ConsumedKeys.begin(), m_ConsumedKeys.end(), key->key) ==
+          m_ConsumedKeys.end()) {
+    m_ConsumedKeys.push_back(key->key);
+  }
+  return consumed;
+}
+
+bool SessionManager::handle_shell_input(
+    const input::InputEvent &ev, std::vector<SessionAction> &out_actions) {
   if (is_renaming_workspace()) {
     if (handle_rename_input(ev, out_actions)) {
       return true;
@@ -2261,9 +2282,6 @@ bool SessionManager::handle_global_input(
   }
 
   if (const auto *ki = std::get_if<input::KeyInputEvent>(&ev)) {
-    if (ki->action == input::KeyAction::Released) {
-      return true;
-    }
     if (ki->key == input::KeyCode::Escape) {
       close_search();
       return true;

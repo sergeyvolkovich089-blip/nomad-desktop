@@ -1481,6 +1481,8 @@ struct ShellSurfaceContent::Painter {
       if (const ImageId ic = load_app_icon(res.app_id, static_cast<std::uint32_t>(isz));
           ic != 0) {
         c.draw_image(ic, ir, Radii{3, 3, 3, 3}, 1.0f);
+      } else if (res.id == "cmd:apps") {
+        icon_apps_grid(ir.x + (isz - 11.0f) * 0.5f, ir.y + isz * 0.5f, st.fg);
       } else if (grid || !res.app_id.empty()) {
         icon_named(ir, "", res.title, st.fg, false);
       }
@@ -1721,7 +1723,8 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   p.rail(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height});
   m_Tooltip = std::move(p.active_tooltip); // painted above the windows
   update_peek(m.rail_collapsed);
-  if (m.rail_collapsed && m_Tooltip && m_Tooltip->first.y >= m.top_height) {
+  if (m.rail_collapsed && m_Tooltip && m_Tooltip->first.y >= m.top_height &&
+      m_Tooltip->first.x >= m_W - m.rail_width) {
     m_Tooltip.reset(); // the panel answers with names instead (peek_panel)
   }
 

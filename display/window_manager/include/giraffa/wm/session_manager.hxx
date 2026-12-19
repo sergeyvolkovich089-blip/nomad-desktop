@@ -557,6 +557,9 @@ private:
     std::vector<raster::SurfaceId> members;
     raster::SurfaceId active = 0;
   };
+  bool handle_shell_input(const input::InputEvent &ev,
+                          std::vector<SessionAction> &out_actions);
+  std::vector<input::KeyCode> m_ConsumedKeys; // held, and their press was ours
   std::vector<TabGroupInfo> m_TabGroups; // mirrors the WM (TabGroupChanged)
   [[nodiscard]] const TabGroupInfo *tab_group_of(raster::SurfaceId id) const noexcept;
   void forget_tab(raster::SurfaceId id);

@@ -601,9 +601,25 @@ void test_tab_groups_and_launcher_grid() {
     return sm.handle_global_input(
         input::KeyInputEvent{k, 0, 0, input::KeyAction::Pressed, mods, 0}, out);
   };
+  auto release = [&](input::KeyCode k) {
+    return sm.handle_global_input(
+        input::KeyInputEvent{k, 0, 0, input::KeyAction::Released, 0, 0}, out);
+  };
+  // Nothing is open: every key belongs to the focused app.
+  CHECK_W(!sm.handle_global_input(input::TextInputEvent{"a", 0}, out));
+  for (const auto k : {input::KeyCode::Enter, input::KeyCode::Down,
+                       input::KeyCode::Escape, input::KeyCode::K}) {
+    CHECK_W(!key(k) && !release(k));
+  }
+  CHECK_W(!key(input::KeyCode::Digit1, input::ModSuper));
+
+  // The app saw Enter go down before the launcher opened: it sees it come up.
+  CHECK_W(!key(input::KeyCode::Enter));
   CHECK_W(key(input::KeyCode::K, input::ModControl));
+  CHECK_W(release(input::KeyCode::K) && !release(input::KeyCode::Enter));
   m = sm.build_shell_model();
-  CHECK_W(m->search_open && m->search_results.size() == 7);
+  CHECK_W(m->search_open && m->search_results.size() == 8);
+  CHECK_W(m->search_results.back().id == "cmd:apps");
   CHECK_W(m->search_results[0].app_id == "app4");
   (void)key(input::KeyCode::Down);
   CHECK_W(sm.build_shell_model()->search_selected == raster::kLauncherColumns);
@@ -611,6 +627,15 @@ void test_tab_groups_and_launcher_grid() {
   CHECK_W(sm.build_shell_model()->search_selected == raster::kLauncherColumns);
   (void)key(input::KeyCode::Enter);
   CHECK_W(out.size() == 1 && !sm.build_shell_model()->search_open);
+  CHECK_W(release(input::KeyCode::Enter)); // pressed in the launcher
+
+  (void)sm.handle_shell_click("btn-apps-menu");
+  const auto all_apps = sm.handle_shell_click("search-hit-7");
+  CHECK_W(all_apps.size() == 1 && !sm.build_shell_model()->search_open);
+  const auto *launch = std::get_if<wm::SessionActionLaunchApp>(&all_apps[0]);
+  CHECK_W(launch != nullptr && launch->app_id == "giraffa-filer" &&
+          std::find(launch->extra_args.begin(), launch->extra_args.end(), "--apps") !=
+              launch->extra_args.end());
 }
 
 void test_overlay_input_goes_past_windows() {
