@@ -802,6 +802,12 @@ void test_popups_decorations_cursors() {
 
 } // namespace
 
+// The test client exits without destroying its wl_proxy objects; only those
+// are excused, leaks of the frontend itself still fail the sanitizer run.
+extern "C" const char *__lsan_default_suppressions() {
+  return "leak:libwayland-client\n";
+}
+
 int main() {
   test_first_window();
   test_scene_sync();

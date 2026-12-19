@@ -1465,7 +1465,8 @@ void test_widget_slots_placement() {
   CHECK_W(r1->x + r1->width <= wa.x + wa.width - 228.0f); // left of the built-in column
   CHECK_W(sm.is_widget_placed("giraffa-widget-clock", wm::WidgetSlot::Desktop));
   CHECK_W(!sm.is_widget_placed("giraffa-widget-clock", wm::WidgetSlot::Rail));
-  for (const auto &rc : sm.build_shell_model()->rail) {
+  const auto rail_model = sm.build_shell_model();
+  for (const auto &rc : rail_model->rail) {
     CHECK_W(rc.kind != raster::RailCardKind::Morphed); // not docked in the panel
   }
   // Asking again does not launch a second copy.

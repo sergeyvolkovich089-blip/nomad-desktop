@@ -197,6 +197,9 @@ public:
   ~Frontend() override {
     if (m_Display != nullptr) {
       wl_display_destroy_clients(m_Display);
+      // The event loop does not free the sources that are still in it.
+      if (m_WakeSource != nullptr) wl_event_source_remove(m_WakeSource);
+      if (m_FrameTimer != nullptr) wl_event_source_remove(m_FrameTimer);
       wl_display_destroy(m_Display);
     }
     if (m_WakeFd >= 0) {
@@ -213,10 +216,9 @@ public:
     m_Loop = wl_display_get_event_loop(m_Display);
     m_WakeFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (m_WakeFd < 0) return false;
-    if (wl_event_loop_add_fd(m_Loop, m_WakeFd, WL_EVENT_READABLE, &Frontend::on_wake,
-                             this) == nullptr) {
-      return false;
-    }
+    m_WakeSource = wl_event_loop_add_fd(m_Loop, m_WakeFd, WL_EVENT_READABLE,
+                                        &Frontend::on_wake, this);
+    if (m_WakeSource == nullptr) return false;
     m_FrameTimer = wl_event_loop_add_timer(m_Loop, &Frontend::on_frame_timer, this);
     if (m_FrameTimer == nullptr) return false;
     wl_event_source_timer_update(m_FrameTimer, kFrameIntervalMs);
@@ -1468,6 +1470,7 @@ private:
   wl_display *m_Display = nullptr;
   wl_event_loop *m_Loop = nullptr;
   wl_event_source *m_FrameTimer = nullptr;
+  wl_event_source *m_WakeSource = nullptr;
   int m_WakeFd = -1;
 
   std::uint64_t m_NextSurfaceSeq = 0;

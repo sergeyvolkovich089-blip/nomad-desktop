@@ -1164,9 +1164,14 @@ void DocumentSurface::apply_translations() {
 
   walk_elements_recursive(
       m_Document->root(), [&](const litehtml::element::ptr &el) {
-        if (const char *key = el->get_attr("data-i18n");
-            key != nullptr && key[0] != '\0') {
-          const char *ctx = el->get_attr("data-i18n-ctx", "");
+        // set_attr() moves the element's attributes: what get_attr() returned
+        // before is dangling afterwards, so everything is copied first.
+        auto attr_of = [&el](const char *name) {
+          const char *v = el->get_attr(name);
+          return std::string(v != nullptr ? v : "");
+        };
+        if (const std::string key = attr_of("data-i18n"); !key.empty()) {
+          const std::string ctx = attr_of("data-i18n-ctx");
           const char *orig = el->get_attr("data-i18n-orig");
           std::string fallback;
           if (orig != nullptr) {
@@ -1176,12 +1181,12 @@ void DocumentSurface::apply_translations() {
             el->set_attr("data-i18n-orig", fallback.c_str());
           }
           const std::string translated =
-              m_Translator.translate(key, fallback, ctx ? ctx : "");
+              m_Translator.translate(key, fallback, ctx);
           text_updates.emplace_back(el, translated);
         }
 
-        if (const char *title_key = el->get_attr("data-i18n-title");
-            title_key != nullptr && title_key[0] != '\0') {
+        if (const std::string title_key = attr_of("data-i18n-title");
+            !title_key.empty()) {
           const char *orig_t = el->get_attr("data-i18n-title-orig");
           std::string fallback = orig_t ? orig_t : el->get_attr("title", "");
           if (orig_t == nullptr) {
@@ -1191,8 +1196,8 @@ void DocumentSurface::apply_translations() {
           el->set_attr("title", tr.c_str());
         }
 
-        if (const char *attr_spec = el->get_attr("data-i18n-attr");
-            attr_spec != nullptr && attr_spec[0] != '\0') {
+        if (const std::string attr_spec = attr_of("data-i18n-attr");
+            !attr_spec.empty()) {
           // Format: "title:tooltip.save;placeholder:search.hint"
           std::string_view sv(attr_spec);
           std::size_t pos = 0;

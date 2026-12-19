@@ -213,6 +213,9 @@ if(TARGET nanovg::vk)
     target_compile_definitions(nanovg_vk_atlas_test PRIVATE
         GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf")
     add_test(NAME nanovg_vk_atlas_test COMMAND nanovg_vk_atlas_test)
+    # The GPU driver and D-Bus leak on their own; memory errors still fail.
+    set_tests_properties(nanovg_vk_atlas_test PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
 endif()
 
 giraffa_add_module(wallpaper_source_test EXECUTABLE
