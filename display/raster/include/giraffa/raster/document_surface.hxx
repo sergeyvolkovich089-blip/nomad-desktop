@@ -64,7 +64,10 @@ public:
     return m_Translator;
   }
 
-  /// Sets optional shared system theme CSS tokens prepended to document CSS.
+  /// Sets the system theme CSS: a leading `:root` block with the tokens, then
+  /// the shared rules. The tokens apply at once to a loaded document too, and
+  /// are defaults: the document's own `:root` wins. The rules go before the
+  /// document's CSS at the next load.
   void set_theme_css(std::string css);
 
   /// Automatically reflects compositor presentation mode (`giraffa-mode-*`)

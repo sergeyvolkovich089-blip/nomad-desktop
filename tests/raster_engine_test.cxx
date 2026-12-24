@@ -865,6 +865,71 @@ void test_glass_themes() {
   std::cout << "   [PASS]\n";
 }
 
+void test_live_theme_switch() {
+  std::cout << "   A theme switch recolours a document that is already open...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+
+  const auto tokens = [](const char *bg, const char *fg, const char *accent) {
+    return std::string(":root {\n  --giraffa-bg: ") + bg + ";\n  --giraffa-fg: " + fg +
+           ";\n  --giraffa-accent: " + accent +
+           ";\n}\n.kit { background: var(--giraffa-accent); }\n";
+  };
+  const auto same = [](raster::Color a, raster::Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+  };
+  const auto fills = [&](raster::DocumentSurface &doc, raster::Color want) {
+    int n = 0;
+    raster::DisplayList dl;
+    doc.ensure_display_list().replay(dl);
+    for (const auto &cmd : dl.commands()) {
+      if (const auto *f = std::get_if<raster::CmdFillRect>(&cmd)) n += same(f->color, want);
+    }
+    return n;
+  };
+
+  const raster::Color light{0xEE, 0xF1, 0xF5, 255}, dark{0x10, 0x20, 0x30, 255};
+  const raster::Color blue{0x11, 0x22, 0xEE, 255}, mint{0x7F, 0xE0, 0xD2, 255};
+  const raster::Color own{0xAB, 0x12, 0x34, 255}, slot{0x10, 0x20, 0x30, 255};
+
+  raster::DocumentSurface doc(fonts);
+  doc.set_viewport(300, 200, 1.0f);
+  doc.set_theme_css(tokens("#EEF1F5", "#000000", "#1122EE"));
+  CHECK(doc.load_document(
+      "<div id='page'><div class='kit' id='a'>kit</div><div id='b'>app</div>"
+      "<div data-slot='s'></div></div>",
+      ":root { --mine: var(--giraffa-bg); --giraffa-fg: #AB1234; }"
+      "#page { background: var(--mine); height: 150px; }"
+      "#b { background: var(--giraffa-fg); }"));
+  CHECK(fills(doc, light) == 1 && fills(doc, blue) == 1 && fills(doc, own) == 1);
+
+  // Back and forth, so nothing of an earlier theme is left behind.
+  for (int i = 0; i < 3; ++i) {
+    doc.set_theme_css(tokens("#102030", "#FFFFFF", "#7FE0D2"));
+    CHECK(fills(doc, dark) == 1 && fills(doc, mint) == 1);
+    CHECK(fills(doc, light) == 0 && fills(doc, blue) == 0);
+    CHECK(fills(doc, own) == 1); // the app's own :root stays stronger
+    doc.set_theme_css(tokens("#EEF1F5", "#000000", "#1122EE"));
+    CHECK(fills(doc, light) == 1 && fills(doc, blue) == 1 && fills(doc, dark) == 0);
+  }
+
+  // What is added after the switch, and a whole reload, use the new theme.
+  doc.set_theme_css(tokens("#102030", "#FFFFFF", "#7FE0D2"));
+  CHECK(doc.set_slot_html("s", "<p style='background: var(--giraffa-bg)'>new</p>"));
+  CHECK(fills(doc, slot) == 2);
+  CHECK(doc.load_document("<p style='background: var(--giraffa-bg)'>again</p>"));
+  CHECK(fills(doc, dark) == 1);
+
+  // A document loaded before it got any theme.
+  raster::DocumentSurface late(fonts);
+  late.set_viewport(300, 200, 1.0f);
+  CHECK(late.load_document("<p style='background: var(--giraffa-bg, #EEF1F5)'>x</p>"));
+  CHECK(fills(late, light) == 1);
+  late.set_theme_css(tokens("#102030", "#FFFFFF", "#7FE0D2"));
+  CHECK(fills(late, dark) == 1 && fills(late, light) == 0);
+}
+
 void test_raster_regressions() {
   std::cout << "6) Regressions: per-document ImageId isolation, single BufferRelease, pick-on-click...\n";
   raster::FontEngine fonts;
@@ -1000,6 +1065,7 @@ int main() {
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
   test_glass_themes();
+  test_live_theme_switch();
   test_raster_regressions();
   std::cout << "All rasterizer tests passed.\n";
   return 0;

@@ -182,8 +182,7 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
           << "  --giraffa-space-4: 16px;\n"
           << "  --giraffa-font-sans: Roboto, sans-serif;\n"
           << "  --giraffa-font-mono: monospace, Roboto, sans-serif;\n"
-          << "}\n"
-          << "/* GIRAFFA_KIT_BEGIN */\n";
+          << "}\n";
   if (!kit_css.empty()) {
     app_tok << kit_css << "\n";
   } else {

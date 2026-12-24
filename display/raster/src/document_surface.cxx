@@ -365,6 +365,26 @@ void walk_elements_recursive(
   }
 }
 
+/// Theme CSS is one leading `:root { --giraffa-*: ...; }` block and the rules
+/// after it. Returns the declarations of the block and the rest.
+std::pair<std::string_view, std::string_view>
+split_theme_css(std::string_view css) {
+  constexpr std::string_view kRoot = ":root";
+  const auto start = css.find_first_not_of(" \t\r\n");
+  if (start == std::string_view::npos || !css.substr(start).starts_with(kRoot)) {
+    return {{}, css};
+  }
+  const auto open = css.find_first_not_of(" \t\r\n", start + kRoot.size());
+  if (open == std::string_view::npos || css[open] != '{') {
+    return {{}, css};
+  }
+  const auto close = css.find('}', open);
+  if (close == std::string_view::npos) {
+    return {{}, css};
+  }
+  return {css.substr(open + 1, close - open - 1), css.substr(close + 1)};
+}
+
 } // namespace
 
 // ============================================================================
@@ -374,6 +394,23 @@ void walk_elements_recursive(
 class DocumentSurface::Container final : public litehtml::document_container {
 public:
   explicit Container(DocumentSurface &owner) noexcept : m_Owner(owner) {}
+
+  /// Theme tokens (`--giraffa-*`) are defaults for var(): whatever the document
+  /// itself declares on `:root` stays stronger, before and after a theme switch.
+  void set_theme_tokens(std::string_view declarations) {
+    m_ThemeTokens = litehtml::style{};
+    m_ThemeTokens.add(std::string(declarations), "", this);
+  }
+
+  bool theme_token(litehtml::string_id name,
+                   litehtml::css_token_vector &result) const {
+    const auto *value = m_ThemeTokens.find_property(name);
+    if (value == nullptr || !value->is<litehtml::css_token_vector>()) {
+      return false;
+    }
+    result = value->get<litehtml::css_token_vector>();
+    return true;
+  }
 
   litehtml::uint_ptr create_font(const litehtml::font_description &descr,
                                  const litehtml::document * /*doc*/,
@@ -1006,9 +1043,12 @@ public:
   }
 
   litehtml::element::ptr
-  create_element(const char * /*tag_name*/,
+  create_element(const char *tag_name,
                  const litehtml::string_map & /*attributes*/,
-                 const std::shared_ptr<litehtml::document> & /*doc*/) override {
+                 const std::shared_ptr<litehtml::document> &doc) override {
+    if (std::string_view(tag_name) == "html") {
+      return std::make_shared<RootElement>(doc, *this);
+    }
     return nullptr;
   }
 
@@ -1034,6 +1074,23 @@ public:
   }
 
 private:
+  /// `<html>`: var() climbs up to it, and past it asks for the theme tokens.
+  class RootElement final : public litehtml::html_tag {
+  public:
+    RootElement(const std::shared_ptr<litehtml::document> &doc,
+                const Container &container)
+        : litehtml::html_tag(doc), m_Container(container) {}
+
+    bool get_custom_property(litehtml::string_id name,
+                             litehtml::css_token_vector &result) const override {
+      return litehtml::html_tag::get_custom_property(name, result) ||
+             m_Container.theme_token(name, result);
+    }
+
+  private:
+    const Container &m_Container; // owned by the surface, like the document
+  };
+
   std::vector<bool> m_OpacityLayerStack;
   static constexpr litehtml::uint_ptr kSharedBit =
       litehtml::uint_ptr{1} << (sizeof(litehtml::uint_ptr) * 8 - 1);
@@ -1062,6 +1119,7 @@ private:
   }
 
   DocumentSurface &m_Owner;
+  litehtml::style m_ThemeTokens;
   mutable std::string m_DefaultFontNameCache;
 };
 
@@ -1114,21 +1172,17 @@ void DocumentSurface::set_locale(const i18n::LocaleId &locale) {
 }
 
 void DocumentSurface::set_theme_css(std::string css) {
+  if (css == m_ThemeCss) {
+    return;
+  }
   m_ThemeCss = std::move(css);
-  if (m_Document && m_Document->root() && !m_ThemeCss.empty()) {
-    // Only append the `:root` token block on live theme switches so shared
-    // kit rules do not override app-specific rules already loaded after them.
-    std::string_view live_css = m_ThemeCss;
-    constexpr std::string_view kKitMarker = "/* GIRAFFA_KIT_BEGIN */";
-    if (const auto pos = live_css.find(kKitMarker);
-        pos != std::string_view::npos) {
-      live_css = live_css.substr(0, pos);
-    }
-    if (!live_css.empty()) {
-      const std::string live_str(live_css);
-      m_Document->add_stylesheet(live_str.c_str(), nullptr, nullptr);
-      m_Document->root()->compute_styles(true);
-    }
+  const auto [tokens, rules] = split_theme_css(m_ThemeCss);
+  m_Container->set_theme_tokens(tokens);
+  if (m_Document) {
+    // The rules (the shared kit) read the tokens and are the same in every
+    // theme, so a document already on screen only needs its var() resolved anew.
+    m_Document->lang_changed(); // litehtml's "restyle everything"
+    m_Document->invalidate_layout_cache();
   }
   m_LayoutDirty = true;
   mark_dirty();
@@ -1308,7 +1362,7 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
   m_BaseUri = std::string(base_uri);
   m_UserCss = std::string(css);
 
-  std::string combined_css = m_ThemeCss;
+  std::string combined_css(split_theme_css(m_ThemeCss).second);
   if (!m_UserCss.empty()) {
     if (!combined_css.empty()) {
       combined_css.push_back('\n');

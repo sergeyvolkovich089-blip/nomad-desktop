@@ -530,6 +530,45 @@ int main() {
     CHECK(nested_mid[1] >= 190 && nested_mid[0] <= 10);
   }
 
+  // 7) A blur or a layer inside save()/clip/transform restarts the NanoVG frame;
+  //    restore() after it must still bring back every outer level.
+  for (const bool layer : {false, true}) {
+    DisplayList dl;
+    PostProcessParams pp;
+    pp.dither = 0.0f;
+    dl.set_post_process(pp);
+    dl.fill_rect(RectF{0, 0, 256, 256}, {}, Color{20, 20, 20, 255});
+    dl.save();
+    dl.clip_rect(RectF{0, 0, 256, 192}); // outer level
+    dl.save();
+    dl.concat_transform(Transform2D{1, 0, 0, 1, 100, 0});
+    dl.clip_rect(RectF{0, 0, 60, 256}); // screen x 100..160
+    dl.multiply_opacity(0.5f);
+    if (layer) {
+      dl.push_layer(RectF{0, 0, 40, 40}, 0.5f);
+      dl.fill_rect(RectF{0, 0, 40, 40}, {}, Color{0, 0, 255, 255});
+      dl.pop_layer();
+    } else {
+      BackdropBlur blur;
+      blur.rect = RectF{4, 4, 40, 40};
+      blur.blur_radius = 12.0f;
+      blur.tint = Color{0, 0, 255, 200};
+      dl.draw_backdrop_blur(blur);
+    }
+    dl.restore();
+    dl.fill_rect(RectF{0, 128, 80, 128}, {}, Color{255, 0, 0, 255});
+    dl.restore();
+    dl.fill_rect(RectF{200, 200, 50, 50}, {}, Color{0, 255, 0, 255});
+
+    CHECK(h.render_and_readback(dl, rgba));
+    const auto beside = OffscreenHarness::px(rgba, 40, 160);  // not clipped, moved or faded
+    const auto below = OffscreenHarness::px(rgba, 40, 220);   // the outer clip still holds
+    const auto outside = OffscreenHarness::px(rgba, 225, 225); // and is gone in the end
+    CHECK(beside[0] >= 250 && beside[1] <= 5);
+    CHECK(below[0] <= 30);
+    CHECK(outside[1] >= 250 && outside[0] <= 5);
+  }
+
   if (g_failures != 0) {
     return 1;
   }

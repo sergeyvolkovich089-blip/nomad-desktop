@@ -65,21 +65,28 @@ void NanoVGCanvas::reapply_state() noexcept {
   if (m_Ctx == nullptr) {
     return;
   }
-  const CanvasState &st = m_StateStack.back();
-  nvgResetTransform(m_Ctx);
-  nvgResetScissor(m_Ctx);
-  for (const auto &op : st.clips) {
+  // nvgBeginFrame() dropped every saved state, so lay all levels out again:
+  // with only the top one, a later restore() would find nothing to return to
+  // and keep the clip, transform and opacity of the level it leaves.
+  for (std::size_t level = 0; level < m_StateStack.size(); ++level) {
+    const CanvasState &st = m_StateStack[level];
+    if (level > 0) {
+      nvgSave(m_Ctx);
+    }
+    nvgResetScissor(m_Ctx);
+    for (const auto &op : st.clips) {
+      nvgResetTransform(m_Ctx);
+      nvgTransform(m_Ctx, op.transform.xx, op.transform.yx, op.transform.xy,
+                   op.transform.yy, op.transform.x0, op.transform.y0);
+      nvgIntersectScissor(m_Ctx, op.rect.x, op.rect.y,
+                          std::max(0.0f, op.rect.width),
+                          std::max(0.0f, op.rect.height));
+    }
     nvgResetTransform(m_Ctx);
-    nvgTransform(m_Ctx, op.transform.xx, op.transform.yx, op.transform.xy,
-                 op.transform.yy, op.transform.x0, op.transform.y0);
-    nvgIntersectScissor(m_Ctx, op.rect.x, op.rect.y,
-                        std::max(0.0f, op.rect.width),
-                        std::max(0.0f, op.rect.height));
+    nvgTransform(m_Ctx, st.transform.xx, st.transform.yx, st.transform.xy,
+                 st.transform.yy, st.transform.x0, st.transform.y0);
+    nvgGlobalAlpha(m_Ctx, st.opacity);
   }
-  nvgResetTransform(m_Ctx);
-  nvgTransform(m_Ctx, st.transform.xx, st.transform.yx, st.transform.xy,
-               st.transform.yy, st.transform.x0, st.transform.y0);
-  nvgGlobalAlpha(m_Ctx, st.opacity);
   sync_rounded_clips();
 }
 
