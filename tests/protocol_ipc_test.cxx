@@ -5,10 +5,13 @@
 
 #if defined(GIRAFFA_HAS_POSIX_IPC)
 #include <giraffa/ipc/posix_transport.hxx>
+#include <sys/socket.h>
+#include <sys/un.h>
 #endif
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -330,6 +333,67 @@ void run_hybrid_roundtrip(
   std::cout << "  [PASS] " << label << "\n";
 }
 
+#if defined(GIRAFFA_HAS_POSIX_IPC)
+// A packet may arrive in pieces, and a big one does not fit into the socket at
+// once: a busy peer must not cost the client its connection.
+void test_client_waits_for_the_rest_of_a_packet() {
+  const std::string path =
+      "/tmp/giraffa_ipc_slow_" + std::to_string(::getpid()) + ".sock";
+  ::unlink(path.c_str());
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+  const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(listener >= 0);
+  CHECK(::bind(listener, reinterpret_cast<struct sockaddr *>(&addr),
+               sizeof(addr)) == 0);
+  CHECK(::listen(listener, 1) == 0);
+
+  auto client = ipc::posix::connect_unix_socket(path);
+  CHECK(client != nullptr);
+  const int peer = ::accept(listener, nullptr, nullptr);
+  CHECK(peer >= 0);
+
+  const std::size_t big = 2 * 1024 * 1024;
+  std::thread slow_peer([peer, big]() {
+    const auto pause = std::chrono::milliseconds(60);
+    const std::uint32_t header[2] = {4, 0}; // payload size, handles
+    const auto *bytes = reinterpret_cast<const char *>(header);
+    CHECK(::send(peer, bytes, 3, MSG_NOSIGNAL) == 3);
+    std::this_thread::sleep_for(pause);
+    CHECK(::send(peer, bytes + 3, 5, MSG_NOSIGNAL) == 5);
+    std::this_thread::sleep_for(pause);
+    CHECK(::send(peer, "ab", 2, MSG_NOSIGNAL) == 2);
+    std::this_thread::sleep_for(pause);
+    CHECK(::send(peer, "cd", 2, MSG_NOSIGNAL) == 2);
+
+    std::this_thread::sleep_for(pause);
+    std::vector<char> sink(64 * 1024);
+    std::size_t got = 0;
+    while (got < sizeof(header) + big) {
+      const ssize_t n = ::recv(peer, sink.data(), sink.size(), 0);
+      CHECK(n > 0);
+      got += static_cast<std::size_t>(n);
+    }
+  });
+
+  ipc::Packet in;
+  CHECK(client->recv(in, 2000) == ipc::TransportStatus::Ok);
+  CHECK(in.payload.size() == 4 && in.payload[0] == 'a' && in.payload[3] == 'd');
+
+  ipc::Packet out;
+  out.payload.assign(big, 0x5A);
+  CHECK(client->send(std::move(out)) == ipc::TransportStatus::Ok);
+  CHECK(client->is_open());
+
+  slow_peer.join();
+  ::close(peer);
+  ::close(listener);
+  ::unlink(path.c_str());
+  std::cout << "  [PASS] slow peer\n";
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -364,6 +428,7 @@ int main() {
                          "POSIX AF_UNIX + memfd HAL");
     server->close();
   }
+  test_client_waits_for_the_rest_of_a_packet();
 #endif
 
   std::cout << "All protocol & IPC tests passed.\n";

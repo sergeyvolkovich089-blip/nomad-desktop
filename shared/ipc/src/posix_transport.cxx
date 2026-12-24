@@ -470,10 +470,15 @@ connect_unix_socket(std::string_view socket_path) {
     return nullptr;
   }
 
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  // Blocking on purpose, like the accepted end: a packet is read and written in
+  // several calls, and a non-blocking socket would report "try again" in the
+  // middle of one, which costs the client its connection. The timeouts bound
+  // connect() and every later call.
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     return nullptr;
   }
+  set_channel_timeouts(fd);
 
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
