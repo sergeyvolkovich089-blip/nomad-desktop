@@ -3,6 +3,7 @@
 #include <giraffa/raster/shell_surface.hxx>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <iterator>
 #include <utility>
@@ -55,7 +56,9 @@ WindowManager::WindowManager(raster::CompositorScene &scene,
                              std::uint32_t workspace_count)
     : m_Scene(scene), m_Workarea(workarea), m_WorkareaShown(workarea),
       m_Workspaces(workspace_count),
-      m_GroupingPolicy(create_no_grouping_policy()) {}
+      m_GroupingPolicy(create_no_grouping_policy()) {
+  m_Scene.set_window_area(workarea);
+}
 
 void WindowManager::set_workarea(raster::RectF workarea) {
   if (m_Workarea.empty()) {
@@ -65,6 +68,7 @@ void WindowManager::set_workarea(raster::RectF workarea) {
     m_Animating = true;
   }
   m_Workarea = workarea;
+  m_Scene.set_window_area(workarea);
   if (auto *ws = m_Workspaces.active()) {
     relayout_workspace(ws->id);
   }
@@ -556,16 +560,28 @@ bool WindowManager::switch_workspace(WorkspaceId ws_id) {
   return true;
 }
 
-bool WindowManager::cycle_workspace(bool forward) {
-  const std::size_t n = m_Workspaces.count();
-  if (n <= 1) {
-    return false;
+std::vector<WorkspaceId> WindowManager::shown_workspaces() const {
+  std::vector<WorkspaceId> shown;
+  for (std::size_t i = 0; i < m_Workspaces.count(); ++i) {
+    const auto id = static_cast<WorkspaceId>(i);
+    const bool hidden = i < 32 && (m_HiddenSpaces >> i & 1U) != 0;
+    if (!hidden || id == m_Workspaces.active_id()) shown.push_back(id);
   }
-  const WorkspaceId cur = m_Workspaces.active_id();
-  const WorkspaceId next = forward
-                               ? static_cast<WorkspaceId>((cur + 1) % n)
-                               : static_cast<WorkspaceId>((cur + n - 1) % n);
-  if (!switch_workspace(next)) {
+  return shown;
+}
+
+WorkspaceId WindowManager::next_workspace(bool forward) const {
+  const auto shown = shown_workspaces();
+  const auto cur = static_cast<std::size_t>(
+      std::find(shown.begin(), shown.end(), m_Workspaces.active_id()) - shown.begin());
+  const std::size_t n = shown.size();
+  return cur >= n ? m_Workspaces.active_id()
+                  : shown[(cur + (forward ? 1 : n - 1)) % n];
+}
+
+bool WindowManager::cycle_workspace(bool forward) {
+  const WorkspaceId next = next_workspace(forward);
+  if (next == m_Workspaces.active_id() || !switch_workspace(next)) {
     return false;
   }
   m_PendingShellHooks.push_back(
@@ -1004,13 +1020,8 @@ bool WindowManager::handle_wm_shortcut(
   }
   if (super && shift && (key.key == input::KeyCode::Left ||
                          key.key == input::KeyCode::Right)) {
-    const std::size_t n = m_Workspaces.count();
-    if (has_focused_toplevel && n > 1) {
-      const WorkspaceId cur = m_Workspaces.active_id();
-      const WorkspaceId target =
-          (key.key == input::KeyCode::Right)
-              ? static_cast<WorkspaceId>((cur + 1) % n)
-              : static_cast<WorkspaceId>((cur + n - 1) % n);
+    const WorkspaceId target = next_workspace(key.key == input::KeyCode::Right);
+    if (has_focused_toplevel && target != m_Workspaces.active_id()) {
       if (move_window_to_workspace(focused, target)) {
         if (switch_workspace(target)) {
           m_PendingShellHooks.push_back(
@@ -1121,9 +1132,14 @@ bool WindowManager::handle_wm_shortcut(
   }
   if (super && key.key >= input::KeyCode::Digit1 &&
       key.key <= input::KeyCode::Digit9) {
-    const WorkspaceId ws_id = static_cast<WorkspaceId>(
+    const auto nth = static_cast<std::size_t>(
         static_cast<std::uint16_t>(key.key) -
         static_cast<std::uint16_t>(input::KeyCode::Digit1));
+    const auto shown = shown_workspaces();
+    if (nth >= shown.size()) {
+      return true;
+    }
+    const WorkspaceId ws_id = shown[nth];
     if (shift) { // take the focused window along to that workspace
       const auto focused = m_Scene.focused_window();
       const auto *w = m_Scene.find_window(focused);
@@ -1661,8 +1677,35 @@ WindowManager::process_input(const input::InputEvent &event) {
         }
       },
       event);
+  // A row of the column let go over the desktop: that window stands on its own.
+  std::optional<raster::SurfaceId> row;
+  if (const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
+      pb != nullptr && pb->action == input::ButtonAction::Released &&
+      beside_column() && m_Scene.active_drag().has_value() &&
+      inside(m_Workarea, pb->x, pb->y)) {
+    const auto &object = m_Scene.active_drag()->object;
+    constexpr std::string_view kSurface = "widget-surface://";
+    if (object.object_type == "giraffa/window" &&
+        object.object_uri.starts_with(kSurface)) {
+      raster::SurfaceId id = 0;
+      const char *const end = object.object_uri.data() + object.object_uri.size();
+      const auto parsed =
+          std::from_chars(object.object_uri.data() + kSurface.size(), end, id);
+      if (parsed.ec == std::errc{} && parsed.ptr == end) row = id;
+    }
+  }
+
   const auto prev_moving = m_Scene.moving_window();
   auto scene_events = m_Scene.process_input(event);
+  if (row && !m_Scene.is_dragging() &&
+      std::none_of(scene_events.begin(), scene_events.end(), [](const auto &ev) {
+        return std::holds_alternative<raster::ScenePresentationDrop>(ev);
+      })) {
+    ShellHookEvent hook{ShellHookKind::RowPulledOut, *row};
+    hook.x = m_LastPointerX;
+    hook.y = m_LastPointerY;
+    m_PendingShellHooks.push_back(std::move(hook));
+  }
   const auto cur_moving = m_Scene.moving_window();
 
   // ---- Interactive Window Move Lift & Magnetic Edge Snap ----
@@ -2998,7 +3041,8 @@ bool WindowManager::activate_tab(raster::SurfaceId id) {
   return true;
 }
 
-bool WindowManager::detach_tab(raster::SurfaceId id) {
+bool WindowManager::detach_tab(raster::SurfaceId id,
+                               std::optional<std::pair<float, float>> at) {
   TabGroup *grp = find_tab_group(id);
   if (grp == nullptr || grp->members.size() <= 1) {
     return false;
@@ -3018,6 +3062,10 @@ bool WindowManager::detach_tab(raster::SurfaceId id) {
 
   raster::RectF detached{base_rect.x + 32.0f, base_rect.y + 28.0f,
                          base_rect.width, base_rect.height};
+  if (at.has_value()) { // under the pointer, held by its title bar
+    detached.x = at->first - std::min(120.0f, detached.width * 0.5f);
+    detached.y = at->second - 14.0f;
+  }
   detached = clamp_to_workarea(detached, /*full_fit=*/true);
   w->grouped_hidden = false;
   w->minimized = false;

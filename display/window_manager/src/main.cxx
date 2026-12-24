@@ -767,6 +767,7 @@ int main(int argc, char **argv) {
 
   bool saved_rail_collapsed = session.rail_collapsed_choice();
   std::vector<std::string> saved_space_names = session.space_names();
+  std::uint32_t sent_hidden_spaces = 0;
   auto refresh_shell_locked = [&]() {
     if (session.rail_collapsed_choice() != saved_rail_collapsed ||
         session.space_names() != saved_space_names) {
@@ -779,6 +780,12 @@ int main(int argc, char **argv) {
       (void)host_vfs->write_bytes(
           panel_state_path.string(),
           std::vector<std::uint8_t>(text.begin(), text.end()));
+    }
+    if (const auto hidden = session.hidden_spaces(); hidden != sent_hidden_spaces) {
+      sent_hidden_spaces = hidden;
+      wm_thread.post_command([hidden](raster::RasterEngine &, wm::WindowManager &wm) {
+        wm.set_hidden_workspaces(hidden);
+      });
     }
     shell.publish(session.build_shell_model());
     // Every state change funnels through here: keep Apps windows current.

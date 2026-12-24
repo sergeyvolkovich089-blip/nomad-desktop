@@ -896,11 +896,192 @@ void test_dragging_rows_in_the_column() {
   CHECK_W(w.workspaces().workspace_of(4) == 1u && w.workspaces().workspace_of(3) == 0u);
   CHECK_W(sm.build_shell_model()->boards[1].window_count == 1);
 
+  // Icons only: one icon is the whole window, all its tabs move with it.
+  CHECK_W(drop(3, "rail-tab-1") == "1 +3 2");
+  apply(sm.handle_shell_click("btn-toggle-rail"));
+  CHECK_W(list() == "3 2");
+  CHECK_W(drop(3, "rail-gap-end") == "2 3" && w.is_window_grouped(3));
+  CHECK_W(drop(3, "rail-gap-3") == "2 3" && drop(3, "rail-gap-2") == "3 2");
+  CHECK_W(drop(3, "rail-tab-2") == "3");
+  CHECK_W(w.group_members_of(2) == (std::vector<raster::SurfaceId>{2, 1, 3}));
+  CHECK_W(engine.scene().focused_window() == 3u);
+  CHECK_W(drop(3, "board-drop-1") == "");
+  for (raster::SurfaceId id : {1, 2, 3}) CHECK_W(w.workspaces().workspace_of(id) == 1u);
+  CHECK_W(w.group_members_of(2).size() == 3);
+  apply(sm.handle_shell_click("board-ws2"));
+  apply(sm.handle_shell_click("btn-toggle-rail"));
+  CHECK_W(drop(2, "rail-gap-end") == "4 1 +3 2" && drop(4, "board-drop-0") == "1 +3 2");
+  CHECK_W(drop(3, "rail-gap-1") == "3 1 2");
+
   // What no longer exists changes nothing.
-  for (const char *t : {"rail-tab-77", "rail-tab-x", "board-drop-99", "board-drop-0", "x"}) {
+  for (const char *t : {"rail-tab-77", "rail-tab-x", "board-drop-99", "board-drop-1", "x"}) {
     CHECK_W(drop(1, t) == "3 1 2");
   }
   CHECK_W(drop(77, "rail-gap-3") == "3 1 2");
+}
+
+/// The column with real pointer and keyboard events, the way main wires it.
+void test_column_input() {
+  auto sm = make_test_session("column");
+  sm.set_viewport(1440, 900);
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  raster::RasterEngine engine;
+  CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
+                                            std::string(GIRAFFA_PROJECT_ROOT) +
+                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  w.workspaces().configure_boards(sm.config().boards);
+  auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
+  CHECK_W(engine.register_native_surface(9000, raster::RectF{0, 0, 1440, 900}, shell,
+                                         protocol::SurfaceRole::Desktop));
+  w.set_overlay_input(9000, [shell](float x, float y) {
+    return shell->overlay_captures(x, y);
+  });
+  auto sync = [&] {
+    w.set_hidden_workspaces(sm.hidden_spaces());
+    shell->set_viewport(1440, 900, 1.0f);
+    shell->set_model(sm.build_shell_model());
+    raster::DisplayList dl;
+    shell->paint(dl, raster::RectF{0, 0, 1440, 900});
+    shell->paint_topmost_overlay(dl);
+  };
+  auto apply = [&](const std::vector<wm::SessionAction> &acts) {
+    for (const auto &a : acts) (void)wm::apply_wm_action(a, engine, w, 9000);
+    for (int i = 0; i < 3; ++i) {
+      for (const auto &hk : w.drain_shell_hooks()) {
+        for (const auto &a : sm.handle_shell_hook(hk)) {
+          (void)wm::apply_wm_action(a, engine, w, 9000);
+        }
+      }
+    }
+    sync();
+  };
+  // Presses at one point, lets go at another; what the shell was told.
+  auto drag = [&](float x0, float y0, float x1, float y1,
+                  input::MouseButton button = input::MouseButton::Left) {
+    const auto b = static_cast<std::uint32_t>(button);
+    std::string told;
+    std::vector<input::InputEvent> events{
+        input::PointerMoveEvent{x0, y0},
+        input::PointerButtonEvent{b, input::ButtonAction::Pressed, x0, y0, 0, 0}};
+    if (x0 != x1 || y0 != y1) {
+      events.push_back(input::PointerMoveEvent{(x0 + x1) / 2, (y0 + y1) / 2});
+      events.push_back(input::PointerMoveEvent{x1, y1});
+    }
+    events.push_back(
+        input::PointerButtonEvent{b, input::ButtonAction::Released, x1, y1, 0, 0});
+    for (const auto &e : events) {
+      for (const auto &ev : w.process_input(e)) {
+        if (const auto *ui = std::get_if<raster::SceneUiEvent>(&ev);
+            ui != nullptr && ui->surface_id == 9000) {
+          told = ui->event.target_id;
+          apply(sm.handle_shell_click(told));
+        } else if (const auto *d = std::get_if<raster::ScenePresentationDrop>(&ev)) {
+          told = d->target_element_id;
+          constexpr std::size_t kPrefix = std::string_view("widget-surface://").size();
+          apply(sm.drop_window_row(told, std::stoull(d->object.object_uri.substr(kPrefix))));
+        }
+      }
+    }
+    apply({});
+    return told;
+  };
+  auto at = [&](std::string_view id) {
+    for (const auto &h : shell->hits()) {
+      if (h.id == id) return h.rect;
+    }
+    std::cerr << "no " << id << " in the panel\n";
+    std::exit(1);
+  };
+  auto key = [&](input::KeyCode k, std::uint32_t mods) {
+    for (const auto action : {input::KeyAction::Pressed, input::KeyAction::Released}) {
+      (void)w.process_input(
+          input::KeyInputEvent{.key = k, .action = action, .modifiers = mods});
+    }
+    apply({});
+    return sm.active_board_index();
+  };
+  auto open = [&](raster::SurfaceId id) {
+    raster::WindowCreateParams wp;
+    wp.id = id;
+    wp.title = wp.app_id = "w" + std::to_string(id);
+    wp.geometry = raster::RectF{600, 200, 500, 300};
+    (void)engine.scene().create_window(wp, nullptr);
+    w.manage_window(id);
+    apply(sm.on_window_created(id, wp.title, wp.app_id));
+  };
+  for (raster::SurfaceId id : {1, 2, 3}) open(id);
+
+  // A window pushed to the left lies under the column, which still gets every
+  // click and drop on it.
+  engine.scene().set_window_geometry(3, raster::RectF{-100, 60, 500, 600});
+  engine.scene().raise_window(3);
+  auto r1 = at("dock-win-1"), r2 = at("dock-win-2");
+  CHECK_W(drag(r1.x + 40, r1.y + 17, r1.x + 40, r1.y + 17) == "dock-win-1");
+  CHECK_W(engine.scene().focused_window() == 1u);
+  engine.scene().raise_window(3);
+  CHECK_W(drag(r1.x + 40, r1.y + 17, r2.x + 60, r2.y + 17) == "rail-tab-2");
+  CHECK_W(w.group_members_of(2) == (std::vector<raster::SurfaceId>{2, 1}));
+  CHECK_W(engine.scene().hit_test(300, 300)->id == 3u); // beside it: the window's
+
+  // A tab's row let go over the desktop or any window: a window right there.
+  const auto tab = at("dock-win-1");
+  CHECK_W(drag(tab.x + 40, tab.y + 17, 800, 400).empty());
+  CHECK_W(!w.is_window_grouped(1));
+  const auto g = engine.scene().find_window(1)->geometry;
+  CHECK_W(g.width == 500.0f && g.x < 800 && g.x + g.width > 800);
+  CHECK_W(g.y < 400 && g.y > 370);
+  const auto alone = at("dock-win-1"); // not a tab: nothing to pull out of
+  (void)drag(alone.x + 40, alone.y + 17, 1200, 700);
+  CHECK_W(engine.scene().find_window(1)->geometry.x == g.x);
+
+  // The keyboard walks over what the column shows, not over hidden spares.
+  using enum input::KeyCode;
+  CHECK_W(sm.config().boards.size() == 3 && sm.hidden_spaces() == 0b100u);
+  CHECK_W(key(Tab, input::ModSuper) == 1);
+  CHECK_W(key(Tab, input::ModSuper) == 0);
+  CHECK_W(key(Tab, input::ModSuper | input::ModShift) == 1);
+  CHECK_W(key(Digit3, input::ModSuper) == 1); // there is no third one
+  CHECK_W(key(Digit1, input::ModSuper) == 0);
+  apply({wm::SessionActionMoveWindow{3, 2}});
+  CHECK_W(sm.hidden_spaces() == 0b1000u); // the new spare; the second is offered
+  apply({wm::SessionActionMoveWindow{2, 1}});
+  apply({wm::SessionActionMoveWindow{1, 1}});
+  CHECK_W(key(Digit3, input::ModSuper) == 2); // used, used, used
+  apply({wm::SessionActionMoveWindow{3, 1}}); // now 1 and 3 are empty, 3 active
+  CHECK_W(sm.hidden_spaces() != 0u);
+  CHECK_W(key(Digit1, input::ModSuper) == 1); // the first one in the column
+
+  // Pinned things come first in the launcher; the right button unpins them.
+  std::vector<wm::SessionAppEntry> apps;
+  for (const char *id : {"alpha", "beta", "gamma"}) {
+    apps.push_back({id, id, "Test", false, {}, {}});
+  }
+  sm.set_installed_apps(apps);
+  while (!sm.launchers().empty()) (void)sm.unpin_launcher(0);
+  CHECK_W(sm.pin_launcher({"gamma", "gamma"}));
+  raster::ShellAppLauncher folder;
+  folder.app_id = "giraffa-filer";
+  folder.name = "Thesis";
+  folder.uri = "file:///tmp/thesis";
+  folder.is_dir = true;
+  CHECK_W(sm.pin_launcher(folder));
+  auto tiles = [&] {
+    std::string out;
+    for (const auto &res : sm.compute_search_results()) out += res.title + ' ';
+    return out;
+  };
+  CHECK_W(tiles() == "gamma Thesis alpha beta All Apps ");
+  apply(sm.handle_shell_click("btn-apps-menu"));
+  auto tile = at("search-hit-1");
+  (void)drag(tile.x + 9, tile.y + 9, tile.x + 9, tile.y + 9, input::MouseButton::Right);
+  sync();
+  const auto unpin = at("unpin-pin-1");
+  CHECK_W(drag(unpin.x + 5, unpin.y + 5, unpin.x + 5, unpin.y + 5) == "unpin-pin-1");
+  CHECK_W(tiles() == "gamma alpha beta All Apps " && sm.launchers().size() == 1);
+  CHECK_W(sm.pin_launcher(folder));
+  const auto acts = sm.handle_shell_click("search-hit-1");
+  CHECK_W(acts.size() == 1 && std::get<wm::SessionActionOpenUri>(acts[0]).is_dir);
 }
 
 void test_moving_windows_between_workspaces() {
@@ -1945,6 +2126,7 @@ int main() {
   test_overlay_input_goes_past_windows();
   test_column_panel();
   test_dragging_rows_in_the_column();
+  test_column_input();
   test_moving_windows_between_workspaces();
   test_layout_menu_on_maximize_button();
   test_attention_dot();

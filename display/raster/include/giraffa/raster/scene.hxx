@@ -288,6 +288,9 @@ public:
   [[nodiscard]] Window *find_window(SurfaceId id) noexcept;
   /// Topmost window under a screen point, nullptr if none.
   [[nodiscard]] Window *hit_test(float x, float y) noexcept;
+  /// Windows are drawn only inside this area and take the pointer only there:
+  /// a part that reaches under the panel is the panel's. Empty = everywhere.
+  void set_window_area(RectF area) noexcept { m_WindowArea = area; }
   [[nodiscard]] const Window *find_window(SurfaceId id) const noexcept;
   [[nodiscard]] const std::vector<SurfaceId> &z_order() const noexcept {
     return m_ZOrder;
@@ -447,6 +450,7 @@ private:
 
   ActiveGrab m_Grab;
   InputExpectation m_ActiveExpectation;
+  RectF m_WindowArea{};
   std::optional<ActiveDragSession> m_ActiveDrag;
   std::optional<CompositorHighlight> m_Highlight;
   input::CursorShape m_EffectiveCursor = input::CursorShape::Default;

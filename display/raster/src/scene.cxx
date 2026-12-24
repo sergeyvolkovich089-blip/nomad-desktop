@@ -485,9 +485,11 @@ void CompositorScene::update_presentation_state(std::string_view object_uri,
 }
 
 Window *CompositorScene::hit_test(float x, float y) noexcept {
+  const bool in_area = m_WindowArea.empty() || rect_contains(m_WindowArea, x, y);
   for (auto it = m_ZOrder.rbegin(); it != m_ZOrder.rend(); ++it) {
     auto *w = find_window(*it);
     if (w != nullptr && w->visible && w->interactive &&
+        (in_area || w->role == protocol::SurfaceRole::Desktop || w->morphed_widget) &&
         rect_contains(w->geometry, x, y)) {
       return w;
     }

@@ -736,14 +736,22 @@ SessionManager::drop_window_row(std::string_view target, raster::SurfaceId id) {
   if (w == nullptr || w->is_widget) {
     return actions;
   }
-  const bool is_tab = tab_group_of(id) != nullptr;
+  // Icons only: one stands for all tabs of its window, so they move together.
+  std::vector<raster::SurfaceId> moving{id};
+  if (const auto *g = tab_group_of(id); g != nullptr && m_RailCollapsed) {
+    moving = g->members;
+  }
+  const bool leaves_group = tab_group_of(id) != nullptr && !m_RailCollapsed;
+  const auto moves = [&](raster::SurfaceId other) {
+    return std::find(moving.begin(), moving.end(), other) != moving.end();
+  };
 
   if (target.starts_with("board-drop-")) {
     const auto board = parse_u64(target.substr(11));
     if (!board) return actions;
     actions = move_window_to_board(id, static_cast<std::size_t>(*board));
-    if (!actions.empty() && is_tab && m_Config.column_panel()) {
-      actions.insert(actions.begin(), SessionActionDetachTab{id});
+    if (!actions.empty() && leaves_group && m_Config.column_panel()) {
+      actions.insert(actions.begin(), SessionActionDetachTab{id, std::nullopt});
     }
     return actions;
   }
@@ -751,27 +759,38 @@ SessionManager::drop_window_row(std::string_view target, raster::SurfaceId id) {
   if (target.starts_with("rail-tab-")) {
     const auto after = parse_u64(target.substr(9));
     const auto *t = after ? find_window(*after) : nullptr;
-    if (t == nullptr || t->is_widget || t->id == id) {
+    if (t == nullptr || t->is_widget || moves(t->id)) {
       return actions;
     }
     const auto *g = tab_group_of(*after);
     for (auto &win : m_Windows) {
-      if (win.id == id || win.id == *after || (g != nullptr && win.id == g->active)) {
+      if (moves(win.id) || win.id == *after || (g != nullptr && win.id == g->active)) {
         win.minimized = false; // the window they share comes up
       }
     }
-    place_window(id, *after, /*behind=*/true);
     m_StatusText = "Opened as a tab";
-    actions.push_back(SessionActionGroupWindow{id, *after});
+    raster::SurfaceId behind = *after;
+    for (const auto tab : moving) {
+      place_window(tab, behind, /*behind=*/true);
+      actions.push_back(SessionActionGroupWindow{tab, behind});
+      behind = tab;
+    }
+    if (moving.size() > 1) {
+      actions.push_back(SessionActionFocusWindow{id}); // the tab that was dragged
+    }
     return actions;
   }
 
   if (target.starts_with("rail-gap-")) {
     const auto before = parse_u64(target.substr(9)); // "end" has no window
-    place_window(id, before.value_or(0), /*behind=*/false);
-    if (is_tab) {
+    if (moving.size() == 1 || !moves(before.value_or(0))) {
+      for (const auto w_id : moving) {
+        place_window(w_id, before.value_or(0), /*behind=*/false);
+      }
+    }
+    if (leaves_group) {
       m_StatusText = "Separate window";
-      actions.push_back(SessionActionDetachTab{id});
+      actions.push_back(SessionActionDetachTab{id, std::nullopt});
     }
   }
   return actions;
@@ -1327,7 +1346,11 @@ SessionManager::handle_shell_click(std::string_view tid,
 
   if (tid.starts_with("unpin-")) {
     const std::string_view app_id = tid.substr(6);
-    if (!app_id.empty()) {
+    if (app_id.starts_with("pin-")) { // a file or folder, by its place
+      if (const auto idx = parse_u64(app_id.substr(4))) {
+        (void)unpin_launcher(static_cast<std::size_t>(*idx));
+      }
+    } else if (!app_id.empty()) {
       (void)unpin_launcher_by_ref("app://" + std::string(app_id));
     }
     return actions;
@@ -1632,6 +1655,14 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
 
   if (ev.kind == ShellHookKind::TitlebarWidgetsChanged) {
     m_TitlebarWidgets[sid] = std::move(ev.widgets);
+    return actions;
+  }
+
+  if (ev.kind == ShellHookKind::RowPulledOut) {
+    if (!m_RailCollapsed && tab_group_of(sid) != nullptr) {
+      m_StatusText = "Separate window";
+      actions.push_back(SessionActionDetachTab{sid, std::pair{ev.x, ev.y}});
+    }
     return actions;
   }
 
@@ -2368,12 +2399,32 @@ SessionManager::compute_search_results() const {
             l.app_id, false, is_app_running(l.app_id), is_on_desktop(l.app_id)});
       }
     }
+    // The column has no place for pinned programs and files: they come first.
+    std::vector<raster::ShellSearchResult> pins;
+    for (std::size_t i = 0; m_Config.column_panel() && i < m_Launchers.size(); ++i) {
+      const auto &l = m_Launchers[i];
+      if (!l.uri.empty()) {
+        pins.push_back(raster::ShellSearchResult{
+            "pin:" + std::to_string(i), l.name.empty() ? l.uri : l.name, l.uri,
+            l.is_dir ? "FOLDER" : "FILE", l.app_id, false, false, false});
+        continue;
+      }
+      const auto it = std::find_if(all.begin(), all.end(), [&](const auto &res) {
+        return res.app_id == l.app_id;
+      });
+      if (it != all.end()) {
+        pins.push_back(std::move(*it));
+        all.erase(it);
+      }
+    }
     auto rank = [this](const raster::ShellSearchResult &res) {
       return std::find(m_RecentApps.begin(), m_RecentApps.end(), res.app_id) -
              m_RecentApps.begin();
     };
     std::stable_sort(all.begin(), all.end(),
                      [&](const auto &a, const auto &b) { return rank(a) < rank(b); });
+    all.insert(all.begin(), std::make_move_iterator(pins.begin()),
+               std::make_move_iterator(pins.end()));
     constexpr std::size_t kMaxTiles = 4 * raster::kLauncherColumns;
     if (all.size() >= kMaxTiles) {
       all.resize(kMaxTiles - 1);
@@ -2453,8 +2504,8 @@ SessionManager::compute_search_results() const {
   }
 
   for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
-    const auto &b = m_Config.boards[i];
-    const std::string title = "Switch to " + b.name;
+    if (i < 32 && (hidden_spaces() >> i & 1U) != 0) continue;
+    const std::string title = "Switch to " + space_title(i);
     const std::string sub = "Workspace #" + std::to_string(i + 1);
     if (matches(title, sub, "SPACE")) {
       all.push_back(raster::ShellSearchResult{
@@ -2504,6 +2555,9 @@ SessionManager::execute_search_result(const raster::ShellSearchResult &res,
   }
 
   close_search();
+  if (res.id.starts_with("pin:")) {
+    return handle_shell_click("launch-pin-" + res.id.substr(4));
+  }
   if (res.id.starts_with("app:")) {
     actions.push_back(SessionActionLaunchApp{res.app_id});
   } else if (res.id.starts_with("widget@")) {
@@ -3038,7 +3092,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           (void)wm.group_window_after(a.surface_id, a.after);
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionDetachTab>) {
-          (void)wm.detach_tab(a.surface_id);
+          (void)wm.detach_tab(a.surface_id, a.at);
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionMoveWindow>) {
           (void)wm.move_window_to_workspace(a.surface_id, a.workspace);

@@ -39,6 +39,8 @@ enum class ShellHookKind : std::uint8_t {
   MaximizedCleared = 11,
   /// The WM took the window off the scene (closed, or its app gave no answer).
   WindowClosed = 12,
+  /// A window's row of the panel was dropped on the desktop, at (x, y).
+  RowPulledOut = 13,
 };
 
 struct ShellHookEvent {
@@ -47,6 +49,8 @@ struct ShellHookEvent {
   WorkspaceId workspace_id = 0;
   std::vector<raster::SurfaceId> members{};
   std::vector<objects::LiveWidget> widgets{};
+  float x = 0.0f;
+  float y = 0.0f;
 };
 
 /// OS-agnostic Window Manager operating over a CompositorScene.
@@ -149,7 +153,8 @@ public:
   /// Makes `id` the tab right behind `after`, or moves it there within their
   /// group. A window that joins is brought up, minimized or not.
   bool group_window_after(raster::SurfaceId id, raster::SurfaceId after);
-  bool detach_tab(raster::SurfaceId id);
+  bool detach_tab(raster::SurfaceId id,
+                  std::optional<std::pair<float, float>> at = std::nullopt);
   /// Fills the workarea, or goes back to where the window was before.
   bool toggle_maximized(raster::SurfaceId id);
   void refresh_group_tabs(raster::SurfaceId any_member);
@@ -279,6 +284,11 @@ public:
   /// Syncs workspace interactivity (hides/disables windows on inactive boards).
   void sync_workspace_interactivity();
 
+  /// Workspaces the panel does not show (bit per index): the keyboard, the wheel
+  /// and gestures step over them, and Super+digit counts only what is shown.
+  void set_hidden_workspaces(std::uint32_t mask) noexcept { m_HiddenSpaces = mask; }
+  [[nodiscard]] std::vector<WorkspaceId> shown_workspaces() const;
+
   /// The panel is a column over the whole height: no top bar above the windows.
   [[nodiscard]] bool beside_column() const noexcept { return m_Workarea.y < 0.5f; }
 
@@ -309,6 +319,9 @@ private:
   bool handle_wm_shortcut(const input::KeyInputEvent &key,
                           std::vector<raster::SceneEvent> &out_events);
   bool handle_touchpad_gesture(const input::TouchpadSwipeEvent &ev);
+
+  [[nodiscard]] WorkspaceId next_workspace(bool forward) const;
+  std::uint32_t m_HiddenSpaces = 0;
 
   struct TabGroup {
     std::vector<raster::SurfaceId> members;

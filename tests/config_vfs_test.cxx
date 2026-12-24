@@ -316,6 +316,15 @@ int main() {
   }
   assert(got_morph);
 
+  // Over the panel the window is neither drawn nor clickable: the click there
+  // is the panel's. Back on the desktop it takes clicks again.
+  assert(wm.process_input(input::PointerButtonEvent{
+                             static_cast<std::uint32_t>(input::MouseButton::Middle),
+                             input::ButtonAction::Pressed, 1020.0f, sy, 0, 7})
+             .empty());
+  scene.set_window_geometry(win->id, raster::RectF{200, 100, win->geometry.width,
+                                                   win->geometry.height});
+
   // 5d. MMB on #wm-app-handle -> Close
   const auto h3 = win->chrome->element_rect("wm-app-handle");
   const auto mmb_evs = wm.process_input(input::PointerButtonEvent{
@@ -463,6 +472,11 @@ int main() {
     config::ConfigDocument reparsed;
     assert(reparsed.parse(list_doc.serialize()));
     assert(reparsed.get_string_list("s", "k") == orig);
+    // Names of workspaces: an unnamed one keeps its place in the list.
+    const std::vector<std::string> names{"Диплом", "", "", "a, \"b\"", ""};
+    list_doc.set_string_list("spaces", "names", names);
+    assert(reparsed.parse(list_doc.serialize()));
+    assert(reparsed.get_string_list("spaces", "names") == names);
 
     // Untrusted huge native_window_count does not hang
     const auto huge = vfs::ProjectSnapshot::parse(

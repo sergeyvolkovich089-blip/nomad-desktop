@@ -2077,20 +2077,31 @@ void ShellSurfaceContent::open_item_menu(const std::string &row_id, float x, flo
     model = m_Model;
   }
   if (!model) return;
-  ItemMenu menu{x, y, {}};
-  if (row_id.starts_with("launch-")) {
+  ItemMenu menu{x, y, {}, model->search_open};
+  const auto pin_item = [&](const std::string &app_id) {
+    const bool pinned = std::any_of(
+        model->launchers.begin(), model->launchers.end(),
+        [&](const auto &l) { return l.uri.empty() && l.app_id == app_id; });
+    menu.items.emplace_back((pinned ? "unpin-" : "pin-app-") + app_id,
+                            pinned ? "Unpin" : "Pin");
+  };
+  if (row_id.starts_with("search-hit-")) { // a tile of the launcher
+    for (std::size_t i = 0; model->column && i < model->search_results.size(); ++i) {
+      const auto &res = model->search_results[i];
+      if (row_id.substr(11) != std::to_string(i)) continue;
+      if (res.id.starts_with("pin:")) {
+        menu.items.emplace_back("unpin-pin-" + res.id.substr(4), "Unpin");
+      } else if (res.id.starts_with("app:")) {
+        pin_item(res.app_id);
+      }
+    }
+  } else if (row_id.starts_with("launch-")) {
     menu.items.emplace_back("unpin-" + row_id.substr(7), "Unpin");
   } else if (row_id.starts_with("dock-win-")) {
     const std::string sid = row_id.substr(9);
     for (const auto &d : model->dock) {
       if (std::to_string(d.surface_id) != sid) continue;
-      if (!d.app_id.empty()) {
-        const bool pinned = std::any_of(
-            model->launchers.begin(), model->launchers.end(),
-            [&](const auto &l) { return l.uri.empty() && l.app_id == d.app_id; });
-        menu.items.emplace_back((pinned ? "unpin-" : "pin-app-") + d.app_id,
-                                pinned ? "Unpin" : "Pin");
-      }
+      if (!d.app_id.empty()) pin_item(d.app_id);
       menu.items.emplace_back("close-win-" + sid, "Close");
       break;
     }
@@ -2290,7 +2301,7 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
     canvas.set_post_process(pp);
   }
 
-  if (m.search_open && m_Menu.has_value()) {
+  if (m_Menu.has_value() && m_Menu->on_launcher != m.search_open) {
     m_Menu.reset();
   }
 
@@ -2313,12 +2324,6 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
       p.peek_panel(m_W, m_H);
     }
   }
-  if (m_Menu.has_value() && !m.search_open) {
-    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
-              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
-    p.item_menu(m_W, m_H, m_Menu->x, m_Menu->y, m_Menu->items);
-  }
-
   if (m_Tooltip.has_value() && !m.search_open) {
     std::vector<Hit> unused;
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
@@ -2330,6 +2335,12 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
               nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
     p.search_overlay(m_W, m_H);
+  }
+
+  if (m_Menu.has_value()) {
+    Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
+              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
+    p.item_menu(m_W, m_H, m_Menu->x, m_Menu->y, m_Menu->items);
   }
 
   m_Hits = m_BaseHits;
@@ -2420,7 +2431,8 @@ ShellSurfaceContent::on_pointer_button(std::uint32_t button, bool pressed_btn,
   }
   if (is_right) {
     if (!pressed_btn && h &&
-        (h->id.starts_with("launch-") || h->id.starts_with("dock-win-"))) {
+        (h->id.starts_with("launch-") || h->id.starts_with("dock-win-") ||
+         h->id.starts_with("search-hit-"))) {
       open_item_menu(h->id, x, y);
     }
     return out;

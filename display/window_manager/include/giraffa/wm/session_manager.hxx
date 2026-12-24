@@ -182,9 +182,10 @@ struct SessionActionGroupWindow {
   raster::SurfaceId after = 0;
 };
 
-/// Takes a tab out of its group as a window of its own.
+/// Takes a tab out of its group as a window of its own, `at` a point if given.
 struct SessionActionDetachTab {
   raster::SurfaceId surface_id = 0;
+  std::optional<std::pair<float, float>> at;
 };
 
 struct SessionActionLaunchApp {
@@ -278,6 +279,8 @@ public:
   /// What the panel calls a workspace: its own name, or the first program that
   /// was opened there, or "New space".
   [[nodiscard]] std::string space_title(std::size_t index) const;
+  /// Bit per empty unnamed workspace beyond the one the column offers.
+  [[nodiscard]] std::uint32_t hidden_spaces() const noexcept;
   void restore_rail_collapsed(bool collapsed) noexcept {
     m_RailCollapsed = collapsed;
     m_RailCollapsedChoice = collapsed;
@@ -405,7 +408,8 @@ public:
   /// A window's row dropped in the column: onto another row ("rail-tab-<id>",
   /// it becomes a tab right behind that one), between rows ("rail-gap-<id>",
   /// "rail-gap-end": a window of its own, listed there) or onto a workspace
-  /// ("board-drop-<index>"). A row is one window, so a tab moves alone.
+  /// ("board-drop-<index>"). A row is one window, so a tab moves alone; in the
+  /// collapsed panel an icon stands for all its tabs, and they move together.
   [[nodiscard]] std::vector<SessionAction>
   drop_window_row(std::string_view target, raster::SurfaceId id);
   [[nodiscard]] std::string app_id_of(raster::SurfaceId sid) const;
@@ -420,8 +424,6 @@ private:
 
   [[nodiscard]] bool is_space_empty(std::size_t index) const noexcept;
   [[nodiscard]] bool is_space_named(std::size_t index) const noexcept;
-  /// Bit per empty unnamed workspace beyond the one the column offers.
-  [[nodiscard]] std::uint32_t hidden_spaces() const noexcept;
   void name_spaces();
   [[nodiscard]] std::string program_name(std::string_view app_id) const;
 

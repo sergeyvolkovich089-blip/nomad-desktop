@@ -350,6 +350,7 @@ private:
   struct ItemMenu {
     float x = 0.0f, y = 0.0f;
     std::vector<std::pair<std::string, std::string>> items; // id, label
+    bool on_launcher = false; // opened from one of its tiles
   };
   void open_item_menu(const std::string &row_id, float x, float y);
   void track_rail_hover(bool inside);
