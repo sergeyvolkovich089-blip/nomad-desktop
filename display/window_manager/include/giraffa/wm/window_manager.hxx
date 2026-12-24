@@ -146,6 +146,9 @@ public:
   bool group_window_into(raster::SurfaceId incoming, raster::SurfaceId target,
                          bool activate = true);
   bool activate_tab(raster::SurfaceId id);
+  /// Makes `id` the tab right behind `after`, or moves it there within their
+  /// group. A window that joins is brought up, minimized or not.
+  bool group_window_after(raster::SurfaceId id, raster::SurfaceId after);
   bool detach_tab(raster::SurfaceId id);
   /// Fills the workarea, or goes back to where the window was before.
   bool toggle_maximized(raster::SurfaceId id);

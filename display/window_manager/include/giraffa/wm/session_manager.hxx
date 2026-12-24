@@ -176,6 +176,17 @@ struct SessionActionMoveWindow {
   WorkspaceId workspace = 0;
 };
 
+/// Makes a window a tab right behind `after` (or moves it there within the group).
+struct SessionActionGroupWindow {
+  raster::SurfaceId surface_id = 0;
+  raster::SurfaceId after = 0;
+};
+
+/// Takes a tab out of its group as a window of its own.
+struct SessionActionDetachTab {
+  raster::SurfaceId surface_id = 0;
+};
+
 struct SessionActionLaunchApp {
   std::string app_id;
   std::vector<std::string> extra_args;
@@ -212,6 +223,7 @@ struct SessionActionTriggerFilerSync {
 };
 
 using SessionAction = std::variant<
+    SessionActionGroupWindow, SessionActionDetachTab,
     SessionActionSwitchBoard, SessionActionSetWorkarea,
     SessionActionSetWindowTheme, SessionActionNotifyPresentationMode,
     SessionActionSetWindowMaximized, SessionActionCloseWindow,
@@ -390,6 +402,12 @@ public:
 
   std::vector<SessionAction> move_window_to_board(raster::SurfaceId sid,
                                                   std::size_t board_index);
+  /// A window's row dropped in the column: onto another row ("rail-tab-<id>",
+  /// it becomes a tab right behind that one), between rows ("rail-gap-<id>",
+  /// "rail-gap-end": a window of its own, listed there) or onto a workspace
+  /// ("board-drop-<index>"). A row is one window, so a tab moves alone.
+  [[nodiscard]] std::vector<SessionAction>
+  drop_window_row(std::string_view target, raster::SurfaceId id);
   [[nodiscard]] std::string app_id_of(raster::SurfaceId sid) const;
 
   /// Geometry of the panel as it is now (`expanded_rail_layout`: as it would
@@ -593,6 +611,9 @@ private:
   std::map<raster::SurfaceId, std::vector<objects::LiveWidget>> m_TitlebarWidgets;
   std::vector<TabGroupInfo> m_TabGroups; // mirrors the WM (TabGroupChanged)
   [[nodiscard]] const TabGroupInfo *tab_group_of(raster::SurfaceId id) const noexcept;
+  /// Windows as the panel lists them: tabs together, in their order.
+  [[nodiscard]] std::vector<const SessionWindowInfo *> listed_windows() const;
+  void place_window(raster::SurfaceId id, raster::SurfaceId next_to, bool behind);
   void forget_tab(raster::SurfaceId id);
   config::BoardConfig &append_board();
   /// Keeps one empty workspace at the end once the last one is used.

@@ -1431,11 +1431,12 @@ int main(int argc, char **argv) {
                       return val;
                     };
 
-                    if (tgt_id.starts_with("board-drop-") &&
-                        obj_type == "giraffa/window") {
-                      const auto board = std::strtoul(tgt_id.c_str() + 11, nullptr, 10);
+                    if (obj_type == "giraffa/window" &&
+                        (tgt_id.starts_with("board-drop-") ||
+                         tgt_id.starts_with("rail-tab-") ||
+                         tgt_id.starts_with("rail-gap-"))) {
                       if (const auto sid = parse_surface_ref(dropped_uri)) {
-                        dispatch_actions_locked(session.move_window_to_board(*sid, board));
+                        dispatch_actions_locked(session.drop_window_row(tgt_id, *sid));
                       }
                       refresh_shell_locked();
                       continue;

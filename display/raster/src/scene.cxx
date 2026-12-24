@@ -1474,6 +1474,16 @@ void CompositorScene::update_drag(float x, float y) {
     }
   }
 
+  // A row of the panel's window list over itself: nothing would change.
+  constexpr std::string_view kRow = "rail-tab-", kSurface = "widget-surface://";
+  const std::string_view dragged = m_ActiveDrag->object.object_uri;
+  if (target != nullptr && target->element_id.starts_with(kRow) &&
+      dragged.starts_with(kSurface) &&
+      dragged.substr(kSurface.size()) ==
+          std::string_view(target->element_id).substr(kRow.size())) {
+    target = nullptr;
+  }
+
   if (target != nullptr &&
       m_Types.match_or_translate(m_ActiveDrag->object,
                                  target->accepted_drop_types)
@@ -1489,6 +1499,12 @@ void CompositorScene::update_drag(float x, float y) {
       target_label = target->presentation->label;
     } else if (target->element_id.starts_with("board-drop-")) {
       target_label = "Move Here";
+    } else if (target->element_id.starts_with(kRow)) {
+      target_label = "Open as Tab";
+    } else if (target->element_id.starts_with("rail-gap-")) {
+      target_label = "Put Here";
+      hl.screen_rect.y += hl.screen_rect.height * 0.5f - 1.0f; // a line between rows
+      hl.screen_rect.height = 2.0f;
     } else if (target->element_id == "dock-drop") {
       target_label = (m_ActiveDrag->object.object_type == "giraffa/dock-pin")
                          ? "Reorder"

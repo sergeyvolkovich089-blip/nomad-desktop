@@ -1539,7 +1539,7 @@ struct ShellSurfaceContent::Painter {
                       (b.window_count == 1 ? " window)" : " windows)") +
                       (b.attention ? " (Needs attention)" : ""),
                   false, g.collapsed);
-    if (!b.locked) {
+    if (!b.locked && !b.active) {
       drop_zone("board-drop-" + std::to_string(i), full, {"giraffa/window"});
     }
     const Color col = b.active ? st.fg : with_alpha(st.muted_fg, b.fresh ? 0.7f : 1.0f);
@@ -1720,8 +1720,25 @@ struct ShellSurfaceContent::Painter {
     const auto rows = rail_rows(m);
     const std::size_t cap = g.rows_shown();
     const std::size_t shown = rows.size() > cap ? cap - 1 : rows.size();
+    // Drop on a row: a tab right behind it. Between rows: a window of its own.
+    // Tabs have no "between": behind the upper one is the same place.
+    const std::vector<std::string> window_only{"giraffa/window"};
     for (std::size_t i = 0; i < shown; ++i) {
-      window_row(g, g.row_rect(i), rows[i], i + 1 < shown && rows[i + 1].joined);
+      const std::string sid = std::to_string(m.dock[*rows[i].window].surface_id);
+      const RectF r = g.row_rect(i);
+      window_row(g, r, rows[i], i + 1 < shown && rows[i + 1].joined);
+      drop_zone("rail-tab-" + sid, r, window_only);
+    }
+    for (std::size_t i = 0; i < shown; ++i) {
+      if (rows[i].joined) continue;
+      const RectF r = g.row_rect(i);
+      drop_zone("rail-gap-" + std::to_string(m.dock[*rows[i].window].surface_id),
+                RectF{r.x, r.y - 8.5f, r.width, 16.0f}, window_only);
+    }
+    if (shown > 0 && shown == rows.size()) {
+      const RectF r = g.row_rect(shown - 1);
+      drop_zone("rail-gap-end", RectF{r.x, r.y + r.height - 7.5f, r.width, 16.0f},
+                window_only);
     }
     if (shown < rows.size()) {
       const RectF more = g.row_rect(shown);

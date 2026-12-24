@@ -2912,6 +2912,32 @@ bool WindowManager::group_window_into(raster::SurfaceId incoming,
   return true;
 }
 
+bool WindowManager::group_window_after(raster::SurfaceId id,
+                                       raster::SurfaceId after) {
+  if (id == after) {
+    return false;
+  }
+  const TabGroup *joined = find_tab_group(after);
+  if (joined == nullptr || joined != find_tab_group(id)) {
+    for (const auto other : {id, after, joined != nullptr ? joined->active : after}) {
+      if (const auto *w = m_Scene.find_window(other);
+          w != nullptr && w->minimized && !w->grouped_hidden) {
+        m_Scene.set_window_minimized(other, false);
+      }
+    }
+    if (!group_window_into(id, after, /*activate=*/true)) {
+      return false;
+    }
+  }
+  TabGroup *grp = find_tab_group(after);
+  std::erase(grp->members, id);
+  grp->members.insert(
+      std::next(std::find(grp->members.begin(), grp->members.end(), after)), id);
+  sync_group_chrome(*grp);
+  m_Animating = true;
+  return true;
+}
+
 bool WindowManager::activate_tab(raster::SurfaceId id) {
   TabGroup *grp = find_tab_group(id);
   if (grp == nullptr) {
@@ -2984,6 +3010,9 @@ bool WindowManager::detach_tab(raster::SurfaceId id) {
   raster::RectF base_rect = w->geometry;
   if (const auto *act = m_Scene.find_window(grp->active)) {
     base_rect = act->geometry;
+    if (act->maximized) { // the size it had before, not the whole screen
+      base_rect = saved_floating_rect(act->id).value_or(base_rect);
+    }
   }
   remove_from_tab_group(id);
 

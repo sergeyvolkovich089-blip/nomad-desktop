@@ -374,21 +374,20 @@ SessionManager::build_shell_model() const {
     wc.added = is_widget_active(wc.app_id);
   }
   m->widget_picker_open = m_WidgetPickerOpen;
-  for (const auto &w : m_Windows) {
-    if (!w.is_widget) {
-      ShellDockItem item{w.id, w.title, w.app_id, w.focused, w.minimized,
-                         w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)};
-      if (const auto *g = tab_group_of(w.id)) {
-        item.group = g->members.front();
-        item.active_tab = g->active == w.id;
-      }
-      item.board = static_cast<std::size_t>(w.workspace);
-      item.attention = w.attention && !is_seen(w);
-      if (item.attention && !item.on_active_board && w.workspace < m->boards.size()) {
-        m->boards[w.workspace].attention = true;
-      }
-      m->dock.push_back(std::move(item));
+  for (const auto *win : listed_windows()) {
+    const auto &w = *win;
+    ShellDockItem item{w.id, w.title, w.app_id, w.focused, w.minimized,
+                       w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)};
+    if (const auto *g = tab_group_of(w.id)) {
+      item.group = g->members.front();
+      item.active_tab = g->active == w.id;
     }
+    item.board = static_cast<std::size_t>(w.workspace);
+    item.attention = w.attention && !is_seen(w);
+    if (item.attention && !item.on_active_board && w.workspace < m->boards.size()) {
+      m->boards[w.workspace].attention = true;
+    }
+    m->dock.push_back(std::move(item));
   }
 
   for (const auto &[sid, title] : m_MorphedWidgets) {
@@ -728,6 +727,96 @@ SessionManager::move_window_to_board(raster::SurfaceId sid,
   actions.push_back(
       SessionActionMoveWindow{sid, static_cast<WorkspaceId>(board_index)});
   return actions;
+}
+
+std::vector<SessionAction>
+SessionManager::drop_window_row(std::string_view target, raster::SurfaceId id) {
+  std::vector<SessionAction> actions;
+  const auto *w = find_window(id);
+  if (w == nullptr || w->is_widget) {
+    return actions;
+  }
+  const bool is_tab = tab_group_of(id) != nullptr;
+
+  if (target.starts_with("board-drop-")) {
+    const auto board = parse_u64(target.substr(11));
+    if (!board) return actions;
+    actions = move_window_to_board(id, static_cast<std::size_t>(*board));
+    if (!actions.empty() && is_tab && m_Config.column_panel()) {
+      actions.insert(actions.begin(), SessionActionDetachTab{id});
+    }
+    return actions;
+  }
+
+  if (target.starts_with("rail-tab-")) {
+    const auto after = parse_u64(target.substr(9));
+    const auto *t = after ? find_window(*after) : nullptr;
+    if (t == nullptr || t->is_widget || t->id == id) {
+      return actions;
+    }
+    const auto *g = tab_group_of(*after);
+    for (auto &win : m_Windows) {
+      if (win.id == id || win.id == *after || (g != nullptr && win.id == g->active)) {
+        win.minimized = false; // the window they share comes up
+      }
+    }
+    place_window(id, *after, /*behind=*/true);
+    m_StatusText = "Opened as a tab";
+    actions.push_back(SessionActionGroupWindow{id, *after});
+    return actions;
+  }
+
+  if (target.starts_with("rail-gap-")) {
+    const auto before = parse_u64(target.substr(9)); // "end" has no window
+    place_window(id, before.value_or(0), /*behind=*/false);
+    if (is_tab) {
+      m_StatusText = "Separate window";
+      actions.push_back(SessionActionDetachTab{id});
+    }
+  }
+  return actions;
+}
+
+void SessionManager::place_window(raster::SurfaceId id, raster::SurfaceId next_to,
+                                  bool behind) {
+  // Tabs are listed where the first of them stands, whichever that is.
+  if (const auto *g = tab_group_of(next_to); g != nullptr && !behind) {
+    for (const auto &w : m_Windows) {
+      if (w.id != id && tab_group_of(w.id) == g) {
+        next_to = w.id;
+        break;
+      }
+    }
+  }
+  const auto from = std::find_if(m_Windows.begin(), m_Windows.end(),
+                                 [id](const auto &w) { return w.id == id; });
+  if (from == m_Windows.end() || next_to == id) {
+    return;
+  }
+  auto moved = std::move(*from);
+  m_Windows.erase(from);
+  auto to = std::find_if(m_Windows.begin(), m_Windows.end(),
+                         [next_to](const auto &w) { return w.id == next_to; });
+  if (to != m_Windows.end() && behind) ++to;
+  m_Windows.insert(to, std::move(moved));
+}
+
+std::vector<const SessionWindowInfo *> SessionManager::listed_windows() const {
+  std::vector<const SessionWindowInfo *> list;
+  std::vector<const TabGroupInfo *> done;
+  for (const auto &w : m_Windows) {
+    if (w.is_widget) continue;
+    const auto *g = tab_group_of(w.id);
+    if (g == nullptr) {
+      list.push_back(&w);
+    } else if (std::find(done.begin(), done.end(), g) == done.end()) {
+      done.push_back(g);
+      for (const auto member : g->members) {
+        if (const auto *tab = find_window(member)) list.push_back(tab);
+      }
+    }
+  }
+  return list;
 }
 
 const SessionManager::TabGroupInfo *
@@ -2944,6 +3033,12 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
             wm.switch_workspace(*ws);
           }
           wm.restore_window(a.surface_id);
+          return true;
+        } else if constexpr (std::is_same_v<T, SessionActionGroupWindow>) {
+          (void)wm.group_window_after(a.surface_id, a.after);
+          return true;
+        } else if constexpr (std::is_same_v<T, SessionActionDetachTab>) {
+          (void)wm.detach_tab(a.surface_id);
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionMoveWindow>) {
           (void)wm.move_window_to_workspace(a.surface_id, a.workspace);

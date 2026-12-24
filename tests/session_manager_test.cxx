@@ -571,11 +571,18 @@ void test_tab_groups_and_launcher_grid() {
       wm::ShellHookEvent{wm::ShellHookKind::TabGroupChanged, 3, 0, {1, 3}});
 
   // Collapsed: one row per group (its active tab). Open: every tab, together.
-  auto rows = raster::rail_rows(*sm.build_shell_model());
-  CHECK_W(rows.size() == 2 && rows[0].window == 2u && rows[1].window == 1u);
+  std::vector<raster::RailRow> rows;
+  auto listed = [&] {
+    const auto model = sm.build_shell_model();
+    rows = raster::rail_rows(*model);
+    std::vector<std::uint64_t> ids;
+    for (const auto &row : rows) ids.push_back(model->dock[*row.window].surface_id);
+    return ids;
+  };
+  using Ids = std::vector<std::uint64_t>;
+  CHECK_W((listed() == Ids{3, 2}));
   (void)sm.handle_shell_click("btn-toggle-rail");
-  rows = raster::rail_rows(*sm.build_shell_model());
-  CHECK_W(rows.size() == 3 && rows[0].window == 0u && rows[1].window == 2u);
+  CHECK_W((listed() == Ids{1, 3, 2}));
   CHECK_W(!rows[0].joined && rows[1].joined && !rows[2].joined);
 
   // A maximized group shows its tabs in the top bar; clicking one switches.
@@ -802,6 +809,98 @@ void test_column_panel() {
     const auto g = engine.scene().find_window(id)->geometry;
     CHECK_W(g.x == 40.0f && g.y == 0.0f && g.width == 1400.0f && g.height == 900.0f);
   }
+}
+
+void test_dragging_rows_in_the_column() {
+  auto sm = make_test_session("column");
+  sm.set_viewport(1440, 900);
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  raster::RasterEngine engine;
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  w.workspaces().configure_boards(sm.config().boards);
+  auto apply = [&](const std::vector<wm::SessionAction> &acts) {
+    for (const auto &a : acts) CHECK_W(wm::apply_wm_action(a, engine, w, 9000));
+    for (const auto &hk : w.drain_shell_hooks()) {
+      for (const auto &a : sm.handle_shell_hook(hk)) {
+        (void)wm::apply_wm_action(a, engine, w, 9000);
+      }
+    }
+  };
+  for (raster::SurfaceId id : {1, 2, 3, 4}) {
+    raster::WindowCreateParams wp;
+    wp.id = id;
+    wp.title = wp.app_id = "w" + std::to_string(id);
+    wp.geometry = raster::RectF{300.0f + 20.0f * static_cast<float>(id), 100, 500, 300};
+    (void)engine.scene().create_window(wp, nullptr);
+    w.manage_window(id);
+    apply(sm.on_window_created(id, wp.title, wp.app_id));
+  }
+  // "1 2 +3" = rows of windows 1 and 2, window 3 being a tab of the one above.
+  auto list = [&] {
+    const auto m = sm.build_shell_model();
+    std::string out;
+    for (const auto &row : raster::rail_rows(*m)) {
+      if (!out.empty()) out += ' ';
+      if (row.joined) out += '+';
+      out += std::to_string(m->dock[*row.window].surface_id);
+    }
+    return out;
+  };
+  auto drop = [&](raster::SurfaceId id, const char *target) {
+    apply(sm.drop_window_row(target, id));
+    return list();
+  };
+  const auto *scene_1 = engine.scene().find_window(1);
+  CHECK_W(list() == "1 2 3 4");
+
+  // Between rows: only the order changes.
+  CHECK_W(drop(4, "rail-gap-1") == "4 1 2 3");
+  CHECK_W(drop(4, "rail-gap-end") == "1 2 3 4");
+  CHECK_W(drop(2, "rail-gap-2") == "1 2 3 4" && drop(2, "rail-gap-3") == "1 2 3 4");
+
+  // Onto a row: a tab right behind it, on top and with the focus, listed where
+  // that row was. The title bar shows the same order.
+  CHECK_W(drop(1, "rail-tab-3") == "2 3 +1 4");
+  CHECK_W(scene_1->visible && w.is_window_grouped(1));
+  CHECK_W(scene_1->geometry.x == 360.0f);
+  CHECK_W(engine.scene().focused_window() == 1u);
+  CHECK_W(drop(4, "rail-tab-3") == "2 3 +4 +1");
+  CHECK_W(w.group_members_of(1) == (std::vector<raster::SurfaceId>{3, 4, 1}));
+  CHECK_W(drop(4, "rail-tab-1") == "2 3 +1 +4"); // within the group: just moves
+  CHECK_W(engine.scene().focused_window() == 4u);
+  CHECK_W(drop(4, "rail-tab-4") == "2 3 +1 +4");
+  CHECK_W(drop(2, "rail-gap-end") == "3 +1 +4 2");
+
+  // Out of the group and between rows: a window of its own, in that place.
+  CHECK_W(drop(1, "rail-gap-2") == "3 +4 1 2");
+  CHECK_W(!w.is_window_grouped(1) && scene_1->visible);
+  CHECK_W(drop(3, "rail-gap-3") == "3 4 1 2"); // the first tab, left on its spot
+  CHECK_W(!w.is_window_grouped(4));
+
+  // A minimized window comes up when something becomes its tab.
+  apply(sm.handle_shell_hook({wm::ShellHookKind::Minimize, 2}));
+  CHECK_W(engine.scene().find_window(2)->minimized);
+  CHECK_W(drop(1, "rail-tab-2") == "3 4 2 +1");
+  for (const auto &d : sm.build_shell_model()->dock) CHECK_W(!d.minimized);
+  CHECK_W(scene_1->visible && !engine.scene().find_window(2)->minimized);
+
+  // From a maximized group a tab leaves at its former size.
+  CHECK_W(w.toggle_maximized(1));
+  CHECK_W(drop(2, "rail-gap-end") == "3 4 1 2");
+  CHECK_W(scene_1->maximized && !engine.scene().find_window(2)->maximized);
+  CHECK_W(engine.scene().find_window(2)->geometry.width == 500.0f);
+
+  // Onto a workspace: that window alone goes, its group stays.
+  CHECK_W(drop(4, "rail-tab-3") == "3 +4 1 2");
+  CHECK_W(drop(4, "board-drop-1") == "3 1 2");
+  CHECK_W(w.workspaces().workspace_of(4) == 1u && w.workspaces().workspace_of(3) == 0u);
+  CHECK_W(sm.build_shell_model()->boards[1].window_count == 1);
+
+  // What no longer exists changes nothing.
+  for (const char *t : {"rail-tab-77", "rail-tab-x", "board-drop-99", "board-drop-0", "x"}) {
+    CHECK_W(drop(1, t) == "3 1 2");
+  }
+  CHECK_W(drop(77, "rail-gap-3") == "3 1 2");
 }
 
 void test_moving_windows_between_workspaces() {
@@ -1845,6 +1944,7 @@ int main() {
   test_tab_groups_and_launcher_grid();
   test_overlay_input_goes_past_windows();
   test_column_panel();
+  test_dragging_rows_in_the_column();
   test_moving_windows_between_workspaces();
   test_layout_menu_on_maximize_button();
   test_attention_dot();

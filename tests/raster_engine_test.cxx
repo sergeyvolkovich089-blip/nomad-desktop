@@ -420,6 +420,18 @@ void test_native_shell_surface() {
       CHECK(rect_of(sh, "launch-pinned").width == 0);  // lives in the launcher
       CHECK(rect_of(sh, "btn-apps-menu").width > 0 && rect_of(sh, "qs-focus").width > 0);
 
+      // Where a row can be dropped: on a row, between rows, on another name.
+      const auto snap = sh.presentation_snapshot();
+      const auto zone = [&](float y) {
+        const auto *t = snap->hit_test_drop_target(w1.x + 20, y);
+        return t != nullptr ? t->element_id : std::string{};
+      };
+      CHECK(zone(w1.y + 1) == "rail-gap-1" && zone(w2.y + 1) == "rail-gap-2");
+      CHECK(zone(w1.y + w1.height / 2) == "rail-tab-1");
+      CHECK(zone(w2.y + w2.height / 2) == "rail-tab-2");
+      CHECK(zone(w2.y + w2.height) == "rail-gap-end");
+      CHECK(zone(s1.y + 18) == "board-drop-1" && !zone(s0.y + 12).starts_with("board"));
+
       // A window dragged onto another workspace's name goes there; its own
       // workspace and the rest of the panel leave it to edge snapping.
       const auto over = [&](raster::RectF r) {
