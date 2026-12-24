@@ -147,6 +147,14 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
     }
   }
 
+  cfg.panel_layout = doc.get_string_or("panel", "layout", "column");
+  if (cfg.panel_layout != "corner") {
+    cfg.panel_layout = "column";
+  }
+  cfg.panel_side = doc.get_string_or("panel", "side", "left");
+  if (cfg.panel_side != "right") {
+    cfg.panel_side = "left";
+  }
   cfg.panel_top_height = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
       doc.get_int_or("panel", "top_height", 40), 26, 64));
   cfg.panel_right_width = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
@@ -241,6 +249,8 @@ ConfigDocument SessionConfig::to_document() const {
     }
   }
 
+  doc.set_string("panel", "layout", panel_layout);
+  doc.set_string("panel", "side", panel_side);
   doc.set_int("panel", "top_height", panel_top_height);
   doc.set_int("panel", "right_width", panel_right_width);
   doc.set_int("panel", "inner_corner_radius", panel_inner_corner_radius);

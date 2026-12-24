@@ -52,6 +52,10 @@ struct ShellBoard {
   std::uint32_t window_count = 0;
   /// A window here wants the user to look (only for other workspaces).
   bool attention = false;
+  /// Empty and never named: the column offers one of these as "New space" and
+  /// leaves the others out (`hidden`).
+  bool fresh = false;
+  bool hidden = false;
 };
 
 struct ShellInfoCard {
@@ -74,6 +78,7 @@ struct ShellDockItem {
   std::uint64_t group = 0;
   bool active_tab = true;
   bool attention = false; // wants the user to look
+  std::size_t board = 0;  // index into ShellModel::boards
 };
 
 struct ShellAppLauncher {
@@ -216,6 +221,9 @@ struct ShellModel {
   float top_height = 40.0f;
   float rail_width = 252.0f;
   bool rail_collapsed = false;
+  /// One panel over the whole height instead of a top bar and a side panel.
+  bool column = false;
+  bool panel_left = false;
   std::vector<ShellBoard> boards;
   std::vector<ShellInfoCard> info_cards;
   std::vector<ShellAppLauncher> launchers;
@@ -243,6 +251,20 @@ struct ShellModel {
   std::string search_query;
   std::size_t search_selected = 0;
   std::vector<ShellSearchResult> search_results;
+
+  // ---- Where the panel is on a screen `w` wide
+  [[nodiscard]] float panel_top() const noexcept { return column ? 0.0f : top_height; }
+  [[nodiscard]] bool on_left() const noexcept { return column && panel_left; }
+  [[nodiscard]] float panel_x(float w) const noexcept {
+    return on_left() ? 0.0f : w - rail_width;
+  }
+  /// Whether (x, y) is over the panel, were it `width` wide.
+  [[nodiscard]] bool over_panel(float x, float y, float w, float width) const noexcept {
+    return y >= panel_top() && (on_left() ? x < width : x >= w - width);
+  }
+  [[nodiscard]] bool over_panel(float x, float y, float w) const noexcept {
+    return over_panel(x, y, w, rail_width);
+  }
 };
 
 /// Native (non-HTML) renderer + hit-tester for the monolithic `┐` session shell.

@@ -1,3 +1,4 @@
+#include <giraffa/protocol/codec.hxx>
 #include <giraffa/wm/animation.hxx>
 #include <giraffa/wm/layout.hxx>
 #include <giraffa/wm/window_manager.hxx>
@@ -260,6 +261,44 @@ void test_window_manager_system_thread() {
   wm_thread.stop();
   std::cout << "   [PASS] WindowManagerThread published frame #" << snap->frame_id
             << " (" << snap->display_list->command_count() << " draw commands)\n";
+}
+
+/// A project saved with a maximized window opens it maximized next to a column
+/// too, where no top bar takes the window over.
+void test_reopened_window_fills_the_desktop() {
+  const raster::RectF work{252, 0, 1188, 900};
+  wm::WindowManagerThread wm_thread(work);
+  wm_thread.start();
+  wm_thread.post_command([](raster::RasterEngine &engine, wm::WindowManager &) {
+    raster::PendingWindowRestore saved;
+    saved.app_id = "giraffa.notes";
+    saved.geometry = raster::RectF{300, 100, 500, 300};
+    saved.maximized = true;
+    engine.queue_window_restore(std::move(saved));
+  });
+  flatbuffers::FlatBufferBuilder fb(256);
+  const protocol::Size size(500, 300);
+  const auto title = fb.CreateString("Notes");
+  const auto app = fb.CreateString("giraffa.notes");
+  const auto req = protocol::CreateCreateSurface(
+      fb, 7, protocol::SurfaceMode::Document, protocol::SurfaceRole::Toplevel, &size,
+      0, title, protocol::DecorationMode::Themed, app);
+  fb.Finish(protocol::CreateClientEnvelope(fb, 1, protocol::ClientMessage::CreateSurface,
+                                           req.Union()));
+  ipc::Packet packet;
+  packet.payload = protocol::extract_bytes(fb);
+  wm_thread.wait_idle();
+  wm_thread.post_client_packet(std::move(packet));
+  wm_thread.wait_idle();
+  wm_thread.post_command([work](raster::RasterEngine &engine, wm::WindowManager &wm) {
+    const auto *w = engine.scene().find_window(7);
+    CHECK(w != nullptr && w->maximized);
+    CHECK(w->geometry.x == work.x && w->geometry.y == 0.0f);
+    CHECK(w->geometry.width == work.width && w->geometry.height == work.height);
+    CHECK(wm.toggle_maximized(7) && w->geometry.width == 500.0f);
+  });
+  wm_thread.wait_idle();
+  wm_thread.stop();
 }
 
 void test_familiar_window_muscle_memory() {
@@ -998,6 +1037,7 @@ int main() {
   test_spring_physics_and_layouts();
   test_wm_animations_snap_workspaces_and_effects();
   test_window_manager_system_thread();
+  test_reopened_window_fills_the_desktop();
   test_familiar_window_muscle_memory();
   test_overview_live_previews_and_drag_to_workspace();
   test_task_groups_shift_drag_alt_tab_and_alt_grave();

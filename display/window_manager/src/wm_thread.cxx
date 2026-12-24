@@ -290,6 +290,10 @@ void WindowManagerThread::thread_main() {
     }
     for (const auto &act : engine.take_pending_chrome_actions()) {
       if (act.action == raster::WindowChromeAction::ToggleMaximize) {
+        // With a top bar the session does it, merging the title into the bar.
+        if (wm.beside_column()) {
+          (void)wm.toggle_maximized(act.surface_id);
+        }
         shell_events.push_back(
             ShellHookEvent{ShellHookKind::ToggleMaximize, act.surface_id});
       } else if (act.action == raster::WindowChromeAction::MorphToWidget) {

@@ -260,6 +260,12 @@ public:
     return m_RailCollapsedChoice;
   }
   /// Restores the saved choice at startup, before any window exists.
+  /// Names the user gave to workspaces, by index; empty = never named.
+  [[nodiscard]] std::vector<std::string> space_names() const;
+  void restore_space_names(const std::vector<std::string> &names);
+  /// What the panel calls a workspace: its own name, or the first program that
+  /// was opened there, or "New space".
+  [[nodiscard]] std::string space_title(std::size_t index) const;
   void restore_rail_collapsed(bool collapsed) noexcept {
     m_RailCollapsed = collapsed;
     m_RailCollapsedChoice = collapsed;
@@ -390,6 +396,18 @@ public:
   /// be when open, which is where widget slots live).
   [[nodiscard]] raster::RailLayout rail_layout() const noexcept;
   [[nodiscard]] raster::RailLayout expanded_rail_layout() const noexcept;
+
+private:
+  static constexpr std::size_t kMaxBoards = 9; // one per Super+digit
+
+  [[nodiscard]] bool is_space_empty(std::size_t index) const noexcept;
+  [[nodiscard]] bool is_space_named(std::size_t index) const noexcept;
+  /// Bit per empty unnamed workspace beyond the one the column offers.
+  [[nodiscard]] std::uint32_t hidden_spaces() const noexcept;
+  void name_spaces();
+  [[nodiscard]] std::string program_name(std::string_view app_id) const;
+
+public:
   void set_widget_catalog(std::vector<raster::ShellWidgetCatalogItem> catalog) {
     m_WidgetCatalog = std::move(catalog);
   }
@@ -585,6 +603,7 @@ private:
   bool m_OverviewActive = false;
   bool m_TilingActive = false;
   raster::SurfaceId m_MaximizedSurface = 0;
+  std::unordered_map<std::string, std::string> m_AutoSpaceNames; // by board id
   std::string m_StatusText;
   std::vector<std::string> m_ShelfItems;
   std::vector<raster::ShellAppLauncher> m_Launchers;

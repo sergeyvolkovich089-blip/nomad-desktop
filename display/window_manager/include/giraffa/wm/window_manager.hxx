@@ -147,6 +147,8 @@ public:
                          bool activate = true);
   bool activate_tab(raster::SurfaceId id);
   bool detach_tab(raster::SurfaceId id);
+  /// Fills the workarea, or goes back to where the window was before.
+  bool toggle_maximized(raster::SurfaceId id);
   void refresh_group_tabs(raster::SurfaceId any_member);
   [[nodiscard]] bool is_window_grouped(raster::SurfaceId id) const noexcept;
   [[nodiscard]] std::optional<raster::RectF>
@@ -273,6 +275,9 @@ public:
 
   /// Syncs workspace interactivity (hides/disables windows on inactive boards).
   void sync_workspace_interactivity();
+
+  /// The panel is a column over the whole height: no top bar above the windows.
+  [[nodiscard]] bool beside_column() const noexcept { return m_Workarea.y < 0.5f; }
 
 private:
   void apply_snap(raster::SurfaceId id, SnapZone zone);

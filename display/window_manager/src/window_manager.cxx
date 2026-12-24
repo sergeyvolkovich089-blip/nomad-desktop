@@ -68,6 +68,18 @@ void WindowManager::set_workarea(raster::RectF workarea) {
   if (auto *ws = m_Workspaces.active()) {
     relayout_workspace(ws->id);
   }
+  // Maximized windows of the other workspaces must fit when one returns there.
+  for (const auto id : m_Scene.z_order()) {
+    const auto *w = m_Scene.find_window(id);
+    if (w == nullptr || !w->maximized ||
+        m_Workspaces.workspace_of(id) == m_Workspaces.active_id()) {
+      continue;
+    }
+    m_Scene.set_window_geometry(id, workarea);
+    if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+      vit->second.rect.snap(workarea);
+    }
+  }
 }
 
 void WindowManager::follow_screen_size() {
@@ -828,6 +840,36 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
     }
   }
   m_Animating = true;
+}
+
+bool WindowManager::toggle_maximized(raster::SurfaceId id) {
+  auto *w = m_Scene.find_window(id);
+  if (w == nullptr) {
+    return false;
+  }
+  if (!w->maximized) {
+    if (!m_SnappedZones.contains(id)) {
+      m_SavedFloatingRects[id] = w->geometry;
+    }
+    m_SnappedZones.erase(id);
+    m_Scene.set_window_maximized(id, true);
+    m_Scene.set_window_geometry(id, m_Workarea);
+  } else {
+    m_Scene.set_window_maximized(id, false);
+    if (w->role == protocol::SurfaceRole::Toplevel && !w->morphed_widget &&
+        w->decoration == protocol::DecorationMode::Custom) {
+      m_Scene.set_window_decoration(id, protocol::DecorationMode::Themed);
+    }
+    if (auto sit = m_SavedFloatingRects.find(id);
+        sit != m_SavedFloatingRects.end()) {
+      m_Scene.set_window_geometry(id, clamp_to_workarea(sit->second));
+    }
+  }
+  if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+    vit->second.rect.set_target(w->geometry);
+  }
+  m_Animating = true;
+  return true;
 }
 
 void WindowManager::apply_snap(raster::SurfaceId id, SnapZone zone) {
@@ -1695,7 +1737,7 @@ WindowManager::process_input(const input::InputEvent &event) {
         m_Visuals[moved_id].rect.snap(sit->second);
       }
       (void)move_window_to_workspace(moved_id, *drop_ws);
-    } else if (is_release &&
+    } else if (is_release && !beside_column() &&
                m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f &&
                m_LastPointerY >= m_Workarea.y) {
       // Dropped outside workarea onto right ┐-panel -> Responsive Window morphs into a live widget!
@@ -1753,37 +1795,8 @@ WindowManager::process_input(const input::InputEvent &event) {
           }
         }
       } else if (act->action == raster::WindowChromeAction::ToggleMaximize) {
-        if (auto *w = m_Scene.find_window(act->surface_id)) {
-          if (!w->maximized) {
-            if (!m_SnappedZones.contains(w->id)) {
-              m_SavedFloatingRects[w->id] = w->geometry;
-            }
-            m_SnappedZones.erase(w->id);
-            m_Scene.set_window_maximized(w->id, true);
-            m_Scene.set_window_geometry(w->id, m_Workarea);
-          } else {
-            m_Scene.set_window_maximized(w->id, false);
-            if (w->role == protocol::SurfaceRole::Toplevel &&
-                !w->morphed_widget &&
-                w->decoration == protocol::DecorationMode::Custom) {
-              m_Scene.set_window_decoration(w->id,
-                                            protocol::DecorationMode::Themed);
-            }
-            if (auto sit = m_SavedFloatingRects.find(w->id);
-                sit != m_SavedFloatingRects.end()) {
-              m_Scene.set_window_geometry(w->id, clamp_to_workarea(sit->second));
-            }
-          }
-          if (auto vit = m_Visuals.find(w->id); vit != m_Visuals.end()) {
-            vit->second.rect.set_target(w->geometry);
-          }
-          const auto cr = w->content_rect_local();
-          extra_events.emplace_back(raster::SceneWindowConfigured{
-              w->id,
-              static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width))),
-              static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height))),
-              w->scale_factor, w->focused, w->maximized});
-          m_Animating = true;
+        if (toggle_maximized(act->surface_id)) {
+          extra_events.push_back(configured_event(act->surface_id));
         }
       }
     }
@@ -1958,7 +1971,7 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   follow_screen_size();
   const raster::RectF area = m_WorkareaShown.current();
   if (m_PanelWidth && m_ScreenW > 0.0f) {
-    m_PanelWidth(m_ScreenW - area.x - area.width);
+    m_PanelWidth(m_ScreenW - area.width);
   }
 
   // 1) Render stationary Desktop surfaces first
@@ -1971,8 +1984,11 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
 
   // 1b) Render Spatial Board Widgets (SurfaceRole::Widget pinned to the active board)
   //     below regular Toplevel windows so they sit cleanly on the desktop canvas.
-  const float inner_r = static_cast<float>(
-      m_Scene.window_theme().tokens.inner_corner_radius);
+  //     Next to a column the desktop is a plain rectangle.
+  const float inner_r = beside_column()
+                            ? 0.0f
+                            : static_cast<float>(
+                                  m_Scene.window_theme().tokens.inner_corner_radius);
   const raster::Radii workarea_radii{0.0f, inner_r, 0.0f, 0.0f};
   canvas.save();
   if (!area.empty()) {
@@ -2101,12 +2117,13 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   //     Drawn over workspace windows so maximized/floating windows sit cleanly
   //     behind the rounded inner curve even under rectangular scissor clipping.
   const raster::Glass &glass = m_Scene.shared_resources().glass();
-  if (!area.empty() && glass.active()) {
+  const bool concave = !area.empty() && !beside_column();
+  if (concave && glass.active()) {
     const float r = std::min({inner_r, area.width * 0.5f, area.height * 0.5f});
     glass.inverted_corner(canvas,
                           raster::RectF{area.x + area.width - r, area.y, r, r},
                           raster::Corner::TopRight, raster::GlassTint::Shell);
-  } else if (!area.empty()) {
+  } else if (concave) {
     const auto st =
         raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
     const float r = std::min(
@@ -2150,7 +2167,10 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
     }
     canvas.save();
     canvas.concat_transform(raster::Transform2D{ // rides on the sliding panel
-        1, 0, 0, 1, area.x + area.width - m_Workarea.x - m_Workarea.width, 0});
+        1, 0, 0, 1,
+        m_Workarea.x > 0.5f ? area.x - m_Workarea.x
+                            : area.x + area.width - m_Workarea.x - m_Workarea.width,
+        0});
     canvas.clip_rect(w->geometry, raster::Radii{8.0f, 8.0f, 8.0f, 8.0f});
     m_Scene.paint_window(id, canvas);
     canvas.restore();

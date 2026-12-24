@@ -151,9 +151,10 @@ raster::RectF SessionManager::compute_workarea() const noexcept {
   const float rail_w = static_cast<float>(
       m_RailCollapsed ? m_Config.panel_right_collapsed_width()
                       : m_Config.panel_right_width);
-  const float top_h = static_cast<float>(m_Config.panel_top_height);
+  const float top_h =
+      m_Config.column_panel() ? 0.0f : static_cast<float>(m_Config.panel_top_height);
   return raster::RectF{
-      0.0f, top_h,
+      m_Config.panel_on_left() ? rail_w : 0.0f, top_h,
       std::max(100.0f, static_cast<float>(m_ViewportW) - rail_w),
       std::max(100.0f, static_cast<float>(m_ViewportH) - top_h)};
 }
@@ -171,13 +172,118 @@ SessionManager::compute_morphed_widget_slot(std::size_t index) const noexcept {
 
 raster::RailLayout SessionManager::expanded_rail_layout() const noexcept {
   const float w = static_cast<float>(m_Config.panel_right_width);
-  return raster::RailLayout{static_cast<float>(m_ViewportW) - w,
-                            static_cast<float>(m_Config.panel_top_height),
-                            w,
-                            static_cast<float>(m_ViewportH),
-                            false,
-                            m_Config.boards.size(),
-                            m_MorphedWidgets.size()};
+  const float bar = static_cast<float>(m_Config.panel_top_height);
+  raster::RailLayout g;
+  g.x = m_Config.panel_on_left() ? 0.0f : static_cast<float>(m_ViewportW) - w;
+  g.top = m_Config.column_panel() ? 0.0f : bar;
+  g.width = w;
+  g.bottom = static_cast<float>(m_ViewportH);
+  g.collapsed = false;
+  g.boards = m_Config.boards.size();
+  g.widgets = m_MorphedWidgets.size();
+  g.column = m_Config.column_panel();
+  g.bar = bar;
+  g.active = m_ActiveBoardIndex;
+  g.hidden = hidden_spaces();
+  return g;
+}
+
+bool SessionManager::is_space_empty(std::size_t index) const noexcept {
+  return std::none_of(m_Windows.begin(), m_Windows.end(),
+                      [index](const SessionWindowInfo &w) {
+                        return !w.is_widget &&
+                               w.workspace == static_cast<WorkspaceId>(index);
+                      });
+}
+
+bool SessionManager::is_space_named(std::size_t index) const noexcept {
+  // "Workspace 3" is what an unnamed one is called.
+  constexpr std::string_view kDefault = "Workspace ";
+  const std::string_view name = m_Config.boards[index].name;
+  return !name.starts_with(kDefault) || name.size() == kDefault.size() ||
+         name.find_first_not_of("0123456789", kDefault.size()) != name.npos;
+}
+
+std::string SessionManager::space_title(std::size_t index) const {
+  const auto &b = m_Config.boards[index];
+  if (!m_Config.column_panel() || b.locked || is_space_named(index)) {
+    return b.name;
+  }
+  const auto it = m_AutoSpaceNames.find(b.id);
+  return it != m_AutoSpaceNames.end() ? it->second : "New space";
+}
+
+std::uint32_t SessionManager::hidden_spaces() const noexcept {
+  if (!m_Config.column_panel()) {
+    return 0;
+  }
+  auto fresh = [this](std::size_t i) {
+    return !m_Config.boards[i].locked && !is_space_named(i) && is_space_empty(i);
+  };
+  const std::size_t n = std::min<std::size_t>(m_Config.boards.size(), 32);
+  bool offered = m_ActiveBoardIndex < n && fresh(m_ActiveBoardIndex);
+  std::uint32_t hidden = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i == m_ActiveBoardIndex || !fresh(i)) continue;
+    if (offered) hidden |= 1U << i;
+    offered = true;
+  }
+  return hidden;
+}
+
+void SessionManager::name_spaces() {
+  for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
+    const auto &id = m_Config.boards[i].id;
+    const auto first = std::find_if(
+        m_Windows.begin(), m_Windows.end(), [i](const SessionWindowInfo &w) {
+          return !w.is_widget && w.workspace == static_cast<WorkspaceId>(i);
+        });
+    if (first == m_Windows.end()) {
+      m_AutoSpaceNames.erase(id);
+      continue;
+    }
+    if (m_AutoSpaceNames.contains(id)) {
+      continue; // named after its first program for as long as it is in use
+    }
+    std::string name = program_name(first->app_id);
+    if (name.empty()) name = first->title;
+    if (!name.empty()) m_AutoSpaceNames.emplace(id, std::move(name));
+  }
+}
+
+std::string SessionManager::program_name(std::string_view app_id) const {
+  for (const auto &app : m_InstalledApps) {
+    if (app.app_id == app_id && !app.name.empty()) return app.name;
+  }
+  // "org.mozilla.firefox" -> "Firefox"
+  std::string name(app_id.substr(app_id.rfind('.') + 1));
+  if (!name.empty()) {
+    name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+  }
+  return name;
+}
+
+std::vector<std::string> SessionManager::space_names() const {
+  std::vector<std::string> names;
+  for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
+    const auto &b = m_Config.boards[i];
+    names.push_back(!b.locked && is_space_named(i) ? b.name : std::string{});
+  }
+  while (!names.empty() && names.back().empty()) names.pop_back();
+  return names;
+}
+
+void SessionManager::restore_space_names(const std::vector<std::string> &names) {
+  for (std::size_t i = 0; i < std::min(names.size(), kMaxBoards); ++i) {
+    while (m_Config.boards.size() <= i) (void)append_board();
+    if (!names[i].empty() && !m_Config.boards[i].locked) {
+      m_Config.boards[i].name = names[i];
+    }
+  }
+  if (!names.empty()) {
+    std::vector<SessionAction> unused; // the caller configures the boards itself
+    ensure_spare_board(unused);
+  }
 }
 
 raster::RailLayout SessionManager::rail_layout() const noexcept {
@@ -185,7 +291,7 @@ raster::RailLayout SessionManager::rail_layout() const noexcept {
   if (m_RailCollapsed) {
     g.collapsed = true;
     g.width = static_cast<float>(m_Config.panel_right_collapsed_width());
-    g.x = static_cast<float>(m_ViewportW) - g.width;
+    g.x = m_Config.panel_on_left() ? 0.0f : static_cast<float>(m_ViewportW) - g.width;
   }
   return g;
 }
@@ -221,10 +327,13 @@ SessionManager::build_shell_model() const {
   m->tiling_active = m_TilingActive;
   m->top_height = static_cast<float>(m_Config.panel_top_height);
   m->rail_collapsed = m_RailCollapsed;
+  m->column = m_Config.column_panel();
+  m->panel_left = m_Config.panel_on_left();
   m->rail_width = static_cast<float>(
       m_RailCollapsed ? m_Config.panel_right_collapsed_width()
                       : m_Config.panel_right_width);
 
+  const std::uint32_t hidden = hidden_spaces();
   for (std::size_t i = 0; i < m_Config.boards.size(); ++i) {
     const auto &b = m_Config.boards[i];
     const bool editing =
@@ -235,11 +344,14 @@ SessionManager::build_shell_model() const {
         ++win_cnt;
       }
     }
-    m->boards.push_back(ShellBoard{b.id, b.name, b.locked,
+    m->boards.push_back(ShellBoard{b.id, space_title(i), b.locked,
                                    i == m_ActiveBoardIndex,
                                    color_or(b.accent_color, m->style.accent),
                                    editing, editing ? m_RenameBuffer : "",
                                    win_cnt});
+    m->boards.back().fresh =
+        m->column && !b.locked && win_cnt == 0 && !is_space_named(i);
+    m->boards.back().hidden = i < 32 && (hidden >> i & 1U) != 0;
   }
 
   if (m_ActiveBoardIndex < m_Config.boards.size()) {
@@ -270,6 +382,7 @@ SessionManager::build_shell_model() const {
         item.group = g->members.front();
         item.active_tab = g->active == w.id;
       }
+      item.board = static_cast<std::size_t>(w.workspace);
       item.attention = w.attention && !is_seen(w);
       if (item.attention && !item.on_active_board && w.workspace < m->boards.size()) {
         m->boards[w.workspace].attention = true;
@@ -335,7 +448,7 @@ SessionManager::build_shell_model() const {
     m->rail.push_back(std::move(rc));
   }
 
-  if (m_MaximizedSurface != 0 && m_Config.merge_maximized_header) {
+  if (m_MaximizedSurface != 0 && m_Config.merges_maximized_header()) {
     const auto *max_w = find_window(m_MaximizedSurface);
     const bool on_active_board =
         (max_w == nullptr) ||
@@ -481,6 +594,7 @@ std::vector<SessionAction> SessionManager::on_window_created(
       note_app_used(app_id);
     }
     ensure_spare_board(actions);
+    name_spaces();
   }
 
   if (is_widget && arrival_slot == WidgetSlot::Desktop) {
@@ -574,7 +688,6 @@ config::BoardConfig &SessionManager::append_board() {
 }
 
 void SessionManager::ensure_spare_board(std::vector<SessionAction> &actions) {
-  constexpr std::size_t kMaxBoards = 9; // one per Super+digit
   const std::size_t n = m_Config.boards.size();
   if (n == 0 || n >= kMaxBoards) {
     return;
@@ -583,7 +696,7 @@ void SessionManager::ensure_spare_board(std::vector<SessionAction> &actions) {
       m_Windows.begin(), m_Windows.end(), [n](const SessionWindowInfo &w) {
         return !w.is_widget && w.workspace == static_cast<WorkspaceId>(n - 1);
       });
-  if (last_used) {
+  if (last_used || (m_Config.column_panel() && is_space_named(n - 1))) {
     (void)append_board();
     actions.push_back(SessionActionConfigureBoards{m_Config.boards});
   }
@@ -647,6 +760,7 @@ SessionManager::on_window_destroyed(raster::SurfaceId id) {
       std::remove_if(m_Windows.begin(), m_Windows.end(),
                      [id](const SessionWindowInfo &w) { return w.id == id; }),
       m_Windows.end());
+  name_spaces();
   std::erase(m_AppStatusSubscribers, id);
   std::erase(m_AppStatusNewSubscribers, id);
   m_DesktopWidgetRects.erase(id);
@@ -658,7 +772,7 @@ SessionManager::on_window_destroyed(raster::SurfaceId id) {
 
   if (m_MaximizedSurface == id) {
     m_MaximizedSurface = 0;
-    if (m_Config.auto_collapse_widgets_on_max) {
+    if (m_Config.collapses_panel_on_max()) {
       m_RailCollapsed = m_RailCollapsedBeforeMax;
     }
     actions.push_back(SessionActionSetWorkarea{compute_workarea()});
@@ -799,7 +913,7 @@ SessionManager::handle_shell_click(std::string_view tid,
       actions.insert(actions.end(), committed.begin(), committed.end());
     }
     m_RailCollapsed = !m_RailCollapsed;
-    if (m_MaximizedSurface == 0 || !m_Config.auto_collapse_widgets_on_max) {
+    if (m_MaximizedSurface == 0 || !m_Config.collapses_panel_on_max()) {
       m_RailCollapsedChoice = m_RailCollapsed; // not a peek over a maximized window
     }
     m_StatusText = m_RailCollapsed ? "Widget rail collapsed to miniatures"
@@ -892,13 +1006,13 @@ SessionManager::handle_shell_click(std::string_view tid,
   if (tid == "btn-merged-unmax" && m_MaximizedSurface != 0) {
     const auto sid = m_MaximizedSurface;
     m_MaximizedSurface = 0;
-    if (m_Config.auto_collapse_widgets_on_max) {
+    if (m_Config.collapses_panel_on_max()) {
       m_RailCollapsed = m_RailCollapsedBeforeMax;
     }
     const auto wa = compute_workarea();
     m_StatusText = "Restored floating window";
     actions.push_back(SessionActionSetWindowMaximized{
-        sid, false, m_Config.merge_maximized_header, wa});
+        sid, false, m_Config.merges_maximized_header(), wa});
     actions.push_back(SessionActionSetWorkarea{wa});
     append_redock_actions(actions);
     return actions;
@@ -1064,7 +1178,7 @@ SessionManager::handle_shell_click(std::string_view tid,
       }
       actions.push_back(SessionActionFocusWindow{*sid});
       if (restore_maximized) {
-        if (m_MaximizedSurface == 0 && m_Config.auto_collapse_widgets_on_max) {
+        if (m_MaximizedSurface == 0 && m_Config.collapses_panel_on_max()) {
           m_RailCollapsedBeforeMax = m_RailCollapsed;
           m_RailCollapsed = true;
         }
@@ -1072,7 +1186,7 @@ SessionManager::handle_shell_click(std::string_view tid,
         const auto wa = compute_workarea();
         actions.push_back(SessionActionSetWorkarea{wa});
         actions.push_back(SessionActionSetWindowMaximized{
-            *sid, true, m_Config.merge_maximized_header, wa});
+            *sid, true, m_Config.merges_maximized_header(), wa});
         append_redock_actions(actions);
       }
     }
@@ -1232,7 +1346,7 @@ bool SessionManager::begin_rename_workspace(std::size_t index) {
     return false;
   }
   m_RenamingBoardIndex = index;
-  m_RenameBuffer = m_Config.boards[index].name;
+  m_RenameBuffer = space_title(index);
   m_StatusText = "Renaming workspace (Enter to save, Esc to cancel)";
   return true;
 }
@@ -1249,13 +1363,19 @@ std::vector<SessionAction> SessionManager::commit_rename_workspace() {
     std::string trimmed = m_RenameBuffer;
     while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
     while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
-    if (!trimmed.empty()) {
+    if (m_Config.column_panel() && trimmed == space_title(idx)) {
+      // Untouched: an automatic name stays automatic.
+    } else if (m_Config.column_panel() && trimmed.empty()) {
+      m_Config.boards[idx].name = "Workspace " + std::to_string(idx + 1);
+      actions.push_back(SessionActionConfigureBoards{m_Config.boards});
+    } else if (!trimmed.empty()) {
       m_Config.boards[idx].name = trimmed;
       m_StatusText = "Renamed workspace -> " + trimmed;
       actions.push_back(SessionActionConfigureBoards{m_Config.boards});
     } else {
       m_StatusText = "Workspace: " + m_Config.boards[idx].name;
     }
+    ensure_spare_board(actions);
   }
   m_RenameBuffer.clear();
   return actions;
@@ -1325,20 +1445,27 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
   std::vector<SessionAction> actions;
   const auto sid = ev.surface_id;
 
+  // Next to a column every maximized window keeps its own title bar, so the
+  // window manager alone keeps track of them.
+  if (m_Config.column_panel() && (ev.kind == ShellHookKind::ToggleMaximize ||
+                                  ev.kind == ShellHookKind::MaximizedHandoff)) {
+    return actions;
+  }
+
   if (ev.kind == ShellHookKind::ToggleMaximize) {
     if (m_MaximizedSurface == sid) {
       m_MaximizedSurface = 0;
-      if (m_Config.auto_collapse_widgets_on_max) {
+      if (m_Config.collapses_panel_on_max()) {
         m_RailCollapsed = m_RailCollapsedBeforeMax;
       }
       const auto wa = compute_workarea();
       actions.push_back(SessionActionSetWindowMaximized{
-          sid, false, m_Config.merge_maximized_header, wa});
+          sid, false, m_Config.merges_maximized_header(), wa});
       actions.push_back(SessionActionSetWorkarea{wa});
       append_redock_actions(actions);
     } else {
       const auto prev_max = m_MaximizedSurface;
-      if (m_MaximizedSurface == 0 && m_Config.auto_collapse_widgets_on_max) {
+      if (m_MaximizedSurface == 0 && m_Config.collapses_panel_on_max()) {
         m_RailCollapsedBeforeMax = m_RailCollapsed;
         m_RailCollapsed = true;
       }
@@ -1346,11 +1473,11 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
       const auto wa = compute_workarea();
       if (prev_max != 0 && prev_max != sid) {
         actions.push_back(SessionActionSetWindowMaximized{
-            prev_max, false, m_Config.merge_maximized_header, wa});
+            prev_max, false, m_Config.merges_maximized_header(), wa});
       }
       actions.push_back(SessionActionSetWorkarea{wa});
       actions.push_back(SessionActionSetWindowMaximized{
-          sid, true, m_Config.merge_maximized_header, wa});
+          sid, true, m_Config.merges_maximized_header(), wa});
       append_redock_actions(actions);
     }
     return actions;
@@ -1368,7 +1495,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     }
     if (was_max) {
       m_MaximizedSurface = 0;
-      if (m_Config.auto_collapse_widgets_on_max) {
+      if (m_Config.collapses_panel_on_max()) {
         m_RailCollapsed = m_RailCollapsedBeforeMax;
       }
       actions.push_back(SessionActionSetWorkarea{compute_workarea()});
@@ -1382,7 +1509,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
   if (ev.kind == ShellHookKind::MaximizedCleared) {
     if (m_MaximizedSurface == sid) {
       m_MaximizedSurface = 0;
-      if (m_Config.auto_collapse_widgets_on_max) {
+      if (m_Config.collapses_panel_on_max()) {
         m_RailCollapsed = m_RailCollapsedBeforeMax;
       }
       actions.push_back(SessionActionSetWorkarea{compute_workarea()});
@@ -1485,7 +1612,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     if (find_window(sid) == nullptr || m_MaximizedSurface == sid) {
       return actions;
     }
-    if (m_MaximizedSurface == 0 && m_Config.auto_collapse_widgets_on_max) {
+    if (m_MaximizedSurface == 0 && m_Config.collapses_panel_on_max()) {
       m_RailCollapsedBeforeMax = m_RailCollapsed;
       m_RailCollapsed = true;
     }
@@ -1508,6 +1635,7 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
       }
     }
     ensure_spare_board(actions);
+    name_spaces();
     return actions;
   }
 
@@ -1760,6 +1888,8 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
   m_Config.window_buttons_position = next.window_buttons_position;
   m_Config.window_grouping_policy = next.window_grouping_policy;
   m_Config.focus_accent_active_only = next.focus_accent_active_only;
+  m_Config.panel_layout = next.panel_layout;
+  m_Config.panel_side = next.panel_side;
   m_Config.merge_maximized_header = next.merge_maximized_header;
   m_Config.merged_header_align = next.merged_header_align;
   m_Config.auto_collapse_widgets_on_max = next.auto_collapse_widgets_on_max;
@@ -1780,8 +1910,12 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
   actions.push_back(SessionActionSetWorkarea{wa});
   if (m_MaximizedSurface != 0) {
     actions.push_back(SessionActionSetWindowMaximized{
-        m_MaximizedSurface, true, m_Config.merge_maximized_header, wa});
+        m_MaximizedSurface, true, m_Config.merges_maximized_header(), wa});
+    if (m_Config.column_panel()) {
+      m_MaximizedSurface = 0; // it has its own title bar again
+    }
   }
+  append_redock_actions(actions);
   m_StatusText = "Settings applied";
   return actions;
 }
@@ -2530,6 +2664,9 @@ bool SessionManager::move_launcher(std::size_t from, std::size_t to) {
 }
 
 std::size_t SessionManager::compute_pin_insert_index(float local_y) const {
+  if (m_Config.column_panel()) {
+    return m_Launchers.size(); // the column does not list them
+  }
   const auto model = build_shell_model();
   const auto rows = raster::rail_rows(*model);
   const auto g = rail_layout();

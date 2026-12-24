@@ -371,6 +371,76 @@ void test_native_shell_surface() {
   CHECK(click_scan(1000, 1270, "btn-toggle-rail"));
   CHECK(click_scan(1030, 1270, "board-work", 58));
 
+  // The column: nothing above the desktop, workspaces by name, the active one
+  // with its windows right under it, on either side of the screen.
+  for (const bool left : {true, false}) {
+    for (const bool collapsed : {true, false}) {
+      auto q = std::make_shared<raster::ShellModel>();
+      q->style = model->style;
+      q->column = true;
+      q->panel_left = left;
+      q->rail_collapsed = collapsed;
+      q->rail_width = collapsed ? q->top_height : 252.0f;
+      q->boards.resize(4);
+      const char *names[] = {"Диплом", "Mail", "New space", "Spare"};
+      for (std::size_t i = 0; i < 4; ++i) {
+        q->boards[i].id = "s" + std::to_string(i);
+        q->boards[i].name = names[i];
+      }
+      q->boards[0].active = true;
+      q->boards[2].fresh = true;
+      q->boards[3].fresh = q->boards[3].hidden = true;
+      q->launchers = {{"pinned", "Pinned"}};
+      for (std::uint64_t id = 1; id <= 60; ++id) {
+        q->dock.push_back({id, "Window", "app", id == 2, false, id <= 2});
+        q->dock.back().board = id <= 2 ? 0 : 1;
+      }
+      auto rect_of = [&](raster::ShellSurfaceContent &sh, std::string_view id) {
+        for (const auto &h : sh.hits()) {
+          if (h.id == id) return h.rect;
+        }
+        return raster::RectF{};
+      };
+      raster::ShellSurfaceContent sh(fonts);
+      sh.set_viewport(1280, 720, 1.0f);
+      sh.set_model(q);
+      raster::DisplayList d;
+      sh.paint(d, raster::RectF{0, 0, 1280, 720});
+      for (const auto &h : sh.hits()) {
+        CHECK(q->over_panel(h.rect.x, h.rect.y, 1280.0f));
+        CHECK(h.rect.x >= 0 && h.rect.x + h.rect.width <= 1280.0f);
+        CHECK(!left || h.rect.x + h.rect.width <= q->rail_width);
+        CHECK(h.rect.y >= 0 && h.rect.y + h.rect.height <= 720.0f);
+      }
+      const auto s0 = rect_of(sh, "board-s0"), w1 = rect_of(sh, "dock-win-1"),
+                 w2 = rect_of(sh, "dock-win-2"), s1 = rect_of(sh, "board-s1");
+      CHECK(s0.y < w1.y && w1.y < w2.y && w2.y + w2.height <= s1.y);
+      CHECK(rect_of(sh, "board-s2").width > 0 && rect_of(sh, "board-s3").width == 0);
+      CHECK(rect_of(sh, "dock-win-3").width == 0);     // not on this workspace
+      CHECK(rect_of(sh, "launch-pinned").width == 0);  // lives in the launcher
+      CHECK(rect_of(sh, "btn-apps-menu").width > 0 && rect_of(sh, "qs-focus").width > 0);
+
+      // A window dragged onto another workspace's name goes there; its own
+      // workspace and the rest of the panel leave it to edge snapping.
+      const auto over = [&](raster::RectF r) {
+        return sh.window_drag_over(r.x + 5, r.y + r.height / 2, true);
+      };
+      CHECK(over(s1) == std::optional<std::size_t>(1));
+      CHECK(!over(s0) && !over(w1));
+      CHECK(!sh.window_drag_over(640, s1.y + 5, true));
+
+      // More windows than room: the rest is one step away, nothing overlaps.
+      q = std::make_shared<raster::ShellModel>(*q);
+      for (auto &w : q->dock) w.on_active_board = true;
+      sh.set_model(q);
+      sh.paint(d, raster::RectF{0, 0, 1280, 720});
+      const auto more = rect_of(sh, "btn-overview");
+      CHECK(more.width > 0 && rect_of(sh, "dock-win-60").width == 0);
+      CHECK(more.y + more.height <= rect_of(sh, "board-s1").y);
+      CHECK(rect_of(sh, "board-s2").y + 36.0f <= rect_of(sh, "btn-toggle-rail").y);
+    }
+  }
+
   // The quiet shell: workspaces and programs live in the panel, the collapsed
   // panel is as thick as the top bar, and nothing else creeps back.
   for (const bool collapsed : {true, false}) {

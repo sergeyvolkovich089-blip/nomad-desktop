@@ -520,13 +520,15 @@ struct ShellSurfaceContent::Painter {
                           std::max(6.0f, W - tw - 6.0f));
     float ty = (anchor.y > 48.0f) ? (anchor.y - th - 5.0f)
                                   : (anchor.y + anchor.height + 5.0f);
-    if (anchor.y >= m.top_height && anchor.x >= W - m.rail_width) {
+    if (m.over_panel(anchor.x, anchor.y, W)) {
       // Panel items: beside the panel, level with the item.
-      tx = std::max(6.0f, W - m.rail_width - tw - 6.0f);
+      tx = m.on_left() ? m.rail_width + 6.0f
+                       : std::max(6.0f, W - m.rail_width - tw - 6.0f);
       ty = anchor.y + (anchor.height - th) * 0.5f;
-    } else if (ty >= m.top_height) {
+    } else if (ty >= m.panel_top()) {
       // Never straddle the panel edge.
-      tx = std::max(6.0f, std::min(tx, W - m.rail_width - tw - 6.0f));
+      tx = m.on_left() ? std::max(tx, m.rail_width + 6.0f)
+                       : std::max(6.0f, std::min(tx, W - m.rail_width - tw - 6.0f));
     }
     const RectF tr{tx, ty, tw, th};
     const Radii trad{4.0f, 4.0f, 4.0f, 4.0f};
@@ -576,14 +578,7 @@ struct ShellSurfaceContent::Painter {
 
     // Date and time
     {
-      const auto now = std::chrono::system_clock::now();
-      const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-      std::tm local_tm{};
-      localtime_r(&tt, &local_tm);
-      char date_buf[32], clock_buf[16];
-      std::strftime(date_buf, sizeof(date_buf), "%a %d %b", &local_tm);
-      std::snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d",
-                    local_tm.tm_hour, local_tm.tm_min);
+      const auto [clock_buf, date_buf] = clock_and_date();
       rx -= text_width(clock_buf, 12.0f, 700) + 8.0f;
       text(rx, cy, clock_buf, 12.0f, st.fg, 700);
       rx -= text_width(date_buf, 12.0f, 400) + 8.0f;
@@ -1295,8 +1290,10 @@ struct ShellSurfaceContent::Painter {
       right = wr.x - 4.0f;
     }
     const float x0 = g.x + 2.0f * bar + 8.0f;
-    const float w = std::max(24.0f, right - x0);
-    const float cy = y + bar * 0.5f;
+    brightness_slider(x0, std::max(24.0f, right - x0), y + bar * 0.5f);
+  }
+
+  void brightness_slider(float x0, float w, float cy) {
     const float frac =
         std::clamp(static_cast<float>(m.quick.brightness_percent) / 100.0f, 0.0f, 1.0f);
     const Radii tr{1.5f, 1.5f, 1.5f, 1.5f};
@@ -1308,13 +1305,22 @@ struct ShellSurfaceContent::Painter {
             "Brightness: " + std::to_string(m.quick.brightness_percent) + "%");
   }
 
-  void rail(RectF r) {
-    std::size_t n_widgets = 0;
-    for (const auto &rc : m.rail) {
-      if (rc.kind == RailCardKind::Morphed) ++n_widgets;
-    }
-    const RailLayout g{r.x,     m.top_height,       r.width,         r.y + r.height,
-                       m.rail_collapsed, m.boards.size(), n_widgets};
+  std::size_t docked_widgets() const {
+    return static_cast<std::size_t>(
+        std::count_if(m.rail.begin(), m.rail.end(), [](const RailCard &rc) {
+          return rc.kind == RailCardKind::Morphed;
+        }));
+  }
+
+  /// The panel in `r`; while it slides, `r` is not where the model has it.
+  void panel(RectF r) {
+    RailLayout g = rail_layout_of(m, r.x + r.width, r.y + r.height, docked_widgets());
+    g.x = r.x;
+    if (m.column) column(g);
+    else rail(r, g);
+  }
+
+  void rail(RectF r, const RailLayout &g) {
 
     // 1) Workspaces. Renaming takes over the line.
     const ShellBoard *editing = nullptr;
@@ -1386,8 +1392,13 @@ struct ShellSurfaceContent::Painter {
     }
 
     system_row(g);
-    if (g.collapsed) return;
+    if (!g.collapsed) panel_sections(g, list_bottom);
+  }
 
+  /// Live widgets, the widget catalog, app tiles and notifications: whatever
+  /// fits between the list and the system row of an open panel.
+  void panel_sections(const RailLayout &g, float list_bottom,
+                      std::optional<float> from = std::nullopt) {
     // 3) Live widgets, anchored to the bottom (RailLayout)
     std::size_t wi = 0;
     for (const auto &rc : m.rail) {
@@ -1399,7 +1410,7 @@ struct ShellSurfaceContent::Painter {
     // 4) Sections stack upwards into whatever space the list leaves free.
     const float pad_x = g.x + RailLayout::kPad;
     const float inner_w = g.width - 2.0f * RailLayout::kPad;
-    float y = g.content_bottom();
+    float y = from.value_or(g.content_bottom());
     auto take = [&](float h) {
       if (y - h < list_bottom) return false;
       y -= h;
@@ -1463,17 +1474,313 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
+  // ---- The column ---------------------------------------------------------
+
+  /// Hover, press and "on" surfaces of the column: rounded, inside its margin.
+  void column_button(RectF r, const std::string &id, std::string aria, bool on = false,
+                     bool tooltip = true) {
+    const float a = is_down(id) ? 0.16f : (on ? 0.11f : (is_hover(id) ? 0.07f : 0.0f));
+    if (a > 0.0f) c.fill_rect(r, Radii{7, 7, 7, 7}, with_alpha(st.fg, a));
+    add_hit(r, id, std::move(aria), on, tooltip);
+  }
+
+  static std::string first_letter(const std::string &name) {
+    if (name.empty()) return "?";
+    std::size_t n = 1;
+    while (n < name.size() && (static_cast<unsigned char>(name[n]) & 0xC0U) == 0x80U) ++n;
+    std::string out = name.substr(0, n);
+    if (n == 1) out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    return out;
+  }
+
+  void program_icon(RectF ir, const std::string &app_id, const std::string &name,
+                    float alpha) {
+    const auto px = static_cast<std::uint32_t>(ir.width);
+    if (const ImageId ic = load_app_icon(app_id, px, true); ic != 0) {
+      c.draw_image(ic, ir, Radii{3, 3, 3, 3}, alpha);
+    } else {
+      icon_named(ir, "", name, with_alpha(st.fg, alpha), false);
+    }
+  }
+
+  void icon_panel(RectF r, Color col) {
+    const RectF b{r.x + (r.width - 15.0f) * 0.5f, r.y + (r.height - 13.0f) * 0.5f, 15.0f,
+                  13.0f};
+    c.draw_borders(b, uniform_border(1.4f, col, Radii{2, 2, 2, 2}));
+    c.fill_rect(RectF{b.x + (m.on_left() ? 4.5f : 9.1f), b.y + 1.0f, 1.4f, 11.0f}, {}, col);
+  }
+
+  void drop_zone(std::string id, RectF r, std::vector<std::string> types) {
+    if (snap == nullptr) return;
+    objects::PresentationHitEntry e;
+    e.element_id = std::move(id);
+    e.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+    e.accepted_drop_types = std::move(types);
+    snap->entries.push_back(std::move(e));
+  }
+
+  /// A workspace: its name, and what runs there while it is not the active one.
+  void space_name(const RailLayout &g, std::size_t i) {
+    const ShellBoard &b = m.boards[i];
+    const RectF full = g.board_rect(i);
+    const RectF r{full.x + g.inset(), full.y, full.width - 2.0f * g.inset(), full.height};
+    const float cy = r.y + r.height * 0.5f;
+    if (b.editing && !g.collapsed) {
+      const RectF er{r.x, r.y + 3.0f, r.width, r.height - 6.0f};
+      const Radii rad{6, 6, 6, 6};
+      c.fill_rect(er, rad, tile_bg(st.surface_low_bg));
+      c.draw_borders(er, uniform_border(1.0f, st.accent, rad));
+      text(er.x + 8.0f, cy, b.edit_text + "|", 13.5f, st.fg, 700, er.width - 16.0f);
+      add_hit(er, "board-" + b.id, "Rename " + b.name, true);
+      return;
+    }
+    column_button(r, "board-" + b.id,
+                  b.name + " (" + std::to_string(b.window_count) +
+                      (b.window_count == 1 ? " window)" : " windows)") +
+                      (b.attention ? " (Needs attention)" : ""),
+                  false, g.collapsed);
+    if (!b.locked) {
+      drop_zone("board-drop-" + std::to_string(i), full, {"giraffa/window"});
+    }
+    const Color col = b.active ? st.fg : with_alpha(st.muted_fg, b.fresh ? 0.7f : 1.0f);
+    if (g.collapsed) {
+      if (b.locked) icon_lock(r.x + (r.width - 8.0f) * 0.5f, cy, col);
+      else text_centered(r, b.fresh ? "+" : first_letter(b.name), 13.5f, col, b.active ? 700 : 500);
+      if (b.attention) attention_dot(r.x + r.width * 0.5f + 10.0f, cy - 8.0f);
+      return;
+    }
+    // Icons of what runs there, right to left.
+    float right = r.x + r.width - 8.0f;
+    if (!b.active) {
+      std::vector<const ShellDockItem *> wins;
+      for (const auto &d : m.dock) {
+        if (d.board == i && d.active_tab && wins.size() < 4) wins.push_back(&d);
+      }
+      right -= static_cast<float>(wins.size()) * 22.0f;
+      float ix = right + 6.0f;
+      for (const auto *d : wins) {
+        program_icon(RectF{ix, cy - 8.0f, 16.0f, 16.0f}, d->app_id,
+                     d->title.empty() ? d->app_id : d->title, 0.7f);
+        ix += 22.0f;
+      }
+    }
+    float tx = r.x + 8.0f;
+    if (b.locked) {
+      icon_lock(tx, cy, col);
+      tx += 16.0f;
+    }
+    text(tx, cy, b.name, b.active ? 14.5f : 13.5f, col, b.active ? 700 : 500, right - tx);
+    if (b.attention) attention_dot(r.x, cy);
+  }
+
+  /// A window of the active workspace. Tabs of one window hang on a line.
+  void window_row(const RailLayout &g, RectF r, const RailRow &row, bool joined_below) {
+    const ShellDockItem &win = m.dock[*row.window];
+    const RowInfo o = row_info(row);
+    const std::string sid = std::to_string(win.surface_id);
+    const std::string close_id = "close-win-" + sid;
+    const bool over = !g.collapsed && (is_hover(o.id) || is_hover(close_id));
+    const float cy = r.y + r.height * 0.5f;
+    const float indent = row.joined && !g.collapsed ? 18.0f : 0.0f;
+    const RectF body{r.x + indent, r.y, r.width - indent, r.height};
+    column_button(body, o.id, o.name + o.state, o.focused, g.collapsed);
+    if (over && !o.focused && !is_hover(o.id)) {
+      c.fill_rect(body, Radii{7, 7, 7, 7}, with_alpha(st.fg, 0.07f));
+    }
+    if (row.joined && !g.collapsed) {
+      c.fill_rect(RectF{r.x + 16.5f, r.y - 1.0f, 1.0f, joined_below ? r.height + 2.0f : r.height - 6.0f},
+                  {}, st.border);
+    }
+    if (o.focused && g.collapsed) {
+      const float mx = m.on_left() ? g.x : g.x + g.width - 2.0f;
+      c.fill_rect(RectF{mx, r.y + 8.0f, 2.0f, r.height - 16.0f}, {}, st.accent);
+    }
+    const RectF ir{g.collapsed ? r.x + (r.width - 18.0f) * 0.5f : body.x + 8.0f, cy - 9.0f,
+                   18.0f, 18.0f};
+    program_icon(ir, o.app_id, o.name, o.dim ? 0.5f : 1.0f);
+    if (o.attention) attention_dot(ir.x + ir.width, ir.y + 1.0f);
+    if (!g.collapsed) {
+      const float tx = ir.x + ir.width + 11.0f;
+      text(tx, cy, o.name, 13.5f, o.dim ? st.muted_fg : st.fg, o.focused ? 500 : 400,
+           r.x + r.width - tx - (over ? 32.0f : 8.0f));
+    }
+    if (snap != nullptr) {
+      objects::PresentationHitEntry we;
+      we.element_id = "rail-win-" + sid;
+      we.bounds = objects::BoxF{body.x, body.y, body.width, body.height};
+      objects::LivePresentation lp;
+      lp.object_type = "giraffa/window";
+      lp.object_uri = "widget-surface://" + sid;
+      lp.label = o.name;
+      we.presentation = std::move(lp);
+      snap->entries.push_back(std::move(we));
+    }
+    if (over) {
+      const RectF cr{r.x + r.width - 30.0f, cy - 13.0f, 26.0f, 26.0f};
+      if (is_hover(close_id)) c.fill_rect(cr, Radii{6, 6, 6, 6}, with_alpha(st.fg, 0.12f));
+      icon_close(cr, is_hover(close_id) ? st.fg : st.muted_fg);
+      add_hit(cr, close_id, "Close " + o.name);
+    }
+  }
+
+  static std::pair<std::string, std::string> clock_and_date() {
+    const std::time_t tt =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+    localtime_r(&tt, &tm);
+    char date[32], clock[16];
+    std::strftime(date, sizeof(date), "%a %d %b", &tm);
+    std::snprintf(clock, sizeof(clock), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    return {clock, date};
+  }
+
+  /// The panel's own switch, Focus, Night Light and the clock; brightness and
+  /// "add widget" on a quiet line above them while the column is open.
+  void column_system(const RailLayout &g) {
+    const float y = g.system_top();
+    const float side = g.collapsed ? g.bar : 34.0f;
+    auto place = [&](int k) {
+      const float f = static_cast<float>(k);
+      return g.collapsed
+                 ? RectF{g.x + 3.0f, y + f * side + 3.0f, g.width - 6.0f, side - 6.0f}
+                 : RectF{g.x + 8.0f + f * (side + 2.0f), g.bottom - 42.0f, side, side};
+    };
+    auto icon_box = [](RectF b) {
+      return RectF{b.x + (b.width - 20.0f) * 0.5f, b.y + (b.height - 20.0f) * 0.5f, 20.0f,
+                   20.0f};
+    };
+    const RectF pr = place(0), fr = place(1), nr = place(2);
+    const bool unread =
+        g.collapsed && !m.quick.focus_mode && !m.notifications.empty();
+    std::string aria = g.collapsed ? "Show names" : "Icons only";
+    if (unread) aria += ", " + std::to_string(m.notifications.size()) + " unread";
+    column_button(pr, "btn-toggle-rail", std::move(aria));
+    icon_panel(pr, st.muted_fg);
+    if (unread) attention_dot(pr.x + pr.width * 0.5f + 9.0f, pr.y + 8.0f);
+    column_button(fr, "qs-focus", m.quick.focus_mode ? "Focus: On" : "Focus: Off");
+    icon_moon(icon_box(fr), m.quick.focus_mode ? st.accent : st.muted_fg);
+    column_button(nr, "qs-night-light",
+                  m.quick.night_light ? "Night Light: On" : "Night Light: Off");
+    icon_sun(icon_box(nr), m.quick.night_light ? st.accent : st.muted_fg);
+
+    const auto [clock, date] = clock_and_date();
+    if (g.collapsed) {
+      text_centered(RectF{g.x, g.bottom - RailLayout::kClockH - 2.0f, g.width,
+                          RailLayout::kClockH},
+                    clock, 13.0f, st.fg, 500);
+      return;
+    }
+    const float right = g.x + g.width - 16.0f;
+    text(right - text_width(clock, 17.0f, 500), g.bottom - 33.0f, clock, 17.0f, st.fg, 500);
+    text(right - text_width(date, 12.0f), g.bottom - 15.0f, date, 12.0f, st.muted_fg);
+
+    const float sy = y + RailLayout::kSliderH * 0.5f;
+    float slider_right = right;
+    if (!m.widget_catalog.empty()) {
+      const RectF wr{g.x + g.width - 36.0f, y, 28.0f, 28.0f};
+      column_button(wr, "btn-toggle-widget-picker", "Add widget", m.widget_picker_open);
+      text_centered(wr, "+", 15.0f, m.widget_picker_open ? st.accent : st.muted_fg);
+      slider_right = wr.x - 10.0f;
+    }
+    brightness_slider(g.x + 16.0f, slider_right - g.x - 16.0f, sy);
+  }
+
+  void column(const RailLayout &g) {
+    paint_gloss_overlay(RectF{g.x, g.top, g.width, g.bottom - g.top}, {}, 0.85f);
+
+    // 1) The launcher
+    {
+      const RectF r = g.launcher_rect();
+      const float cy = r.y + r.height * 0.5f;
+      c.fill_rect(r, Radii{8, 8, 8, 8}, with_alpha(st.fg, 0.07f));
+      column_button(r, "btn-apps-menu", "Apps and search (Ctrl+K)", m.search_open,
+                    g.collapsed);
+      const Color col = m.search_open ? st.accent : st.muted_fg;
+      if (g.collapsed) {
+        icon_search(r.x + r.width * 0.5f, cy, col);
+      } else {
+        icon_search(r.x + 19.0f, cy, col);
+        const float kw = text_width("Ctrl K", 12.0f);
+        text(r.x + 37.0f, cy, "Open anything", 13.5f, st.muted_fg, 400,
+             r.width - kw - 60.0f);
+        text(r.x + r.width - kw - 11.0f, cy, "Ctrl K", 12.0f, st.muted_fg);
+      }
+    }
+
+    // 2) Workspaces, the active one with its windows
+    if (!g.collapsed) {
+      drop_zone("rail-drop",
+                RectF{g.x, g.spaces_bottom(), g.width,
+                      std::max(40.0f, g.system_top() - g.spaces_bottom())},
+                {"giraffa/widget", "giraffa/app", "giraffa/rail-widget"});
+    }
+    for (std::size_t i = 0; i < m.boards.size(); ++i) {
+      if (!g.is_hidden(i)) space_name(g, i);
+    }
+    const auto rows = rail_rows(m);
+    const std::size_t cap = g.rows_shown();
+    const std::size_t shown = rows.size() > cap ? cap - 1 : rows.size();
+    for (std::size_t i = 0; i < shown; ++i) {
+      window_row(g, g.row_rect(i), rows[i], i + 1 < shown && rows[i + 1].joined);
+    }
+    if (shown < rows.size()) {
+      const RectF more = g.row_rect(shown);
+      column_button(more, "btn-overview", "Show all windows");
+      const std::string label = "+" + std::to_string(rows.size() - shown);
+      if (g.collapsed) text_centered(more, label, 12.0f, st.muted_fg);
+      else text(more.x + 8.0f, more.y + more.height * 0.5f, label + " more", 13.0f, st.muted_fg);
+      const bool waiting = std::any_of(
+          rows.begin() + static_cast<std::ptrdiff_t>(shown), rows.end(),
+          [&](const RailRow &row) { return row_info(row).attention; });
+      if (waiting) attention_dot(more.x + more.width - 8.0f, more.y + 8.0f);
+    }
+
+    column_system(g);
+    const float free_top = g.spaces_bottom();
+    const float free_bottom = tray(g, free_top);
+    if (!g.collapsed) panel_sections(g, free_top, free_bottom);
+  }
+
+  /// App-published items (PublishShellItem) above the system row: a line of
+  /// icons with values, or a stack of icons. Returns the edge above them.
+  float tray(const RailLayout &g, float free_top) {
+    const float bottom = g.collapsed ? g.system_top() - 4.0f : g.content_bottom();
+    const std::size_t n = std::min<std::size_t>(m.tray_items.size(), 4);
+    const float h = g.collapsed ? static_cast<float>(n) * 34.0f : 34.0f;
+    if (n == 0 || bottom - h < free_top) return bottom;
+    float x = g.x + g.inset();
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto &it = m.tray_items[i];
+      const std::string val =
+          g.collapsed ? std::string{} : fit(it.value, 12.0f, 70.0f);
+      const float w = g.collapsed ? g.width - 2.0f * g.inset()
+                                  : 34.0f + (val.empty() ? 0.0f : text_width(val, 12.0f) + 6.0f);
+      const RectF r{x, bottom - h + (g.collapsed ? static_cast<float>(i) * 34.0f : 0.0f), w,
+                    32.0f};
+      if (!g.collapsed && r.x + r.width > g.x + g.width - g.inset()) break;
+      column_button(r, it.hit_id, it.value.empty() ? it.label : (it.label + ": " + it.value),
+                    it.active);
+      const float ix = g.collapsed ? r.x + (r.width - 20.0f) * 0.5f : r.x + 7.0f;
+      icon_named(RectF{ix, r.y + 6.0f, 20.0f, 20.0f}, it.icon, it.label,
+                 it.active ? st.accent : st.muted_fg, it.active);
+      if (!val.empty()) text(r.x + 31.0f, r.y + 16.0f, val, 12.0f, st.muted_fg);
+      if (!g.collapsed) x += w + 2.0f;
+    }
+    return bottom - h - 4.0f;
+  }
+
   // ---- Topmost Global Search & Launcher Overlay (Ctrl+K) ------------------
 
   /// Names sliding out beside the icons of the collapsed panel. Icons and
   /// numbers stay where they are, so nothing moves under the pointer.
   void peek_panel(float W, float H) {
-    const RailLayout g{W - m.rail_width, m.top_height, m.rail_width, H,
-                       true,             m.boards.size(), 0};
-    const float x0 = W - RailLayout::kPeekW;
-    const RectF box{x0, g.top, RailLayout::kPeekW - g.width, H - g.top};
-    const Radii rad{10.0f, 0.0f, 0.0f, 0.0f};
-    c.draw_box_shadow(BoxShadow{box, rad, -6, 0, 24, 0, Color{0, 0, 0, 90}, false});
+    const RailLayout g = rail_layout_of(m, W, H);
+    const bool left = m.on_left();
+    const RectF box{left ? g.width : W - RailLayout::kPeekW, g.top,
+                    RailLayout::kPeekW - g.width, H - g.top};
+    const Radii rad{m.column ? 0.0f : 10.0f, 0.0f, 0.0f, 0.0f};
+    c.draw_box_shadow(
+        BoxShadow{box, rad, left ? 6.0f : -6.0f, 0, 24, 0, Color{0, 0, 0, 90}, false});
     surface(box, rad, GlassTint::Pop, st.shell_bg);
 
     auto label = [&](float y, float h, const std::string &id, const std::string &name,
@@ -1485,14 +1792,16 @@ struct ShellSurfaceContent::Painter {
       if (a > 0.0f) c.fill_rect(r, {}, with_alpha(st.fg, a));
       const int weight = strong ? 500 : 400;
       const std::string t = fit(name, 12.5f, r.width - 16.0f, weight);
-      text(r.x + r.width - text_width(t, 12.5f, weight) - 4.0f, y + h * 0.5f, t, 12.5f,
-           col, weight);
+      text(left ? r.x + 8.0f : r.x + r.width - text_width(t, 12.5f, weight) - 4.0f,
+           y + h * 0.5f, t, 12.5f, col, weight);
       add_hit(r, id, name);
     };
     for (std::size_t i = 0; i < m.boards.size(); ++i) {
       const auto &b = m.boards[i];
+      if (g.is_hidden(i)) continue;
       label(g.board_rect(i).y, RailLayout::kBoardH, "board-" + b.id, b.name,
-            b.active || b.window_count > 0 ? st.fg : st.muted_fg, b.active);
+            b.active || (!m.column && b.window_count > 0) ? st.fg : st.muted_fg,
+            b.active);
     }
     const auto rows = rail_rows(m);
     const std::size_t cap = g.row_capacity();
@@ -1503,14 +1812,21 @@ struct ShellSurfaceContent::Painter {
       label(r.y, r.height, o.id, o.name, o.dim ? st.muted_fg : st.fg, o.focused,
             o.focused);
     }
-    label(g.system_top(), g.top, "qs-focus", "Focus", st.muted_fg, false);
-    label(g.system_top() + g.top, g.top, "qs-night-light", "Night Light", st.muted_fg,
-          false);
+    float sy = g.system_top();
+    if (m.column) {
+      const RectF lr = g.launcher_rect();
+      label(lr.y, lr.height, "btn-apps-menu", "Open anything", st.muted_fg, false);
+      label(sy, g.bar, "btn-toggle-rail", "Keep names open", st.muted_fg, false);
+      sy += g.bar;
+    }
+    label(sy, g.bar, "qs-focus", "Focus", st.muted_fg, false);
+    label(sy + g.bar, g.bar, "qs-night-light", "Night Light", st.muted_fg, false);
 
     // The latest notifications, if the list leaves room for them.
     constexpr float kNotifH = 44.0f;
     const std::size_t used_rows = rows.size() > cap ? cap : shown;
-    const float room = g.system_top() - 8.0f - g.row_rect(used_rows).y;
+    const float used = m.column ? g.spaces_bottom() : g.row_rect(used_rows).y;
+    const float room = g.system_top() - 8.0f - used;
     const std::size_t n = std::min({m.notifications.size(), std::size_t{3},
                                     static_cast<std::size_t>(std::max(0.0f, room / kNotifH))});
     for (std::size_t i = 0; i < n; ++i) {
@@ -1523,8 +1839,15 @@ struct ShellSurfaceContent::Painter {
 
   /// Workspace numbers repainted above a window that is dragged over them.
   void window_drop_boards(float W, float H) {
-    const RailLayout g{W - m.rail_width, m.top_height,    m.rail_width, H,
-                       m.rail_collapsed, m.boards.size(), 0};
+    const RailLayout g = rail_layout_of(m, W, H, docked_widgets());
+    if (m.column) {
+      if (drop_board) {
+        const RectF r = g.board_rect(*drop_board);
+        c.fill_rect(RectF{r.x + g.inset(), r.y, r.width - 2.0f * g.inset(), r.height},
+                    Radii{7, 7, 7, 7}, with_alpha(st.accent, 0.32f));
+      }
+      return;
+    }
     surface(RectF{g.x, g.top, g.width, g.list_top() - g.top}, {}, GlassTint::Shell,
             st.shell_bg);
     int number = 0;
@@ -1541,7 +1864,7 @@ struct ShellSurfaceContent::Painter {
       w = std::max(w, text_width(label, 12.5f) + 32.0f);
     }
     const float h = static_cast<float>(items.size()) * 32.0f + 10.0f;
-    const RectF box{std::clamp(x - w, 4.0f, std::max(4.0f, W - w - 4.0f)),
+    const RectF box{std::clamp(m.on_left() ? x : x - w, 4.0f, std::max(4.0f, W - w - 4.0f)),
                     std::clamp(y, 4.0f, std::max(4.0f, H - h - 4.0f)), w, h};
     const Radii rad{8, 8, 8, 8};
     add_hit(RectF{0.0f, 0.0f, W, H}, "menu-scrim", "Close menu");
@@ -1674,8 +1997,9 @@ bool ShellSurfaceContent::overlay_captures(float x, float y) const {
   if (!m_Model) return false;
   if (m_Model->search_open || m_Menu.has_value()) return true;
   // The strip itself is never covered by windows; only the names are ours.
-  return m_Peek && m_Model->rail_collapsed && y >= m_Model->top_height &&
-         x >= m_W - RailLayout::kPeekW && x < m_W - m_Model->rail_width;
+  return m_Peek && m_Model->rail_collapsed &&
+         m_Model->over_panel(x, y, m_W, RailLayout::kPeekW) &&
+         !m_Model->over_panel(x, y, m_W);
 }
 
 std::optional<std::size_t>
@@ -1686,12 +2010,17 @@ ShellSurfaceContent::window_drag_over(float x, float y, bool dragging) {
     model = m_Model;
   }
   std::optional<std::size_t> over;
-  const bool on_rail = model && x >= m_W - model->rail_width && y >= model->top_height;
+  const bool on_rail = model && model->over_panel(x, y, m_W);
   if (on_rail) {
-    const RailLayout g{m_W - model->rail_width, model->top_height, model->rail_width,
-                       m_H, model->rail_collapsed, model->boards.size(), 0};
+    const auto docked = static_cast<std::size_t>(
+        std::count_if(model->rail.begin(), model->rail.end(), [](const RailCard &rc) {
+          return rc.kind == RailCardKind::Morphed;
+        }));
+    const RailLayout g = rail_layout_of(*model, m_W, m_H, docked);
     for (std::size_t i = 0; i < model->boards.size(); ++i) {
       const RectF r = g.board_rect(i);
+      // In the column a window let go over its own workspace snaps to the edge.
+      if (model->column && model->boards[i].active) continue;
       if (!model->boards[i].locked && x >= r.x && x < r.x + r.width && y >= r.y &&
           y < r.y + r.height) {
         over = i;
@@ -1796,7 +2125,9 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   //    is not scaled anew) while the panel moves.
   const bool glassy = m.style.glass && m_SharedResources != nullptr;
   const RectF full{0, 0, m_W, m_H};
-  const RectF area = glassy ? full : RectF{0, m.top_height, m_W - shut_w, m_H - m.top_height};
+  const float top = m.panel_top();
+  const float left_shut = m.on_left() ? shut_w : 0.0f;
+  const RectF area = glassy ? full : RectF{left_shut, top, m_W - shut_w, m_H - top};
   const ImageBitmap *wallpaper = nullptr;
   ImageId wallpaper_id = 0;
   RectF img_dst = area;
@@ -1827,17 +2158,19 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     canvas.draw_image(cid, img_dst, Radii{}, 1.0f);
   };
 
-  // 2) The stage, and the `┐` of bar and panel around it
-  const RectF stage{0, m.top_height, m_W - rail_w, m_H - m.top_height};
-  const float R = glassy ? 0.0f : m.style.inner_radius;
+  // 2) The stage, and the column beside it or the `┐` of bar and panel around it
+  const RectF stage{m.on_left() ? rail_w : 0.0f, top, m_W - rail_w, m_H - top};
+  const RectF rail_r{m.on_left() ? 0.0f : m_W - rail_w, top, rail_w, m_H - top};
+  const float R = glassy || m.column ? 0.0f : m.style.inner_radius;
   const Radii stage_r{0, R, 0, 0};
   if (glassy) {
     canvas.fill_rect(full, {}, m.style.canvas_bg);
     if (wallpaper != nullptr) paint_wallpaper();
     else m_SharedResources->glass().paint_gradient(canvas);
-    p.surface(RectF{0, 0, m_W, m.top_height}, {}, GlassTint::Shell, m.style.shell_bg);
-    p.surface(RectF{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height}, {},
-              GlassTint::Shell, m.style.shell_bg);
+    if (!m.column) {
+      p.surface(RectF{0, 0, m_W, m.top_height}, {}, GlassTint::Shell, m.style.shell_bg);
+    }
+    p.surface(rail_r, {}, GlassTint::Shell, m.style.shell_bg);
   } else {
     canvas.fill_rect(full, {}, m.style.shell_bg);
     canvas.fill_rect(stage, stage_r, m.style.canvas_bg);
@@ -1859,14 +2192,17 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     de.element_id = "stage-wallpaper";
     de.bounds = objects::BoxF{stage.x, stage.y, stage.width, stage.height};
     de.accepted_drop_types = {"image/png", "image/jpeg", "image/svg+xml",
-                              "giraffa/fs.file", "giraffa/dock-pin", "giraffa/window",
-                              "giraffa/rail-widget"};
+                              "giraffa/fs.file", "giraffa/rail-widget"};
+    if (!m.column) { // drag a pinned program off the panel to unpin it
+      de.accepted_drop_types.insert(de.accepted_drop_types.end(),
+                                    {"giraffa/dock-pin", "giraffa/window"});
+    }
     snap->entries.push_back(std::move(de));
   }
 
   canvas.save();
   canvas.clip_rect(stage);
-  if (!glassy) {
+  if (!glassy && !m.column) {
     const RectF sr{stage.x - 1.0f, stage.y, stage.width + 1.0f,
                    stage.height + 1.0f};
     canvas.draw_borders(sr, uniform_border(1.0f, m.style.border, stage_r));
@@ -1878,10 +2214,9 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   p.stage_body(stage);
   canvas.restore();
 
-  p.top_bar(m_W);
-  const RectF rail_r{m_W - rail_w, m.top_height, rail_w, m_H - m.top_height};
+  if (!m.column) p.top_bar(m_W);
   if (!sliding) {
-    p.rail(rail_r);
+    p.panel(rail_r);
   } else {
     const float open = (rail_w - shut_w) / (m_OpenWidth - shut_w);
     ShellModel old = m;
@@ -1893,7 +2228,7 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     auto layer = [&](Painter &painter, const ShellModel &look) {
       const float alpha = look.rail_collapsed ? 1.0f - open : open;
       canvas.push_layer(rail_r, alpha);
-      painter.rail(RectF{rail_r.x, rail_r.y, look.rail_width, rail_r.height});
+      painter.panel(RectF{rail_r.x, rail_r.y, look.rail_width, rail_r.height});
       canvas.pop_layer();
     };
     layer(fading, old);
@@ -1902,8 +2237,8 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   }
   m_Tooltip = std::move(p.active_tooltip); // painted above the windows
   update_peek(m.rail_collapsed);
-  if (m.rail_collapsed && m_Tooltip && m_Tooltip->first.y >= m.top_height &&
-      m_Tooltip->first.x >= m_W - m.rail_width) {
+  if (m.rail_collapsed && m_Tooltip &&
+      m.over_panel(m_Tooltip->first.x, m_Tooltip->first.y, m_W)) {
     m_Tooltip.reset(); // the panel answers with names instead (peek_panel)
   }
 
@@ -2004,8 +2339,8 @@ ShellSurfaceContent::on_pointer_move(float x, float y, std::uint32_t mods) {
   {
     std::lock_guard lock(m_ModelMutex);
     const float w = m_Peek ? RailLayout::kPeekW : (m_Model ? m_Model->rail_width : 0.0f);
-    track_rail_hover(m_Model && m_Model->rail_collapsed && y >= m_Model->top_height &&
-                     x >= m_W - w);
+    track_rail_hover(m_Model && m_Model->rail_collapsed &&
+                     m_Model->over_panel(x, y, m_W, w));
   }
 
   // Live slider dragging (brightness)

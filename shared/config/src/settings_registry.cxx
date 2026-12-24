@@ -413,21 +413,41 @@ std::vector<SettingsPage> shell_settings_pages(const std::vector<std::string> &t
                                   "Side of the title bar with close / minimize / maximize.",
                                   K::Choice, "left", {"left", "right"}));
   win.fields.push_back(make_field("window.chrome", "grouping_policy", "Automatic grouping",
-                                  "Windows are grouped by hand with Shift+drag; this "
-                                  "can also group them automatically.",
+                                  "Tabs are made by hand: drop a window's row on another "
+                                  "one, or Shift+drag the window. This can also make "
+                                  "them automatically.",
                                   K::Choice, "none", {"none", "same_app", "all"}));
   win.fields.push_back(make_field("window.chrome", "focus_accent_active_only",
                                   "Accent only the active window",
                                   "Inactive windows get a neutral title bar.", K::Bool,
                                   "true"));
-  win.fields.push_back(make_field("panel", "merge_maximized_header",
-                                  "Merge maximized title bar into the top panel", "",
-                                  K::Bool, "true"));
-  win.fields.push_back(make_field("panel", "merged_header_align", "Merged title alignment",
-                                  "", K::Choice, "left", {"left", "center"}));
-  win.fields.push_back(make_field("panel", "auto_collapse_widgets_on_max",
-                                  "Collapse the side panel for maximized windows", "",
-                                  K::Bool, "true"));
+  SettingField layout = make_field("panel", "layout", "Panel",
+                                   "One column over the whole height, or a top bar "
+                                   "joined with a side panel.",
+                                   K::Choice, "column", {"column", "corner"});
+  layout.choice_labels = {"One column", "Top bar and side panel"};
+  win.fields.push_back(std::move(layout));
+  auto with = [](SettingField f, const char *value) {
+    f.show_if_key = "layout";
+    f.show_if_value = value;
+    return f;
+  };
+  SettingField side = make_field("panel", "side", "Side of the column", "", K::Choice,
+                                 "left", {"left", "right"});
+  side.choice_labels = {"Left", "Right"};
+  win.fields.push_back(with(std::move(side), "column"));
+  win.fields.push_back(with(make_field("panel", "merge_maximized_header",
+                                       "Merge maximized title bar into the top panel", "",
+                                       K::Bool, "true"),
+                            "corner"));
+  win.fields.push_back(with(make_field("panel", "merged_header_align",
+                                       "Merged title alignment", "", K::Choice, "left",
+                                       {"left", "center"}),
+                            "corner"));
+  win.fields.push_back(with(make_field("panel", "auto_collapse_widgets_on_max",
+                                       "Collapse the side panel for maximized windows",
+                                       "", K::Bool, "true"),
+                            "corner"));
   pages.push_back(std::move(win));
 
   SettingsPage kb;

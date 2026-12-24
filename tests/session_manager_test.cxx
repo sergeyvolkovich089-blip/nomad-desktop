@@ -34,12 +34,16 @@ void check_w(bool ok, const char *expr, int line) {
 }
 #define CHECK_W(expr) check_w((expr), #expr, __LINE__)
 
-wm::SessionManager make_test_session() {
+wm::SessionManager make_test_session(const std::string &layout = "corner",
+                                     const std::string &side = "left") {
   const std::string root = GIRAFFA_PROJECT_ROOT;
   config::SessionConfig cfg;
   const bool cfg_ok =
       config::SessionConfig::load_file(root + "/config/session.conf", cfg);
   assert(cfg_ok);
+  assert(cfg.column_panel() && cfg.panel_on_left()); // what the desktop starts with
+  cfg.panel_layout = layout;
+  cfg.panel_side = side;
 
   const std::string themes_dir = root + "/" + cfg.themes_dir;
   auto themes = config::ThemePack::list_available_themes(themes_dir);
@@ -687,6 +691,117 @@ void test_overlay_input_goes_past_windows() {
   closed->search_open = false;
   shell->set_model(closed);
   CHECK_W(clicked().empty()); // closed: the window gets the click
+}
+
+void test_column_panel() {
+  // One panel over the whole height: windows get everything beside it.
+  for (const char *side : {"left", "right"}) {
+    auto sm = make_test_session("column", side);
+    const bool left = std::string_view(side) == "left";
+    sm.set_viewport(1440, 900);
+    const float w = static_cast<float>(sm.config().panel_right_collapsed_width());
+    const auto shut = sm.compute_workarea();
+    CHECK_W(shut.x == (left ? w : 0.0f) && shut.y == 0.0f);
+    CHECK_W(shut.width == 1440.0f - w && shut.height == 900.0f);
+    (void)sm.handle_shell_click("btn-toggle-rail");
+    const auto open = sm.compute_workarea();
+    CHECK_W(open.x == (left ? 252.0f : 0.0f) && open.width == 1440.0f - 252.0f);
+    const auto m = sm.build_shell_model();
+    CHECK_W(m->column && m->panel_left == left && !m->merged.active);
+  }
+
+  auto sm = make_test_session("column");
+  sm.set_viewport(1440, 900);
+  (void)sm.handle_shell_click("btn-toggle-rail");
+  raster::RasterEngine engine;
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  w.workspaces().configure_boards(sm.config().boards);
+  auto apply = [&](const std::vector<wm::SessionAction> &acts) {
+    for (const auto &a : acts) (void)wm::apply_wm_action(a, engine, w, 9000);
+    for (const auto &hk : w.drain_shell_hooks()) {
+      for (const auto &a : sm.handle_shell_hook(hk)) {
+        (void)wm::apply_wm_action(a, engine, w, 9000);
+      }
+    }
+  };
+  auto open = [&](raster::SurfaceId id, const std::string &title, const std::string &app) {
+    raster::WindowCreateParams wp;
+    wp.id = id;
+    wp.title = title;
+    wp.app_id = app;
+    wp.geometry = raster::RectF{400, 100, 500, 300};
+    (void)engine.scene().create_window(wp, nullptr);
+    w.manage_window(id);
+    apply(sm.on_window_created(id, title, app));
+  };
+
+  // Of three empty workspaces only the active one is worth showing.
+  auto visible = [&] {
+    std::vector<std::string> names;
+    for (const auto &b : sm.build_shell_model()->boards) {
+      if (!b.hidden) names.push_back(b.name);
+    }
+    return names;
+  };
+  using Names = std::vector<std::string>;
+  CHECK_W(sm.config().boards.size() == 3);
+  CHECK_W(visible() == Names{"New space"});
+
+  // A workspace is called after its first program until the user names it.
+  open(31, "Mozilla", "org.mozilla.firefox");
+  CHECK_W((visible() == Names{"Firefox", "New space"}));
+  open(32, "Other", "other");
+  CHECK_W((visible() == Names{"Firefox", "New space"}));
+  apply(sm.handle_shell_click("board-ws1")); // active: rename in place
+  std::vector<wm::SessionAction> acts;
+  (void)sm.handle_rename_input(input::KeyInputEvent{.key = input::KeyCode::Enter}, acts);
+  CHECK_W(sm.space_names().empty()); // left as it was: still automatic
+  apply(sm.handle_shell_click("board-ws1"));
+  for (int i = 0; i < 7; ++i) {
+    (void)sm.handle_rename_input(input::KeyInputEvent{.key = input::KeyCode::Backspace}, acts);
+  }
+  (void)sm.handle_rename_input(input::TextInputEvent{"Диплом"}, acts);
+  (void)sm.handle_rename_input(input::KeyInputEvent{.key = input::KeyCode::Enter}, acts);
+  CHECK_W((visible() == Names{"Диплом", "New space"}));
+  CHECK_W(sm.space_names() == Names{"Диплом"});
+
+  // The names survive a restart, and there is always an empty one to go to.
+  auto next = make_test_session("column");
+  next.restore_space_names({"Диплом", "", "", "Почта"});
+  CHECK_W(next.config().boards.size() == 5 && next.space_title(3) == "Почта");
+  Names again;
+  for (const auto &b : next.build_shell_model()->boards) {
+    if (!b.hidden) again.push_back(b.name);
+  }
+  CHECK_W((again == Names{"Диплом", "New space", "Почта"}));
+
+  // Maximized windows keep their own title bars, several at a time, and follow
+  // the panel's width on every workspace.
+  auto maximize = [&](raster::SurfaceId id) {
+    engine.scene().set_window_focused(id);
+    (void)w.process_input(input::KeyInputEvent{.key = input::KeyCode::Up,
+                                               .modifiers = input::ModSuper});
+    apply({});
+  };
+  maximize(31);
+  apply(sm.handle_shell_click("board-ws2"));
+  open(33, "Notes", "notes");
+  maximize(33);
+  for (const raster::SurfaceId id : {31, 33}) {
+    const auto *win = engine.scene().find_window(id);
+    CHECK_W(win->maximized && win->decoration == protocol::DecorationMode::Themed);
+  }
+  CHECK_W(sm.maximized_surface() == 0 && !sm.build_shell_model()->merged.active);
+  CHECK_W(w.toggle_maximized(33)); // back to where it was
+  CHECK_W(!engine.scene().find_window(33)->maximized);
+  CHECK_W(engine.scene().find_window(33)->geometry.width == 500.0f);
+  CHECK_W(w.toggle_maximized(33) && !w.toggle_maximized(777));
+  CHECK_W(!sm.build_shell_model()->rail_collapsed); // stays as the user left it
+  apply(sm.handle_shell_click("btn-toggle-rail"));
+  for (const raster::SurfaceId id : {31, 33}) {
+    const auto g = engine.scene().find_window(id)->geometry;
+    CHECK_W(g.x == 40.0f && g.y == 0.0f && g.width == 1400.0f && g.height == 900.0f);
+  }
 }
 
 void test_moving_windows_between_workspaces() {
@@ -1729,6 +1844,7 @@ int main() {
   test_panel_programs_follow_the_workspace();
   test_tab_groups_and_launcher_grid();
   test_overlay_input_goes_past_windows();
+  test_column_panel();
   test_moving_windows_between_workspaces();
   test_layout_menu_on_maximize_button();
   test_attention_dot();

@@ -109,7 +109,18 @@ struct SessionConfig {
   std::string wallpaper_url;
   std::uint32_t wallpaper_url_refresh_hours = 0;
 
-  // [panel] — Monolithic mirrored-L (┐) panel
+  // [panel]
+  /// "column": one panel over the whole height of `panel_side`; windows reach
+  /// the top of the screen and keep their own title bars, maximized ones too.
+  /// "corner": the older `┐`, a top bar joined with a panel on the right.
+  std::string panel_layout = "column";
+  std::string panel_side = "left"; // left | right (column only)
+  [[nodiscard]] bool column_panel() const noexcept {
+    return panel_layout != "corner";
+  }
+  [[nodiscard]] bool panel_on_left() const noexcept {
+    return column_panel() && panel_side != "right";
+  }
   std::uint32_t panel_top_height = 40;
   std::uint32_t panel_right_width = 236;
   std::uint32_t panel_inner_corner_radius = 24;
@@ -120,8 +131,16 @@ struct SessionConfig {
     return panel_top_height;
   }
   bool merge_maximized_header = true;
+  /// There is no top bar to merge into next to a column.
+  [[nodiscard]] bool merges_maximized_header() const noexcept {
+    return merge_maximized_header && !column_panel();
+  }
   std::string merged_header_align = "left"; // left | center
   bool auto_collapse_widgets_on_max = true;
+  /// The column names the windows, so it stays as wide as the user left it.
+  [[nodiscard]] bool collapses_panel_on_max() const noexcept {
+    return auto_collapse_widgets_on_max && !column_panel();
+  }
   std::vector<std::string> panel_widgets;
 
   // [window.chrome]

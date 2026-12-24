@@ -225,6 +225,7 @@ int main(int argc, char **argv) {
     if (doc.parse(std::string(bytes->begin(), bytes->end()))) {
       session.restore_rail_collapsed(
           doc.get_bool_or("panel", "collapsed", session.rail_collapsed()));
+      session.restore_space_names(doc.get_string_list("spaces", "names"));
     }
   }
   const auto flow_transformers =
@@ -765,11 +766,15 @@ int main(int argc, char **argv) {
   std::vector<std::pair<bool, std::string>> save_results;
 
   bool saved_rail_collapsed = session.rail_collapsed_choice();
+  std::vector<std::string> saved_space_names = session.space_names();
   auto refresh_shell_locked = [&]() {
-    if (session.rail_collapsed_choice() != saved_rail_collapsed) {
+    if (session.rail_collapsed_choice() != saved_rail_collapsed ||
+        session.space_names() != saved_space_names) {
       saved_rail_collapsed = session.rail_collapsed_choice();
+      saved_space_names = session.space_names();
       config::ConfigDocument doc;
       doc.set_bool("panel", "collapsed", saved_rail_collapsed);
+      doc.set_string_list("spaces", "names", saved_space_names);
       const std::string text = doc.serialize();
       (void)host_vfs->write_bytes(
           panel_state_path.string(),
