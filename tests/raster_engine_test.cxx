@@ -650,6 +650,28 @@ void test_native_shell_surface() {
   dl.clear();
   shell.paint(dl, raster::RectF{0, 0, 1280, 720});
   CHECK(click_scan(250, 1000, "btn-merged-close"));
+
+  // Buttons on the right stay put whatever the title and the tray are.
+  auto close_rect = [&](const char *title, bool tray) {
+    auto r = std::make_shared<raster::ShellModel>(*m2);
+    r->merged.buttons_left = false;
+    r->merged.title = title;
+    if (tray) r->tray_items = {{"ext-item:1", "build", "Build", "12/12 OK", true}};
+    shell.set_model(r);
+    raster::DisplayList d;
+    shell.paint(d, raster::RectF{0, 0, 1280, 720});
+    raster::RectF close{}, item{};
+    for (const auto &h : shell.hits()) {
+      if (h.id == "btn-merged-close") close = h.rect;
+      if (h.id == "ext-item:1") item = h.rect;
+    }
+    CHECK(!close.empty() && (!tray || item.x + item.width <= close.x));
+    return close;
+  };
+  const auto at = close_rect("A", false);
+  CHECK(at.x > 900.0f && at.y == 0.0f);
+  CHECK(close_rect("A much longer document title.txt", false).x == at.x);
+  CHECK(close_rect("A", true).x == at.x);
   std::cout << "   [PASS] native shell: clicks, drop targets, merged header\n";
 }
 

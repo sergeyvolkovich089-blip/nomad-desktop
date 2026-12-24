@@ -591,6 +591,15 @@ struct ShellSurfaceContent::Painter {
       rx -= 10.0f;
     }
 
+    // A maximized window's buttons on the right keep one place: titles, tabs
+    // and tray items come and go to the left of them.
+    float buttons_x = 0.0f;
+    if (m.merged.active && !m.merged.buttons_left) {
+      rx -= merged_buttons_width();
+      buttons_x = rx;
+      rx -= 8.0f;
+    }
+
     // App-published tray items (PublishShellItem), capped so they never
     // push the window header off the bar.
     {
@@ -622,18 +631,24 @@ struct ShellSurfaceContent::Painter {
     }
     if (m.merged.active) {
       const float x = bar + 4.0f;
-      (void)merged_header(x, std::max(0.0f, rx - x - 12.0f), cy);
+      merged_header(x, std::max(0.0f, rx - x - 12.0f), cy, buttons_x);
     }
   }
 
-  float merged_header(float x, float avail, float cy) {
+  float merged_buttons_width() const {
+    return st.aqua_buttons ? 3.0f * 20.0f + 2.0f * 6.0f : 3.0f * 32.0f;
+  }
+
+  /// Tabs and app widgets within `avail`; the window buttons in front of them,
+  /// or at `buttons_x` when they are on the right.
+  void merged_header(float x, float avail, float cy, float buttons_x) {
     const auto &mh = m.merged;
     const float h = m.top_height;
     const float y = cy - h * 0.5f;
     const bool aqua = st.aqua_buttons;
     const float btn_w = aqua ? 20.0f : 32.0f;
     const float btn_pad = aqua ? 6.0f : 0.0f;
-    const float btns_total = btn_w * 3.0f + btn_pad * 2.0f;
+    const float btns_total = mh.buttons_left ? merged_buttons_width() : 0.0f;
 
     std::vector<ShellTab> tabs = mh.tabs;
     if (tabs.empty()) tabs.push_back(ShellTab{0, mh.title, {}, true, mh.primary_bg});
@@ -690,11 +705,11 @@ struct ShellSurfaceContent::Painter {
       app_widgets.push_back(std::move(a));
     }
     const float total = btns_total + tabs_w + widgets_w;
-    if (btns_total > avail) return 0.0f;
+    if (btns_total > avail) return;
     if (!mh.align_left) {
       x += (avail - total) * 0.5f;
     }
-    const float bx = mh.buttons_left ? (x + btn_pad) : (x + tabs_w + widgets_w + btn_pad);
+    const float bx = (mh.buttons_left ? x : buttons_x) + btn_pad;
     float tx = mh.buttons_left ? (x + btns_total) : x;
     for (std::size_t i = 0; i < tabs.size(); ++i) {
       const ShellTab &t = tabs[i];
@@ -797,7 +812,6 @@ struct ShellSurfaceContent::Painter {
       }
       add_hit(r, id, aria, false);
     }
-    return total;
   }
 
   // ---- Desktop Stage & Desktop Widgets (Clock + Filer Sync + Pins) --------
