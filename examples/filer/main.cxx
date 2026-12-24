@@ -583,6 +583,7 @@ constexpr std::string_view kFilerCss = R"(
 .insp-left { display: flex; flex-direction: row; align-items: center; gap: 10px; flex-grow: 1; }
 .insp-thumb { width: 42px; height: 32px; border-radius: 4px; }
 .insp-meta { display: flex; flex-direction: column; gap: 2px; }
+.left-out { padding: 10px 6px; }
 .empty-pane {
   display: flex;
   flex-direction: column;
@@ -618,6 +619,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
                              const std::vector<PlaceItem> &places,
                              const std::vector<vfs::DirEntry> &all_visible,
                              const std::vector<vfs::DirEntry> &shown_entries,
+                             std::size_t left_out,
                              const std::vector<vfs::TrashedItem> &trashed_items,
                              std::string_view policy_name,
                              std::vector<std::string> &out_crumbs) {
@@ -837,6 +839,10 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
     h << "</div>";
   }
 
+  if (left_out > 0) {
+    h << "<div class=\"g-caption left-out\">" << left_out
+      << " more not shown. Use the filters or a subfolder to see them.</div>";
+  }
   h << "</div></div>";
 
   // Selection inspector strip
@@ -909,7 +915,9 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
     h << "<div class=\"g-statusbar\"><span class=\"g-caption\">"
       << escape_html(st.status_note) << "</span>";
     if (!trashed_items.empty()) {
-      h << "<div id=\"btn-restore\" class=\"g-btn g-btn-sm\">Restore ("
+      // Say which one: it is the last file trashed here, not the last by name.
+      h << "<div id=\"btn-restore\" class=\"g-btn g-btn-sm\">Restore "
+        << escape_html(truncate_utf8(trashed_items.back().display_name, 28)) << " ("
         << trashed_items.size() << ", " << policy_name << ")</div>";
     }
     h << "</div>";
@@ -1148,7 +1156,9 @@ int main(int argc, char **argv) {
   const auto places = build_places(abs_root);
   std::vector<vfs::DirEntry> all_visible;
   std::vector<vfs::DirEntry> shown_entries;
+  std::size_t left_out = 0;
   std::vector<vfs::TrashedItem> trashed_items;
+  std::vector<std::string> trash_order; // storage paths, as trashed in this window
   filer::AppsViewState apps_view;
   filer::AppsRender apps_render;
   std::vector<std::string> crumb_paths;
@@ -1250,9 +1260,15 @@ int main(int argc, char **argv) {
             }
             return to_lower_ascii(a.name) < to_lower_ascii(b.name);
           });
+      // One document holds the whole list, and the shell takes 16 MiB at most:
+      // past that the window would keep showing the folder before this one.
+      constexpr std::size_t kMaxShown = 2000;
+      left_out = shown_entries.size() > kMaxShown ? shown_entries.size() - kMaxShown : 0;
+      shown_entries.resize(shown_entries.size() - left_out);
       trashed_items = trash_policy->list_trashed(state.current_dir);
+      vfs::sort_by_trashing(trashed_items, trash_order);
       html = build_filer_html(*vfs_backend, *thumbnail_backend, state, places,
-                              all_visible, shown_entries, trashed_items,
+                              all_visible, shown_entries, left_out, trashed_items,
                               trash_policy->policy_name(), crumb_paths);
     }
     (void)surface.load_document(html, filer_css);
@@ -1534,6 +1550,7 @@ int main(int argc, char **argv) {
       if (auto item = trash_policy->move_to_trash(target)) {
         (void)conn.update_presentation_state("file://" + target, /*stale=*/true);
         state.status_note = "Trashed " + item->display_name;
+        trash_order.push_back(item->storage_path);
         state.selected_path.clear();
       } else {
         state.status_note = "Could not move to Trash";
@@ -1567,6 +1584,8 @@ int main(int argc, char **argv) {
         (void)conn.update_presentation_state("file://" + last.original_path,
                                              /*stale=*/false);
         state.status_note = "Restored " + last.display_name;
+      } else if (vfs_backend->exists(last.original_path)) {
+        state.status_note = "Could not restore: " + last.display_name + " exists already";
       } else {
         state.status_note = "Could not restore " + last.display_name;
       }

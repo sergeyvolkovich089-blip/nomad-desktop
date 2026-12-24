@@ -307,6 +307,38 @@ void test_overrides_layer() {
   std::cout << "   [PASS] overrides win, base file untouched\n";
 }
 
+// Settings keeps its pages in memory; the shell writes the same file meanwhile.
+void test_saves_only_changes() {
+  config::ConfigDocument disk;
+  disk.set_string("wallpaper", "mode", "carousel");
+  disk.set_string("mine", "unknown", "kept");
+  auto m = make_model();
+  for (auto &ps : m.pages) settings::load_page(ps, ps.page.owner_app_id.empty() ? disk : config::ConfigDocument{});
+
+  disk.set_string("wallpaper", "mode", "manual"); // dropped an image on the desktop
+  std::size_t with_theme = m.pages.size();
+  for (std::size_t i = 0; i < m.pages.size(); ++i) {
+    for (const auto &f : m.pages[i].page.fields) {
+      if (f.section == "session" && f.key == "theme") {
+        CHECK(config::set_field_value(m.pages[i].doc, f, "giraffa-dark"));
+        with_theme = i;
+      }
+    }
+  }
+  CHECK(with_theme < m.pages.size());
+  for (auto &ps : m.pages) {
+    if (ps.page.owner_app_id.empty()) disk = settings::with_changes(ps, std::move(disk));
+  }
+  CHECK(disk.get_string("session", "theme") == "giraffa-dark");
+  CHECK(disk.get_string("wallpaper", "mode") == "manual");
+  CHECK(disk.get_string("mine", "unknown") == "kept");
+
+  settings::load_page(m.pages[with_theme], disk); // what is shown next
+  CHECK(!m.pages[with_theme].doc.has("mine", "unknown"));
+  CHECK(m.pages[with_theme].doc.get_string("session", "theme") == "giraffa-dark");
+  std::cout << "   [PASS] a save carries the user's change and nothing else\n";
+}
+
 void test_dropdown_and_picker() {
   std::cout << "4) Long choices as a drop-down; Choose... uses the file picker...\n";
   settings::SettingsModel m;
@@ -360,6 +392,7 @@ int main() {
   test_schemas_and_safety();
   test_view_and_editing();
   test_overrides_layer();
+  test_saves_only_changes();
   test_dropdown_and_picker();
   if (g_failures != 0) return 1;
   std::cout << "[settings_view_test] All checks passed!\n";

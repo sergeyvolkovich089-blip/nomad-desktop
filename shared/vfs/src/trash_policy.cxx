@@ -1,7 +1,9 @@
 #include <giraffa/vfs/trash_policy.hxx>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <unordered_set>
 #include <utility>
 
 namespace giraffa::vfs {
@@ -45,18 +47,17 @@ public:
     if (path.empty() || path == "/" || !m_Vfs.exists(path) || is_trashed(path)) {
       return std::nullopt;
     }
-    std::string dst = std::string(path) + m_Suffix;
+    // A second `file.txt` becomes `file.txt.~1.trashed`. A name that ends like
+    // that by itself always gets a number, so original_of() can take one off.
+    std::string dst;
+    if (split_number(path).size() == path.size()) {
+      dst = std::string(path) + m_Suffix;
+    }
+    for (std::uint64_t n = 1; (dst.empty() || m_Vfs.exists(dst)) && n < 10000; ++n) {
+      dst = std::string(path) + ".~" + std::to_string(n) + m_Suffix;
+    }
     if (m_Vfs.exists(dst)) {
-      for (std::uint64_t n = 1; n < 10000; ++n) {
-        std::string cand = std::string(path) + "." + std::to_string(n) + m_Suffix;
-        if (!m_Vfs.exists(cand)) {
-          dst = std::move(cand);
-          break;
-        }
-      }
-      if (m_Vfs.exists(dst)) {
-        return std::nullopt;
-      }
+      return std::nullopt;
     }
     if (!m_Vfs.rename(path, dst)) {
       return std::nullopt;
@@ -85,19 +86,34 @@ public:
     std::vector<TrashedItem> out;
     for (const auto &e : m_Vfs.list_dir(dir_path)) {
       if (is_trashed(e.full_path)) {
-        TrashedItem item;
-        item.storage_path = e.full_path;
-        item.original_path =
-            e.full_path.substr(0, e.full_path.size() - m_Suffix.size());
-        item.display_name = basename_str(item.original_path);
-        item.policy_name = "suffix";
-        out.push_back(std::move(item));
+        out.push_back(item_at(e.full_path));
       }
     }
     return out;
   }
 
+  /// The item stored at `storage_path`, for which is_trashed() holds.
+  TrashedItem item_at(const std::string &storage_path) const {
+    TrashedItem item;
+    item.storage_path = storage_path;
+    item.original_path = std::string(split_number(
+        std::string_view(storage_path).substr(0, storage_path.size() - m_Suffix.size())));
+    item.display_name = basename_str(item.original_path);
+    item.policy_name = "suffix";
+    return item;
+  }
+
 private:
+  /// `path` without a `.~<number>` at its end.
+  static std::string_view split_number(std::string_view path) {
+    const auto last = path.find_last_not_of("0123456789");
+    if (last == std::string_view::npos || last + 1 == path.size() || last < 2 ||
+        path.substr(last - 1, 2) != ".~" || path[last - 2] == '/') {
+      return path;
+    }
+    return path.substr(0, last - 1);
+  }
+
   IVfsBackend &m_Vfs;
   std::string m_Suffix;
 };
@@ -158,13 +174,7 @@ public:
         item.policy_name = "xattr";
         out.push_back(std::move(item));
       } else if (m_Fallback.is_trashed(e.full_path)) {
-        TrashedItem item;
-        item.storage_path = e.full_path;
-        item.original_path =
-            e.full_path.substr(0, e.full_path.size() - std::string(".trashed").size());
-        item.display_name = basename_str(item.original_path);
-        item.policy_name = "suffix";
-        out.push_back(std::move(item));
+        out.push_back(m_Fallback.item_at(e.full_path));
       }
     }
     return out;
@@ -182,7 +192,7 @@ private:
 class VaultTrashPolicy final : public ITrashPolicy {
 public:
   VaultTrashPolicy(IVfsBackend &vfs, std::string vault_dir)
-      : m_Vfs(vfs), m_VaultDir(std::move(vault_dir)) {
+      : m_Vfs(vfs), m_VaultDir(std::move(vault_dir)), m_Fallback(vfs, ".trashed") {
     while (m_VaultDir.size() > 1 && m_VaultDir.back() == '/') {
       m_VaultDir.pop_back();
     }
@@ -214,16 +224,23 @@ public:
         break;
       }
     }
-    if (dst.empty() || !m_Vfs.rename(path, dst)) {
+    if (dst.empty()) {
       return std::nullopt;
     }
 
+    // The note about where the file belongs goes first: without it the file
+    // could never be offered for restoring.
     const std::string meta_path = dst + ".meta";
     const std::string meta_txt(path);
     const std::span<const std::uint8_t> bytes(
         reinterpret_cast<const std::uint8_t *>(meta_txt.data()),
         meta_txt.size());
-    (void)m_Vfs.write_bytes(meta_path, bytes);
+    if (!m_Vfs.write_bytes(meta_path, bytes) || !m_Vfs.rename(path, dst)) {
+      // The vault is full or on another disk (a USB stick, /tmp): keep the
+      // file where it is, under the suffix.
+      (void)m_Vfs.remove_file(meta_path);
+      return m_Fallback.move_to_trash(path);
+    }
 
     TrashedItem item;
     item.original_path = std::string(path);
@@ -234,6 +251,9 @@ public:
   }
 
   bool restore(const TrashedItem &item) override {
+    if (item.policy_name == "suffix") {
+      return m_Fallback.restore(item);
+    }
     if (!m_Vfs.exists(item.storage_path) || m_Vfs.exists(item.original_path)) {
       return false;
     }
@@ -245,18 +265,29 @@ public:
   }
 
   bool is_trashed(std::string_view path) const override {
-    return path.starts_with(m_VaultDir + "/");
+    return path.starts_with(m_VaultDir + "/") || m_Fallback.is_trashed(path);
   }
 
   std::vector<TrashedItem>
   list_trashed(std::string_view dir_path) const override {
+    const std::string filter_dir(strip_trailing_slashes(dir_path));
     std::vector<TrashedItem> out;
+    if (!filter_dir.empty()) {
+      out = m_Fallback.list_trashed(filter_dir);
+    }
     if (!m_Vfs.exists(m_VaultDir)) {
       return out;
     }
-    const std::string filter_dir(strip_trailing_slashes(dir_path));
-    for (const auto &e : m_Vfs.list_dir(m_VaultDir)) {
-      if (e.name.ends_with(".meta")) {
+    const auto entries = m_Vfs.list_dir(m_VaultDir);
+    std::unordered_set<std::string_view> names;
+    for (const auto &e : entries) {
+      names.insert(e.name);
+    }
+    for (const auto &e : entries) {
+      // `x.meta` is the note about `x`; a file of the user may be called so too.
+      constexpr std::string_view kMeta = ".meta";
+      if (e.name.ends_with(kMeta) &&
+          names.contains(std::string_view(e.name).substr(0, e.name.size() - kMeta.size()))) {
         continue;
       }
       TrashedItem item;
@@ -281,10 +312,24 @@ public:
 private:
   IVfsBackend &m_Vfs;
   std::string m_VaultDir;
+  SuffixTrashPolicy m_Fallback;
   static inline std::atomic<std::uint64_t> s_Counter{1};
 };
 
 } // namespace
+
+void sort_by_trashing(std::vector<TrashedItem> &items,
+                      const std::vector<std::string> &order) {
+  // A storage path can come twice (trashed, restored, trashed): the last counts.
+  const auto when = [&](const TrashedItem &item) {
+    const auto it = std::find(order.rbegin(), order.rend(), item.storage_path);
+    return order.rend() - it;
+  };
+  std::stable_sort(items.begin(), items.end(),
+                   [&](const TrashedItem &a, const TrashedItem &b) {
+                     return when(a) < when(b);
+                   });
+}
 
 std::unique_ptr<ITrashPolicy> create_suffix_trash_policy(IVfsBackend &vfs,
                                                          std::string suffix) {

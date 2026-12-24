@@ -134,8 +134,9 @@ std::vector<std::string>
 ThemePack::list_available_themes(std::string_view themes_dir) {
   std::vector<std::string> names;
   std::error_code ec;
-  for (const auto &entry :
-       std::filesystem::directory_iterator(std::filesystem::path(themes_dir), ec)) {
+  std::filesystem::directory_iterator pos(std::filesystem::path(themes_dir), ec);
+  for (; !ec && pos != std::filesystem::directory_iterator(); pos.increment(ec)) {
+    const auto &entry = *pos;
     std::error_code entry_ec;
     if (!entry.is_directory(entry_ec) || entry_ec) {
       continue;

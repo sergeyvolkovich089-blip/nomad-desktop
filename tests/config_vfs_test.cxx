@@ -13,12 +13,20 @@
 #include <giraffa/wm/workspace.hxx>
 
 #include <cassert>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <span>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#endif
 
 using namespace giraffa;
 
@@ -37,6 +45,128 @@ std::vector<std::uint8_t> to_bytes(std::string_view s) {
 }
 
 } // namespace
+
+// The right version comes back, under its own name.
+void test_trash_keeps_track() {
+  auto fs = vfs::create_in_memory_vfs();
+  assert(fs->mkdir_p("/d"));
+  const auto put = [&](const std::string &name, std::string_view text) {
+    assert(fs->write_bytes("/d/" + name, to_bytes(text)));
+  };
+  const auto text = [&](const std::string &name) {
+    const auto b = fs->read_bytes("/d/" + name);
+    return b ? std::string(b->begin(), b->end()) : std::string("(none)");
+  };
+  for (const char *policy : {"suffix", "vault"}) {
+    auto trash = vfs::make_trash_policy(policy, *fs, "/vault");
+    std::vector<std::string> order;
+    const auto bin = [&](const std::string &name) {
+      const auto item = trash->move_to_trash("/d/" + name);
+      assert(item && item->original_path == "/d/" + name);
+      order.push_back(item->storage_path);
+    };
+    const auto restore_last = [&] {
+      auto items = trash->list_trashed("/d");
+      vfs::sort_by_trashing(items, order);
+      assert(!items.empty() && trash->restore(items.back()));
+      return items.back().display_name;
+    };
+    put("b.txt", "b");
+    put("a.txt", "a");
+    bin("b.txt");
+    bin("a.txt");
+    assert(restore_last() == "a.txt" && restore_last() == "b.txt");
+
+    put("f.txt", "v1");
+    bin("f.txt");
+    put("f.txt", "v2");
+    bin("f.txt");
+    assert(restore_last() == "f.txt" && text("f.txt") == "v2");
+    assert(fs->remove_file("/d/f.txt"));
+    assert(restore_last() == "f.txt" && text("f.txt") == "v1");
+    assert(trash->list_trashed("/d").empty());
+
+    // Names that look like the policies' own marks.
+    for (const char *odd : {"x.~7", "player.meta", ".~3", "x.~"}) {
+      put(odd, odd);
+      bin(odd);
+      assert(trash->list_trashed("/d").size() == 1);
+      assert(restore_last() == odd && text(odd) == odd);
+      assert(fs->remove_file("/d/" + std::string(odd)));
+    }
+    assert(fs->list_dir("/vault").empty());
+  }
+  std::cout << "   [PASS] Restore: last one first, right version, right name\n";
+}
+
+void test_local_files_survive() {
+#if defined(__linux__)
+  namespace stdfs = std::filesystem;
+  const std::string tag = "giraffa_vfs_test_" + std::to_string(::getpid());
+  const auto dir = stdfs::temp_directory_path() / tag;
+  stdfs::remove_all(dir);
+  stdfs::create_directories(dir);
+  auto fs = vfs::create_local_fs_vfs();
+  const auto file = (dir / "conf").string();
+  const auto text = [&](const std::string &path) {
+    const auto b = fs->read_bytes(path);
+    return b ? std::string(b->begin(), b->end()) : std::string("(none)");
+  };
+  assert(fs->write_bytes(file, to_bytes("old")));
+  stdfs::permissions(file, stdfs::perms::owner_read | stdfs::perms::owner_write);
+  const bool tags = ::setxattr(file.c_str(), "user.giraffa.test", "1", 1, 0) == 0;
+
+  // A write that fails halfway (here: a size limit, in life: a full disk) says
+  // so and leaves the old contents. Small enough to sit in the stream's buffer.
+  struct rlimit was {};
+  assert(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+  auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  const struct rlimit tight{100, was.rlim_max};
+  assert(::setrlimit(RLIMIT_FSIZE, &tight) == 0);
+  const bool wrote = fs->write_bytes(file, to_bytes(std::string(500, 'x')));
+  assert(::setrlimit(RLIMIT_FSIZE, &was) == 0);
+  std::signal(SIGXFSZ, old_handler);
+  assert(!wrote && text(file) == "old");
+  assert(fs->list_dir(dir.string()).size() == 1); // no temporary file left
+
+  // A replaced file keeps its permissions and tags; links stay links.
+  const auto link = (dir / "link").string(), twin = (dir / "twin").string();
+  stdfs::create_symlink("conf", link);
+  assert(fs->write_bytes(link, to_bytes("new")));
+  assert(stdfs::is_symlink(link) && text(file) == "new");
+  assert((stdfs::status(file).permissions() & stdfs::perms::others_read) == stdfs::perms::none);
+  assert(!tags || fs->get_xattr(file, "user.giraffa.test") == "1");
+  stdfs::create_hard_link(file, twin);
+  assert(fs->write_bytes(file, to_bytes("both")) && text(twin) == "both");
+  stdfs::remove(twin);
+
+  // Trashing a link must not hide what it points to.
+  auto marks = vfs::make_trash_policy("xattr", *fs);
+  const auto gone = marks->move_to_trash(link);
+  assert(gone && !marks->is_trashed(file) && !stdfs::exists(link));
+  assert(marks->list_trashed(dir.string()).size() == 1);
+  assert(marks->restore(*gone) && stdfs::is_symlink(link));
+
+  // The vault on another disk: the file stays beside, and can be restored.
+  const auto far = stdfs::path("/dev/shm") / tag;
+  std::error_code ec;
+  stdfs::create_directories(far, ec);
+  struct stat here {}, there {};
+  if (!ec && ::stat(dir.c_str(), &here) == 0 && ::stat(far.c_str(), &there) == 0 &&
+      here.st_dev != there.st_dev) {
+    auto vault = vfs::make_trash_policy("vault", *fs, far.string());
+    const auto item = vault->move_to_trash(file);
+    assert(item && !stdfs::exists(file) && vault->is_trashed(item->storage_path));
+    assert(vault->list_trashed(dir.string()).size() == 1 && stdfs::is_empty(far));
+    assert(vault->restore(*item) && text(file) == "both");
+  } else {
+    std::cout << "   [SKIP] no second filesystem for the vault test\n";
+  }
+  stdfs::remove_all(far, ec);
+  stdfs::remove_all(dir);
+  std::cout << "   [PASS] Local files: failed writes, links, tags, another disk\n";
+#endif
+}
 
 int main() {
   // 1) Load real external config/session.conf and themes/ packs (zero hardcodes!)
@@ -155,6 +285,9 @@ int main() {
   assert(mem_vfs->shred_file("/projects/secret.key", 3));
   assert(!mem_vfs->exists("/projects/secret.key"));
   std::cout << "   [PASS] Suffix, Xattr, Vault trash policies & 3-pass Shredder\n";
+
+  test_trash_keeps_track();
+  test_local_files_survive();
 
   // 4) Test LaunchMemoryStore & Native-only `.giraffa-project` ProjectSnapshot
   std::cout << "4) Testing LaunchMemoryStore & .giraffa-project (native-only)...\n";

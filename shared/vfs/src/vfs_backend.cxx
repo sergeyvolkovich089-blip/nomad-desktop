@@ -1,15 +1,17 @@
 #include <giraffa/vfs/vfs_backend.hxx>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
 #include <unordered_set>
 
 #if defined(__linux__)
-#include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #endif
@@ -323,6 +325,81 @@ private:
   std::unordered_map<std::string, FileNode> m_Files;
 };
 
+enum class WriteResult : std::uint8_t { Ok, Forbidden, Failed };
+
+/// Truncates and writes. Success is known only after close(): until then the
+/// data may sit in the stream's buffer.
+WriteResult write_stream(const std::filesystem::path &p,
+                         std::span<const std::uint8_t> data) {
+  errno = 0;
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    return errno == EACCES || errno == EPERM || errno == EROFS
+               ? WriteResult::Forbidden
+               : WriteResult::Failed;
+  }
+  if (!data.empty()) {
+    ofs.write(reinterpret_cast<const char *>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  }
+  ofs.close();
+  return ofs.fail() ? WriteResult::Failed : WriteResult::Ok;
+}
+
+/// False for what a new file cannot stand in for: devices and pipes, files with
+/// several names, files of another user.
+bool can_replace(const std::filesystem::path &p) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(p, ec) ||
+      std::filesystem::hard_link_count(p, ec) != 1 || ec) {
+    return false;
+  }
+#if defined(__linux__)
+  struct stat st {};
+  return ::stat(p.c_str(), &st) == 0 && st.st_uid == ::geteuid();
+#else
+  return true;
+#endif
+}
+
+/// Permissions and extended attributes (tags, ACLs), as far as they can be set.
+void copy_attributes(const std::filesystem::path &from,
+                     const std::filesystem::path &to) {
+  std::error_code ec;
+  const auto st = std::filesystem::status(from, ec);
+  if (!ec) {
+    std::filesystem::permissions(to, st.permissions(), ec);
+  }
+#if defined(__linux__)
+  const ssize_t size = ::listxattr(from.c_str(), nullptr, 0);
+  if (size <= 0) {
+    return;
+  }
+  std::string names(static_cast<std::size_t>(size), '\0');
+  const ssize_t got = ::listxattr(from.c_str(), names.data(), names.size());
+  for (ssize_t at = 0; at < got;) {
+    const char *name = names.data() + at;
+    at += static_cast<ssize_t>(std::char_traits<char>::length(name)) + 1;
+    const ssize_t len = ::getxattr(from.c_str(), name, nullptr, 0);
+    if (len < 0) {
+      continue;
+    }
+    std::string value(static_cast<std::size_t>(len), '\0');
+    if (::getxattr(from.c_str(), name, value.data(), value.size()) == len) {
+      (void)::setxattr(to.c_str(), name, value.data(), value.size(), 0);
+    }
+  }
+#endif
+}
+
+long process_id() {
+#if defined(__linux__)
+  return static_cast<long>(::getpid());
+#else
+  return 0;
+#endif
+}
+
 // ============================================================================
 // Host LocalFsBackend (std::filesystem + POSIX xattr when supported)
 // ============================================================================
@@ -341,11 +418,11 @@ public:
   std::vector<DirEntry> list_dir(std::string_view dir_path) const override {
     std::vector<DirEntry> out;
     std::error_code ec;
-    for (const auto &it :
-         std::filesystem::directory_iterator(std::filesystem::path(dir_path), ec)) {
-      if (ec) {
-        break;
-      }
+    // increment(ec), not range-for: a disk or network error halfway through
+    // must end the list, not throw out of the program.
+    std::filesystem::directory_iterator pos(std::filesystem::path(dir_path), ec);
+    for (; !ec && pos != std::filesystem::directory_iterator(); pos.increment(ec)) {
+      const auto &it = *pos;
       DirEntry e;
       e.name = it.path().filename().string();
       e.full_path = it.path().string();
@@ -422,15 +499,42 @@ public:
     if (p.has_parent_path()) {
       std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
+    ec.clear();
+    if (std::filesystem::is_symlink(p, ec)) { // replace the target, not the link
+      if (auto real = std::filesystem::weakly_canonical(p, ec); !ec) {
+        p = std::move(real);
+      }
+    }
+    const bool there = std::filesystem::exists(p, ec);
+    if (there && !can_replace(p)) {
+      return write_stream(p, data) == WriteResult::Ok;
+    }
+
+    // Write beside the file and swap: a full disk or a crash halfway leaves
+    // the old contents, never an empty file.
+    static std::atomic<std::uint64_t> counter{0};
+    const auto temp =
+        p.parent_path() / (".giraffa-" + std::to_string(process_id()) + "-" +
+                           std::to_string(counter.fetch_add(1)) + ".tmp");
+    switch (write_stream(temp, data)) {
+    case WriteResult::Ok:
+      break;
+    case WriteResult::Forbidden: // a file we may change in a folder we may not
+      return there && write_stream(p, data) == WriteResult::Ok;
+    case WriteResult::Failed:
+      std::filesystem::remove(temp, ec);
       return false;
     }
-    if (!data.empty()) {
-      ofs.write(reinterpret_cast<const char *>(data.data()),
-                static_cast<std::streamsize>(data.size()));
+    if (there) {
+      copy_attributes(p, temp);
     }
-    return ofs.good();
+    std::filesystem::rename(temp, p, ec);
+    if (ec) {
+      std::error_code rm_ec;
+      std::filesystem::remove(temp, rm_ec);
+      return false;
+    }
+    return true;
   }
 
   bool mkdir_p(std::string_view dir_path) override {
@@ -548,7 +652,9 @@ public:
 #if defined(__linux__)
     std::string p(path);
     std::string n(name);
-    return ::setxattr(p.c_str(), n.c_str(), value.data(), value.size(), 0) == 0;
+    // The l-calls never touch the target of a symlink. Links cannot carry user
+    // attributes, so this fails for them and the caller takes another way.
+    return ::lsetxattr(p.c_str(), n.c_str(), value.data(), value.size(), 0) == 0;
 #else
     (void)path;
     (void)name;
@@ -562,12 +668,12 @@ public:
 #if defined(__linux__)
     std::string p(path);
     std::string n(name);
-    const ssize_t sz = ::getxattr(p.c_str(), n.c_str(), nullptr, 0);
+    const ssize_t sz = ::lgetxattr(p.c_str(), n.c_str(), nullptr, 0);
     if (sz < 0) {
       return std::nullopt;
     }
     std::string val(static_cast<std::size_t>(sz), '\0');
-    if (sz > 0 && ::getxattr(p.c_str(), n.c_str(), val.data(), val.size()) < 0) {
+    if (sz > 0 && ::lgetxattr(p.c_str(), n.c_str(), val.data(), val.size()) < 0) {
       return std::nullopt;
     }
     return val;
@@ -582,7 +688,7 @@ public:
 #if defined(__linux__)
     std::string p(path);
     std::string n(name);
-    return ::removexattr(p.c_str(), n.c_str()) == 0;
+    return ::lremovexattr(p.c_str(), n.c_str()) == 0;
 #else
     (void)path;
     (void)name;

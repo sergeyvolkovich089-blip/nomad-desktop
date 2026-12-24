@@ -59,19 +59,6 @@ bool write_doc(vfs::IVfsBackend &fs, const std::string &path,
                                   text.size()));
 }
 
-/// Keeps only the keys `page` declares, so the shell's pages can share one
-/// overrides file without overwriting each other's values.
-config::ConfigDocument only_page_keys(const config::ConfigDocument &all,
-                                      const config::SettingsPage &page) {
-  config::ConfigDocument out;
-  for (const auto &f : page.fields) {
-    if (const auto v = all.get_string(f.section, f.key)) {
-      (void)config::set_field_value(out, f, *v);
-    }
-  }
-  return out;
-}
-
 settings::Key key_from_hid(std::uint32_t hid) {
   switch (static_cast<input::KeyCode>(hid)) {
   case input::KeyCode::Up: return settings::Key::Up;
@@ -124,13 +111,12 @@ int main(int argc, char **argv) {
       resolve_project_path(tdir).string());
   for (auto &page : config::shell_settings_pages(themes)) {
     settings::PageStore ps;
-    ps.doc = only_page_keys(overrides, page);
     ps.base = session_doc;
     ps.path = overrides_path;
     ps.page = std::move(page);
+    settings::load_page(ps, overrides);
     model.pages.push_back(std::move(ps));
   }
-  const std::size_t shell_pages = model.pages.size();
 
   // ---- Pages installed apps register -------------------------------------
   apps::AppRegistry registry;
@@ -167,8 +153,8 @@ int main(int argc, char **argv) {
   for (auto &page : settings::collect_app_pages(registry.all(), sidecars)) {
     settings::PageStore ps;
     ps.path = config::settings_store_path(state_dir, page.id);
-    ps.doc = read_doc(*fs, ps.path);
     ps.page = std::move(page);
+    settings::load_page(ps, read_doc(*fs, ps.path));
     model.pages.push_back(std::move(ps));
   }
 
@@ -208,6 +194,10 @@ int main(int argc, char **argv) {
   const std::string css(settings::settings_css());
 
   auto repaint = [&]() {
+    if (view.page < model.pages.size()) { // others write these files too
+      auto &ps = model.pages[view.page];
+      settings::load_page(ps, read_doc(*fs, ps.path));
+    }
     (void)surface.load_document(settings::build_settings_html(model, view), css);
     (void)surface.commit(frame_token++);
   };
@@ -215,16 +205,9 @@ int main(int argc, char **argv) {
   auto save_page = [&](std::size_t i) {
     if (i >= model.pages.size()) return;
     const auto &ps = model.pages[i];
-    bool ok = false;
-    if (i < shell_pages) {
-      // One overrides file for all shell pages: unknown keys kept, each page
-      // contributes only its own keys.
-      config::ConfigDocument merged = read_doc(*fs, overrides_path);
-      for (std::size_t k = 0; k < shell_pages; ++k) merged.merge_from(model.pages[k].doc);
-      ok = write_doc(*fs, overrides_path, merged);
-    } else {
-      ok = !ps.path.empty() && write_doc(*fs, ps.path, ps.doc);
-    }
+    const bool ok =
+        !ps.path.empty() &&
+        write_doc(*fs, ps.path, settings::with_changes(ps, read_doc(*fs, ps.path)));
     if (!ok) {
       view.note = "Could not save " + ps.page.title;
       return;

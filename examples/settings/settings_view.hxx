@@ -34,7 +34,18 @@ struct PageStore {
   /// The values this app writes, saved to `path`.
   config::ConfigDocument doc;
   std::string path;
+  /// `doc` as it was read from `path`; the difference is what the user changed.
+  config::ConfigDocument loaded;
 };
+
+/// Shows on `store` what its file says now (`disk`). The shell's pages share
+/// one file, so each takes only the keys it declares.
+void load_page(PageStore &store, const config::ConfigDocument &disk);
+
+/// `disk` with the user's changes on top, and nothing else: the shell or another
+/// window may have written the file since `store` was loaded.
+[[nodiscard]] config::ConfigDocument with_changes(const PageStore &store,
+                                                  config::ConfigDocument disk);
 
 struct SettingsModel {
   /// Shell pages first, then app pages; sorted by task class in the sidebar.

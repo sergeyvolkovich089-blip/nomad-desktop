@@ -40,6 +40,12 @@ public:
   list_trashed(std::string_view dir_path) const = 0;
 };
 
+/// Puts the items named in `order` (storage paths, oldest first) at the end, in
+/// that order, so that back() is the one trashed last. The rest stay in front:
+/// the policies do not record when they were trashed.
+void sort_by_trashing(std::vector<TrashedItem> &items,
+                      const std::vector<std::string> &order);
+
 /// Strategy 1 (100% portable): appends `.trashed` suffix (`file.txt` -> `file.txt.trashed`).
 [[nodiscard]] std::unique_ptr<ITrashPolicy>
 create_suffix_trash_policy(IVfsBackend &vfs,

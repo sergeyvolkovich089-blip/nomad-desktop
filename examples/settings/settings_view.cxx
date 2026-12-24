@@ -199,6 +199,30 @@ bool is_visible(const PageStore &store, const SettingField &f) {
   return true;
 }
 
+void load_page(PageStore &store, const config::ConfigDocument &disk) {
+  if (store.page.owner_app_id.empty()) {
+    store.doc = {};
+    for (const auto &f : store.page.fields) {
+      if (const auto v = disk.get_string(f.section, f.key)) {
+        (void)config::set_field_value(store.doc, f, *v);
+      }
+    }
+  } else {
+    store.doc = disk;
+  }
+  store.loaded = store.doc;
+}
+
+config::ConfigDocument with_changes(const PageStore &store, config::ConfigDocument disk) {
+  for (const auto &f : store.page.fields) {
+    const auto now = store.doc.get_string(f.section, f.key);
+    if (now && now != store.loaded.get_string(f.section, f.key)) {
+      (void)config::set_field_value(disk, f, *now);
+    }
+  }
+  return disk;
+}
+
 std::string value_of(const PageStore &store, const SettingField &f) {
   if (store.doc.has(f.section, f.key)) return config::field_value(store.doc, f);
   return config::field_value(store.base, f);

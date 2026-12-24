@@ -196,7 +196,8 @@ bool ConfigDocument::save_file(std::string_view path) const {
     return false;
   }
   ofs << serialize();
-  return ofs.good();
+  ofs.close(); // only now a full disk shows
+  return !ofs.fail();
 }
 
 bool ConfigDocument::has(std::string_view section,
