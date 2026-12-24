@@ -9,6 +9,7 @@
 
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#include <wayland-version.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -77,13 +79,29 @@ struct XdgSurface {
   Popup *popup = nullptr;
   /// Id of the role object (toplevel or popup); 0 before a role is given.
   raster::SurfaceId role_id = 0;
-  /// xdg_surface.set_window_geometry origin: positioner coordinates count
-  /// from here.
-  std::int32_t geo_x = 0;
-  std::int32_t geo_y = 0;
+  /// xdg_surface.set_window_geometry: the part of the surface that is the
+  /// window. Apps that draw their own frame put shadows around it (GTK, Firefox,
+  /// Chrome); the shell shows, sizes and places the window alone. Set with the
+  /// next commit; no width: the whole surface.
+  struct Geometry {
+    std::int32_t x = 0, y = 0, width = 0, height = 0;
+  };
+  Geometry geo;
+  std::optional<Geometry> pending_geo;
   bool initial_configure_sent = false;
-  std::uint32_t pending_size_serial = 0;
-  bool pending_wm_size = false;
+  /// Sizes sent to the app and not confirmed yet, oldest first.
+  struct SentSize {
+    std::uint32_t serial = 0, width = 0, height = 0;
+  };
+  std::vector<SentSize> sent_sizes;
+  std::uint32_t acked_width = 0, acked_height = 0;
+
+  /// The surface has no window any more: the next one starts from the beginning.
+  void reset() {
+    initial_configure_sent = false;
+    sent_sizes.clear();
+    acked_width = acked_height = 0;
+  }
 };
 
 /// xdg_positioner state (all in parent window-geometry coordinates).
@@ -101,9 +119,7 @@ struct Popup {
   XdgSurface *xdg = nullptr;
   raster::SurfaceId id = 0;
   raster::SurfaceId parent = 0;
-  std::int32_t rel_x = 0, rel_y = 0;                // relative to parent window geometry
-  std::int32_t x = 0, y = 0, width = 1, height = 1; // relative to parent surface
-  std::int32_t parent_geo_x = 0, parent_geo_y = 0;  // parent window-geometry origin
+  std::int32_t x = 0, y = 0, width = 1, height = 1; // relative to the parent's window
   bool mapped = false;
   bool grabbed = false;
 };
@@ -163,6 +179,7 @@ struct Toplevel {
   std::string title;
   std::string app_id;
   bool mapped = false;
+  ConfigureToplevel last; // told to the app last
 };
 
 template <class T> T *data_of(wl_resource *r) {
@@ -206,6 +223,11 @@ public:
     m_Display = wl_display_create();
     if (m_Display == nullptr) return false;
     if (wl_display_init_shm(m_Display) != 0) return false; // ARGB8888 + XRGB8888
+#if WAYLAND_VERSION_MAJOR > 1 || WAYLAND_VERSION_MINOR >= 23
+    // An app busy for a moment is disconnected once this much is unread. The
+    // default 4 KiB is a second of mouse movement.
+    wl_display_set_default_max_buffer_size(m_Display, 1U << 20U);
+#endif
     m_Loop = wl_display_get_event_loop(m_Display);
     m_WakeFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (m_WakeFd < 0) return false;
@@ -412,22 +434,28 @@ private:
     bool operator==(const Mods &) const = default;
   };
 
-  /// Wayland modifier state, all from the system keymap service as carried
-  /// by the latest key: held / locked modifiers (ModifierBit mask) and the
-  /// active layout group.
-  Mods current_mods() const {
-    Mods m;
-    auto bit = [](xkb_mod_index_t idx) -> std::uint32_t {
-      return idx == XKB_MOD_INVALID || idx >= 32 ? 0U : (1U << idx);
-    };
-    if (m_ModMask & input::ModShift) m.depressed |= bit(m_ModShift);
-    if (m_ModMask & input::ModControl) m.depressed |= bit(m_ModCtrl);
-    if (m_ModMask & input::ModAlt) m.depressed |= bit(m_ModAlt);
-    if (m_ModMask & input::ModSuper) m.depressed |= bit(m_ModLogo);
-    if (m_ModMask & input::ModCapsLock) m.locked |= bit(m_ModCaps);
-    if (m_ModMask & input::ModNumLock) m.locked |= bit(m_ModNum);
-    m.group = m_Group;
+  /// What wl_keyboard.modifiers carries, all from the system keymap service:
+  /// as of a key event, or as of now.
+  Mods mods_of(const input::KeymapModifiers &raw, std::uint32_t mask,
+               std::uint32_t group) const {
+    Mods m{raw.depressed, raw.latched, raw.locked, group};
+    if (raw == input::KeymapModifiers{}) { // a source that knows only the mask
+      auto bit = [](xkb_mod_index_t idx) -> std::uint32_t {
+        return idx == XKB_MOD_INVALID || idx >= 32 ? 0U : (1U << idx);
+      };
+      if (mask & input::ModShift) m.depressed |= bit(m_ModShift);
+      if (mask & input::ModControl) m.depressed |= bit(m_ModCtrl);
+      if (mask & input::ModAlt) m.depressed |= bit(m_ModAlt);
+      if (mask & input::ModSuper) m.depressed |= bit(m_ModLogo);
+      if (mask & input::ModCapsLock) m.locked |= bit(m_ModCaps);
+      if (mask & input::ModNumLock) m.locked |= bit(m_ModNum);
+    }
     return m;
+  }
+
+  Mods mods_now() const {
+    const auto &km = m_Opts.keymap;
+    return km ? mods_of(km->raw_modifiers(), km->modifiers(), km->layout_group()) : m_SentMods;
   }
 
   template <class Fn> void for_client_resources(const std::vector<wl_resource *> &list,
@@ -439,8 +467,7 @@ private:
     }
   }
 
-  void send_modifiers(wl_resource *surface, bool force) {
-    const Mods m = current_mods();
+  void send_modifiers(wl_resource *surface, const Mods &m, bool force) {
     if (!force && m == m_SentMods) return;
     m_SentMods = m;
     const std::uint32_t serial = wl_display_next_serial(m_Display);
@@ -466,7 +493,13 @@ private:
         wl_keyboard_send_enter(kb, serial, surface, &keys);
       });
       wl_array_release(&keys);
-      send_modifiers(surface, /*force=*/true);
+      send_modifiers(surface, mods_now(), /*force=*/true);
+    }
+  }
+
+  void handle(const RefreshModifiers &) {
+    if (m_KeyboardFocus != nullptr) {
+      send_modifiers(m_KeyboardFocus, mods_now(), /*force=*/false);
     }
   }
 
@@ -508,7 +541,16 @@ private:
   void handle(const InputToToplevel &req) {
     wl_resource *surface = role_surface(req.id);
     if (surface == nullptr) return;
-    std::visit([&](const auto &ev) { on_input(surface, ev); }, req.event);
+    const auto &geo = m_Roles.find(req.id)->second->geo;
+    std::visit(
+        [&](auto ev) {
+          if constexpr (requires { ev.x; ev.y; }) { // from the window to its surface
+            ev.x += static_cast<float>(geo.x);
+            ev.y += static_cast<float>(geo.y);
+          }
+          on_input(surface, ev);
+        },
+        req.event);
   }
 
   void on_input(wl_resource *surface, const input::PointerMoveEvent &ev) {
@@ -575,9 +617,14 @@ private:
       }
     }
     set_keyboard_focus(surface);
-    // Held modifiers come already updated from the system keymap service.
-    m_ModMask = ev.modifiers;
-    m_Group = ev.layout_group;
+    // The app translates the key with the modifiers it has heard of last. Those
+    // of a modifier key count from the next key on.
+    const Mods after = mods_of(ev.raw_modifiers, ev.modifiers, ev.layout_group);
+    if (!input::is_modifier_key(ev.key)) {
+      Mods before = after;
+      before.latched = m_SentMods.latched; // used up by this very key
+      send_modifiers(surface, before, /*force=*/false);
+    }
     const std::uint32_t serial = wl_display_next_serial(m_Display);
     const std::uint32_t t = time_of(ev.timestamp_ns);
     for_client_resources(m_Keyboards, surface, [&](wl_resource *kb) {
@@ -585,7 +632,7 @@ private:
                            down ? WL_KEYBOARD_KEY_STATE_PRESSED
                                 : WL_KEYBOARD_KEY_STATE_RELEASED);
     });
-    send_modifiers(surface, /*force=*/false);
+    send_modifiers(surface, after, /*force=*/false);
   }
 
   template <class Other> void on_input(wl_resource *, const Other &) {}
@@ -643,9 +690,11 @@ private:
     xdg_surface_send_configure(t.xdg->res, serial);
     t.xdg->initial_configure_sent = true;
     if (w > 0 && h > 0) {
-      t.xdg->pending_size_serial = serial;
-      t.xdg->pending_wm_size = true;
+      auto &sent = t.xdg->sent_sizes;
+      if (sent.size() >= 64) sent.erase(sent.begin()); // an app that never confirms
+      sent.push_back({serial, w, h});
     }
+    t.last = ConfigureToplevel{t.id, w, h, activated, maximized};
   }
 
   void emit(FrontendEvent ev) {
@@ -804,24 +853,32 @@ private:
   /// Copies a client shm buffer. Wayland's 32-bit formats are little-endian
   /// words: ARGB8888 is B,G,R,A in memory (BGRA8888 here) and XRGB8888 is
   /// B,G,R,X (BGRX8888: the undefined X byte is never read as alpha).
-  std::optional<PixelCopy> copy_buffer(wl_resource *buffer) {
+  std::optional<PixelCopy> copy_buffer(wl_resource *buffer, XdgSurface::Geometry geo) {
     wl_shm_buffer *shm = wl_shm_buffer_get(buffer);
     if (shm == nullptr) {
       return std::nullopt; // dmabuf etc. are not supported yet
     }
     PixelCopy px;
-    const std::int32_t w = wl_shm_buffer_get_width(shm);
-    const std::int32_t h = wl_shm_buffer_get_height(shm);
+    std::int32_t w = wl_shm_buffer_get_width(shm);
+    std::int32_t h = wl_shm_buffer_get_height(shm);
     const std::int32_t stride = wl_shm_buffer_get_stride(shm);
     if (w <= 0 || h <= 0 ||
         static_cast<std::uint32_t>(w) > m_Opts.max_buffer_side ||
         static_cast<std::uint32_t>(h) > m_Opts.max_buffer_side) {
       return std::nullopt;
     }
-    const std::size_t row_bytes = static_cast<std::size_t>(w) * 4U;
-    if (stride < 0 || static_cast<std::size_t>(stride) < row_bytes) {
+    if (stride < 0 || static_cast<std::size_t>(stride) < static_cast<std::size_t>(w) * 4U) {
       return std::nullopt;
     }
+    std::size_t first = 0; // byte offset of the window inside the surface
+    if (geo.width > 0) {
+      const std::int32_t x0 = std::clamp(geo.x, 0, w - 1), y0 = std::clamp(geo.y, 0, h - 1);
+      w = std::clamp(geo.width, 1, w - x0);
+      h = std::clamp(geo.height, 1, h - y0);
+      first = static_cast<std::size_t>(y0) * static_cast<std::size_t>(stride) +
+              static_cast<std::size_t>(x0) * 4U;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(w) * 4U;
     switch (wl_shm_buffer_get_format(shm)) {
     case WL_SHM_FORMAT_ARGB8888: px.format = protocol::PixelFormat::BGRA8888; break;
     case WL_SHM_FORMAT_XRGB8888: px.format = protocol::PixelFormat::BGRX8888; break;
@@ -834,7 +891,7 @@ private:
     // begin/end_access turn a SIGBUS from a client that shrank its pool
     // into a client error instead of a compositor crash.
     wl_shm_buffer_begin_access(shm);
-    const auto *src = static_cast<const std::uint8_t *>(wl_shm_buffer_get_data(shm));
+    const auto *src = static_cast<const std::uint8_t *>(wl_shm_buffer_get_data(shm)) + first;
     if (static_cast<std::size_t>(stride) == row_bytes) {
       std::memcpy(px.bytes.data(), src, px.bytes.size());
     } else {
@@ -849,12 +906,16 @@ private:
   }
 
   void commit(Surface &s) {
+    if (s.xdg != nullptr && s.xdg->pending_geo) {
+      s.xdg->geo = *std::exchange(s.xdg->pending_geo, std::nullopt);
+    }
     std::optional<PixelCopy> pixels;
     bool null_buffer = false;
     if (s.buffer_changed) {
       s.buffer_changed = false;
       if (s.pending_buffer != nullptr) {
-        pixels = copy_buffer(s.pending_buffer);
+        pixels = copy_buffer(s.pending_buffer,
+                             s.xdg != nullptr ? s.xdg->geo : XdgSurface::Geometry{});
         wl_buffer_send_release(s.pending_buffer); // already copied
         wl_list_remove(&s.pending_buffer_destroy.link);
         wl_list_init(&s.pending_buffer_destroy.link);
@@ -894,20 +955,23 @@ private:
       t.mapped = true;
       emit(ToplevelMapped{t.id, t.title, t.app_id, std::move(*pixels)});
     } else {
-      emit(ToplevelCommitted{t.id, std::move(*pixels), xdg->pending_wm_size});
+      const bool own_size = xdg->sent_sizes.empty() && (pixels->width != xdg->acked_width ||
+                                                        pixels->height != xdg->acked_height);
+      emit(ToplevelCommitted{t.id, std::move(*pixels), own_size});
     }
   }
 
   void unmap(Toplevel *t) {
     if (t != nullptr && t->mapped) {
       t->mapped = false;
+      if (t->xdg != nullptr) t->xdg->reset(); // shown again after a new first commit
       emit(ToplevelUnmapped{t->id});
     }
   }
 
   void commit_popup(Popup &p, std::optional<PixelCopy> pixels, bool null_buffer) {
     if (!p.xdg->initial_configure_sent) {
-      xdg_popup_send_configure(p.res, p.rel_x, p.rel_y, p.width, p.height);
+      xdg_popup_send_configure(p.res, p.x, p.y, p.width, p.height);
       xdg_surface_send_configure(p.xdg->res, wl_display_next_serial(m_Display));
       p.xdg->initial_configure_sent = true;
       return;
@@ -928,6 +992,7 @@ private:
   void unmap(Popup *p) {
     if (p != nullptr && p->mapped) {
       p->mapped = false;
+      if (p->xdg != nullptr) p->xdg->reset();
       emit(ToplevelUnmapped{p->id});
     }
   }
@@ -1091,7 +1156,7 @@ private:
             wl_keyboard_send_enter(r, wl_display_next_serial(fe->m_Display),
                                    fe->m_KeyboardFocus, &keys);
             wl_array_release(&keys);
-            const Mods m = fe->current_mods();
+            const Mods m = fe->mods_now();
             wl_keyboard_send_modifiers(r, wl_display_next_serial(fe->m_Display),
                                        m.depressed, m.latched, m.locked, m.group);
           }
@@ -1207,16 +1272,18 @@ private:
         .get_toplevel = &Frontend::get_toplevel,
         .get_popup = &Frontend::get_popup,
         .set_window_geometry = [](wl_client *, wl_resource *r, std::int32_t x,
-                                  std::int32_t y, std::int32_t, std::int32_t) {
-          auto *xs = data_of<XdgSurface>(r);
-          xs->geo_x = x;
-          xs->geo_y = y;
+                                  std::int32_t y, std::int32_t w, std::int32_t h) {
+          if (w <= 0 || h <= 0) return;
+          data_of<XdgSurface>(r)->pending_geo = XdgSurface::Geometry{x, y, w, h};
         },
         .ack_configure = [](wl_client *, wl_resource *r, std::uint32_t serial) {
           auto *xs = data_of<XdgSurface>(r);
-          if (xs != nullptr && xs->pending_wm_size &&
-              serial == xs->pending_size_serial) {
-            xs->pending_wm_size = false;
+          const auto it = std::find_if(xs->sent_sizes.begin(), xs->sent_sizes.end(),
+                                       [&](const auto &c) { return c.serial == serial; });
+          if (it != xs->sent_sizes.end()) { // confirms the earlier ones too
+            xs->acked_width = it->width;
+            xs->acked_height = it->height;
+            xs->sent_sizes.erase(xs->sent_sizes.begin(), it + 1);
           }
         },
     };
@@ -1253,6 +1320,27 @@ private:
     });
   }
 
+  using State = ToplevelStateRequested::What;
+
+  /// Every state request must be answered with a configure, also a refusal.
+  static void repeat_configure(Toplevel &t) {
+    if (t.mapped) {
+      const ConfigureToplevel c = t.last;
+      t.fe->send_configure(t, c.width, c.height, c.activated, c.maximized);
+    }
+  }
+
+  static void request_state(wl_resource *r, State what) {
+    auto *t = data_of<Toplevel>(r);
+    if (!t->mapped) return; // the first configure is still to come
+    const bool same = what != State::Minimize && t->last.maximized == (what == State::Maximize);
+    if (same) {
+      repeat_configure(*t);
+    } else {
+      t->fe->emit(ToplevelStateRequested{t->id, what});
+    }
+  }
+
   static void get_toplevel(wl_client *client, wl_resource *res, std::uint32_t id) {
     static const struct xdg_toplevel_interface impl = {
         .destroy = destroy_resource,
@@ -1274,11 +1362,15 @@ private:
                      std::uint32_t) {},
         .set_max_size = [](wl_client *, wl_resource *, std::int32_t, std::int32_t) {},
         .set_min_size = [](wl_client *, wl_resource *, std::int32_t, std::int32_t) {},
-        .set_maximized = [](wl_client *, wl_resource *) {},
-        .unset_maximized = [](wl_client *, wl_resource *) {},
-        .set_fullscreen = [](wl_client *, wl_resource *, wl_resource *) {},
-        .unset_fullscreen = [](wl_client *, wl_resource *) {},
-        .set_minimized = [](wl_client *, wl_resource *) {},
+        .set_maximized = [](wl_client *, wl_resource *r) { request_state(r, State::Maximize); },
+        .unset_maximized = [](wl_client *,
+                              wl_resource *r) { request_state(r, State::Unmaximize); },
+        // Not supported: the app hears that the window stays as it is.
+        .set_fullscreen = [](wl_client *, wl_resource *r,
+                             wl_resource *) { repeat_configure(*data_of<Toplevel>(r)); },
+        .unset_fullscreen = [](wl_client *,
+                               wl_resource *r) { repeat_configure(*data_of<Toplevel>(r)); },
+        .set_minimized = [](wl_client *, wl_resource *r) { request_state(r, State::Minimize); },
     };
     auto *x = data_of<XdgSurface>(res);
     if (x->toplevel != nullptr || x->popup != nullptr) {
@@ -1315,6 +1407,7 @@ private:
       if (tl->xdg != nullptr) {
         if (tl->xdg->role_id == tl->id) tl->xdg->role_id = 0;
         tl->xdg->toplevel = nullptr;
+        tl->xdg->reset();
       }
       delete tl;
     });
@@ -1334,14 +1427,12 @@ private:
           auto *p = data_of<Popup>(r);
           const auto &pp = *data_of<Positioner>(pos);
           const auto [rx, ry] = place(pp);
-          p->rel_x = rx;
-          p->rel_y = ry;
-          p->x = rx + p->parent_geo_x;
-          p->y = ry + p->parent_geo_y;
+          p->x = rx;
+          p->y = ry;
           p->width = pp.width;
           p->height = pp.height;
           xdg_popup_send_repositioned(r, token);
-          xdg_popup_send_configure(r, p->rel_x, p->rel_y, p->width, p->height);
+          xdg_popup_send_configure(r, p->x, p->y, p->width, p->height);
           if (p->xdg != nullptr) {
             xdg_surface_send_configure(p->xdg->res, wl_display_next_serial(p->fe->m_Display));
           }
@@ -1369,13 +1460,8 @@ private:
     p->parent = px ? px->role_id : 0;
     const auto &pos = *data_of<Positioner>(positioner);
     const auto [rx, ry] = place(pos);
-    // Positioner coordinates are relative to the parent's window geometry.
-    p->parent_geo_x = px ? px->geo_x : 0;
-    p->parent_geo_y = px ? px->geo_y : 0;
-    p->rel_x = rx;
-    p->rel_y = ry;
-    p->x = rx + p->parent_geo_x;
-    p->y = ry + p->parent_geo_y;
+    p->x = rx; // relative to the parent's window geometry, like on screen
+    p->y = ry;
     p->width = pos.width;
     p->height = pos.height;
     x->popup = p;
@@ -1389,6 +1475,7 @@ private:
       if (pp->xdg != nullptr) {
         if (pp->xdg->role_id == pp->id) pp->xdg->role_id = 0;
         pp->xdg->popup = nullptr;
+        pp->xdg->reset();
       }
       delete pp;
     });
@@ -1585,8 +1672,11 @@ private:
         .set_actions = [](wl_client *, wl_resource *, std::uint32_t) {},
     };
     static const struct wl_data_device_interface device_impl = {
-        .start_drag = [](wl_client *, wl_resource *, wl_resource *, wl_resource *,
-                         wl_resource *, std::uint32_t) {},
+        // Cancelled at once: an app left waiting believes it is still dragging.
+        .start_drag = [](wl_client *, wl_resource *, wl_resource *source, wl_resource *,
+                         wl_resource *, std::uint32_t) {
+          if (source != nullptr) wl_data_source_send_cancelled(source);
+        },
         .set_selection = [](wl_client *, wl_resource *, wl_resource *, std::uint32_t) {},
         .release = destroy_resource,
     };
@@ -1641,12 +1731,10 @@ private:
   // Input
   xkb_context *m_Xkb = nullptr;
   xkb_keymap *m_Keymap = nullptr;
-  std::uint32_t m_Group = 0;
   std::string m_KeymapString;
   xkb_mod_index_t m_ModShift = XKB_MOD_INVALID, m_ModCtrl = XKB_MOD_INVALID,
                   m_ModAlt = XKB_MOD_INVALID, m_ModLogo = XKB_MOD_INVALID,
                   m_ModCaps = XKB_MOD_INVALID, m_ModNum = XKB_MOD_INVALID;
-  std::uint32_t m_ModMask = 0;
   Mods m_SentMods;
   std::vector<wl_resource *> m_Pointers;
   std::vector<wl_resource *> m_Keyboards;

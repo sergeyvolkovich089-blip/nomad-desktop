@@ -11,6 +11,7 @@
 // toplevels, wl_output, stub wl_seat / wl_subcompositor, frame callbacks.
 
 #include <giraffa/input/events.hxx>
+#include <giraffa/input/input_source.hxx>
 #include <giraffa/protocol/common_generated.h>
 #include <giraffa/raster/raster_engine.hxx>
 
@@ -38,7 +39,7 @@ struct PixelCopy {
   std::uint32_t height = 0;
   std::uint32_t stride = 0;
   protocol::PixelFormat format = protocol::PixelFormat::Unknown;
-  std::vector<std::uint8_t> bytes;
+  std::vector<std::uint8_t> bytes; // colours already multiplied by alpha
 };
 
 // ---- Frontend -> host ------------------------------------------------------
@@ -51,8 +52,8 @@ struct ToplevelMapped {
   PixelCopy pixels;
 };
 /// A menu / tooltip (xdg_popup) committed its first buffer. (x, y) is its
-/// top-left relative to the parent surface's top-left, as the app asked
-/// (not yet kept on screen: the host does that).
+/// top-left relative to the parent window's content, as the app asked (not yet
+/// kept on screen: the host does that).
 struct PopupMapped {
   raster::SurfaceId id = 0;
   raster::SurfaceId parent = 0;
@@ -70,9 +71,16 @@ struct CursorChanged {
 struct ToplevelCommitted {
   raster::SurfaceId id = 0;
   PixelCopy pixels;
-  /// True when a compositor-initiated resize configure has not been acked yet
-  /// (so this commit is an in-flight frame from before the resize).
-  bool configure_pending = false;
+  /// The app chose this size itself. False when it is the size it was told
+  /// last, or a frame drawn before it heard of a new one: then the window's
+  /// size is right and the picture follows.
+  bool own_size = false;
+};
+/// The app asks for a window state (a button in its own header, F11...). The
+/// answer is a ConfigureToplevel with whatever the shell decided.
+struct ToplevelStateRequested {
+  raster::SurfaceId id = 0;
+  enum class What { Maximize, Unmaximize, Minimize } what = What::Maximize;
 };
 struct ToplevelTitleChanged {
   raster::SurfaceId id = 0;
@@ -101,7 +109,8 @@ struct ToplevelAnswered {
 using FrontendEvent = std::variant<ToplevelMapped, ToplevelCommitted,
                                    ToplevelTitleChanged, ToplevelAppIdChanged,
                                    ToplevelUnmapped, PopupMapped, CursorChanged,
-                                   ToplevelAttentionRequested, ToplevelAnswered>;
+                                   ToplevelAttentionRequested, ToplevelAnswered,
+                                   ToplevelStateRequested>;
 
 // ---- Host -> frontend (thread-safe, see WaylandFrontend::post) -------------
 
@@ -137,9 +146,13 @@ struct PointerPressed {
   raster::SurfaceId target = 0;
 };
 
+/// Keys went by that no Wayland app was given (shortcuts of the shell): the
+/// focused one must still learn that Alt or Shift is up again.
+struct RefreshModifiers {};
+
 using HostRequest =
     std::variant<ConfigureToplevel, CloseToplevel, DisconnectClient,
-                 InputToToplevel, PointerPressed>;
+                 InputToToplevel, PointerPressed, RefreshModifiers>;
 
 struct FrontendOptions {
   std::uint32_t output_width = 1920;
@@ -151,6 +164,8 @@ struct FrontendOptions {
   /// layouts as native ones. The active group arrives with each key
   /// (KeyInputEvent::layout_group). Empty: no keyboard is offered.
   std::string keymap_text;
+  /// The same service: what is held at the moment an app gets the keyboard.
+  std::shared_ptr<input::IKeymapService> keymap;
 };
 
 class WaylandFrontend {

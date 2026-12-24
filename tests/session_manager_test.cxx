@@ -834,6 +834,27 @@ void test_column_panel() {
     }
   }
 
+  // Held keys in the launcher: Backspace goes on, Ctrl+K and Enter do not.
+  auto held = [&](input::KeyCode kc, std::uint32_t mods = 0) {
+    CHECK_W(sm.handle_global_input(input::KeyInputEvent{.key = kc, .modifiers = mods}, acts));
+    CHECK_W(sm.handle_global_input(
+        input::KeyInputEvent{.key = kc, .action = input::KeyAction::Repeat, .modifiers = mods},
+        acts));
+    CHECK_W(sm.handle_global_input(
+        input::KeyInputEvent{.key = kc, .action = input::KeyAction::Released}, acts));
+  };
+  held(input::KeyCode::K, input::ModControl);
+  CHECK_W(sm.build_shell_model()->search_open);
+  (void)sm.handle_global_input(input::TextInputEvent{"abc"}, acts);
+  held(input::KeyCode::Backspace);
+  CHECK_W(sm.build_shell_model()->search_query == "a");
+  held(input::KeyCode::Escape);
+  CHECK_W(!sm.build_shell_model()->search_open);
+  // A key pressed in an app repeats in the app.
+  CHECK_W(!sm.handle_global_input(
+      input::KeyInputEvent{.key = input::KeyCode::Down, .action = input::KeyAction::Repeat},
+      acts));
+
   // Editing a name ends with anything that is not typing, and is kept.
   apply(sm.handle_shell_click("board-ws1"));
   if (sm.active_board_index() != 0) apply(sm.handle_shell_click("board-ws1"));

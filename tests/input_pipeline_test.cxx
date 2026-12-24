@@ -287,6 +287,65 @@ void test_click_vs_drag_move_resize_and_wayland_grab() {
   std::cout << "   [PASS] Click-vs-Drag, Move/Resize, ResizeSE cursor, Wayland capture & Escape\n";
 }
 
+void test_held_and_repeated_keys() {
+  std::cout << "2b) Held keys: repeated while down, let go when the keyboard goes...\n";
+  using namespace std::chrono_literals;
+  using input::KeyAction;
+  using input::KeyCode;
+  input::BasicKeymap keymap;
+  input::KeyRepeat repeat;
+  const auto t0 = input::KeyRepeat::Clock::now();
+  std::vector<input::InputEvent> out;
+  auto key = [&](KeyCode kc, KeyAction act) {
+    const auto tr = keymap.process_key(kc, 0, act);
+    return input::KeyInputEvent{.key = kc, .action = act, .modifiers = tr.modifiers};
+  };
+
+  repeat.note(key(KeyCode::A, KeyAction::Pressed), t0);
+  repeat.tick(t0 + 500ms, keymap, out);
+  CHECK(out.empty());
+  repeat.tick(t0 + 600ms, keymap, out);
+  CHECK(out.size() == 2); // the key and the text it types
+  CHECK(std::get<input::KeyInputEvent>(out[0]).action == KeyAction::Repeat);
+  CHECK(std::get<input::TextInputEvent>(out[1]).utf8 == "a");
+  repeat.tick(t0 + 620ms, keymap, out);
+  CHECK(out.size() == 2);
+  repeat.tick(t0 + 640ms, keymap, out);
+  CHECK(out.size() == 4);
+  repeat.tick(t0 + 5s, keymap, out); // the shell stood still: no burst
+  repeat.tick(t0 + 5s, keymap, out);
+  CHECK(out.size() <= 8);
+  // Shift goes down meanwhile: the letter goes on, now a capital one.
+  repeat.note(key(KeyCode::LeftShift, KeyAction::Pressed), t0 + 6s);
+  out.clear();
+  repeat.tick(t0 + 6s, keymap, out);
+  CHECK(out.size() == 2 && std::get<input::TextInputEvent>(out[1]).utf8 == "A");
+  // Another key takes over; letting go of the first changes nothing.
+  repeat.note(key(KeyCode::Down, KeyAction::Pressed), t0 + 7s);
+  repeat.note(key(KeyCode::A, KeyAction::Released), t0 + 7s);
+  out.clear();
+  repeat.tick(t0 + 8s, keymap, out);
+  CHECK(out.size() == 1 && std::get<input::KeyInputEvent>(out[0]).key == KeyCode::Down);
+  repeat.note(key(KeyCode::Down, KeyAction::Released), t0 + 8s);
+  out.clear();
+  repeat.tick(t0 + 9s, keymap, out);
+  CHECK(out.empty());
+
+  input::HeldKeys held;
+  held.note(key(KeyCode::LeftControl, KeyAction::Pressed));
+  held.note(key(KeyCode::Up, KeyAction::Pressed));
+  held.note(key(KeyCode::B, KeyAction::Pressed));
+  held.note(key(KeyCode::B, KeyAction::Released));
+  const auto ups = held.release_all(&keymap);
+  CHECK(ups.size() == 2 && keymap.modifiers() == 0);
+  for (const auto &e : ups) {
+    const auto &k = std::get<input::KeyInputEvent>(e);
+    CHECK(k.action == KeyAction::Released && k.modifiers == 0);
+  }
+  CHECK(held.release_all(&keymap).empty());
+  std::cout << "   [PASS] repeat with delay, releases for every held key\n";
+}
+
 void test_keymap_service() {
   std::cout << "3) System keymap service (one layout state for every app)...\n";
   using input::KeyAction;
@@ -349,6 +408,7 @@ void test_keymap_service() {
 int main() {
   test_input_queue_and_keymap();
   test_click_vs_drag_move_resize_and_wayland_grab();
+  test_held_and_repeated_keys();
   test_keymap_service();
   std::cout << "All OS-agnostic input pipeline tests passed.\n";
   return 0;

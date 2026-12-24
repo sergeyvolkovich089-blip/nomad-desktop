@@ -4,6 +4,7 @@
 #include <giraffa/wm/window_manager.hxx>
 #include <giraffa/wm/wm_thread.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -1105,6 +1106,40 @@ void test_focus_tiling_and_tabs_keep_their_place() {
   CHECK(spaces.update_drag_edge_portal(255.0f, area, 1.0f) == -1);
   CHECK(spaces.update_drag_edge_portal(1275.0f, area, 0.2f) == 0);
   CHECK(spaces.update_drag_edge_portal(1275.0f, area, 0.2f) == 1);
+
+  // Holding a shortcut acts once and tells the app nothing; holding Tab in the
+  // switcher walks on.
+  auto key = [&](input::KeyCode kc, input::KeyAction act, std::uint32_t mods) {
+    return m.process_input(input::KeyInputEvent{.key = kc, .action = act, .modifiers = mods});
+  };
+  m.restore_window(1);
+  m.restore_window(2);
+  const bool tiled_before = rect(1).height > 600.0f;
+  (void)key(input::KeyCode::T, input::KeyAction::Pressed, input::ModSuper);
+  CHECK((rect(1).height > 600.0f) != tiled_before);
+  CHECK(key(input::KeyCode::T, input::KeyAction::Repeat, input::ModSuper).empty());
+  CHECK((rect(1).height > 600.0f) != tiled_before);
+  (void)key(input::KeyCode::Tab, input::KeyAction::Pressed, input::ModAlt);
+  const auto first = m.switcher_selection();
+  (void)key(input::KeyCode::Tab, input::KeyAction::Repeat, input::ModAlt);
+  CHECK(m.switcher_selection() != first);
+  (void)key(input::KeyCode::LeftAlt, input::KeyAction::Released, 0);
+
+  // Buttons in an app's own header do what the title bar's do.
+  const auto id = scene.focused_window();
+  m.toggle_tiling();
+  (void)m.drain_shell_hooks();
+  m.ask_maximized(id, true);
+  CHECK(scene.find_window(id)->maximized);
+  m.ask_maximized(id, true);
+  CHECK(scene.find_window(id)->maximized);
+  m.ask_maximized(id, false);
+  CHECK(!scene.find_window(id)->maximized && m.is_floating(id));
+  m.ask_minimized(id);
+  const auto hooks = m.drain_shell_hooks();
+  CHECK(std::any_of(hooks.begin(), hooks.end(), [&](const auto &h) {
+    return h.kind == wm::ShellHookKind::Minimize && h.surface_id == id;
+  }));
   std::cout << "   [PASS] focus follows the screen, sizes survive tiling and tabs\n";
 }
 

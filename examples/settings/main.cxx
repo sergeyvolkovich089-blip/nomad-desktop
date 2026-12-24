@@ -265,8 +265,11 @@ int main(int argc, char **argv) {
   };
   cb.on_input_event = [&](const protocol::InputEvent &ev) {
     if (const auto *ke = ev.payload_as_KeyEvent()) {
-      if (ke->state() != protocol::KeyState::Released) {
-        run(settings::handle_key(model, view, key_from_hid(ke->key())));
+      const auto key = key_from_hid(ke->key());
+      const bool once = key == settings::Key::Enter || key == settings::Key::Escape;
+      if (ke->state() == protocol::KeyState::Pressed ||
+          (ke->state() == protocol::KeyState::Repeat && !once)) {
+        run(settings::handle_key(model, view, key));
       }
     } else if (const auto *ti = ev.payload_as_TextInput(); ti && ti->utf8()) {
       run(settings::handle_text(model, view, ti->utf8()->string_view()));

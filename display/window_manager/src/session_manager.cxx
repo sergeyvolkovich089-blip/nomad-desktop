@@ -1542,7 +1542,7 @@ bool SessionManager::handle_rename_input(
     default:
       break;
     }
-    if (ki->action != input::KeyAction::Pressed) {
+    if (ki->action == input::KeyAction::Released) {
       return true;
     }
     if ((ki->modifiers & (input::ModSuper | input::ModAlt)) != 0) {
@@ -2644,6 +2644,20 @@ bool SessionManager::handle_global_input(
   const auto *key = std::get_if<input::KeyInputEvent>(&ev);
   if (key != nullptr && key->action == input::KeyAction::Released) {
     return std::erase(m_ConsumedKeys, key->key) > 0;
+  }
+  if (key != nullptr && key->action == input::KeyAction::Repeat) {
+    const bool ours = std::find(m_ConsumedKeys.begin(), m_ConsumedKeys.end(),
+                                key->key) != m_ConsumedKeys.end();
+    switch (key->key) {
+    case input::KeyCode::Backspace: case input::KeyCode::Tab:
+    case input::KeyCode::Left: case input::KeyCode::Right:
+    case input::KeyCode::Up: case input::KeyCode::Down:
+      if (ours) (void)handle_shell_input(ev, out_actions);
+      break;
+    default: // Enter, Escape, Ctrl+K: once per press
+      break;
+    }
+    return ours;
   }
   const bool consumed = handle_shell_input(ev, out_actions);
   if (key != nullptr && key->action == input::KeyAction::Pressed && consumed &&

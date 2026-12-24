@@ -1,5 +1,7 @@
 #include <giraffa/raster/surface_content.hxx>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace giraffa::raster {
@@ -50,6 +52,7 @@ const ImageBitmap &PixelSurfaceContent::rgba_bitmap() const {
   m_RgbaCache.height = m_Frame.height;
   m_RgbaCache.rgba.resize(row_bytes * m_Frame.height);
   m_RgbaCache.generation = m_Frame.generation;
+  m_RgbaCache.premultiplied = m_WaylandPixels;
 
   for (std::uint32_t y = 0; y < m_Frame.height; ++y) {
     const std::uint8_t *srow =
@@ -118,6 +121,16 @@ void PixelSurfaceContent::paint(ICanvas2D &canvas, RectF dst_rect,
     return;
   }
   canvas.upload_image(m_ImageId, bmp);
+  const float w = static_cast<float>(m_Frame.width);
+  const float h = static_cast<float>(m_Frame.height);
+  if (m_WaylandPixels &&
+      (std::abs(w - dst_rect.width) >= 1.0f || std::abs(h - dst_rect.height) >= 1.0f)) {
+    canvas.draw_image_region(m_ImageId, RectF{dst_rect.x, dst_rect.y, w, h},
+                             RectF{dst_rect.x, dst_rect.y, std::min(w, dst_rect.width),
+                                   std::min(h, dst_rect.height)},
+                             clip_radius);
+    return;
+  }
   canvas.draw_image(m_ImageId, dst_rect, clip_radius, 1.0f);
 }
 

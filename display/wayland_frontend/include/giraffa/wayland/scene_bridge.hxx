@@ -7,6 +7,7 @@
 #include <giraffa/raster/scene.hxx>
 #include <giraffa/wayland/frontend.hxx>
 
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,8 @@ struct BridgeOutcome {
   std::optional<raster::SurfaceId> popup_created;
   /// A window was destroyed (unmanage it, tell the session).
   std::optional<raster::SurfaceId> destroyed;
+  /// The app changed the size of its window (move the picture on screen along).
+  std::optional<raster::SurfaceId> resized;
   /// The title changed (refresh tab labels, tell the session).
   std::optional<raster::SurfaceId> retitled;
   /// A request to send straight back to the frontend.
@@ -28,10 +31,13 @@ struct BridgeOutcome {
 };
 
 /// Applies one frontend event to `scene`. Popups are kept inside `bounds`
-/// (the workarea) when it is not empty.
+/// (the workarea) when it is not empty. Only windows for which `is_floating`
+/// holds follow a size the app chose; snapped and tiled ones keep their place.
 BridgeOutcome apply_frontend_event(raster::CompositorScene &scene,
                                    const FrontendEvent &event,
-                                   raster::RectF bounds = {});
+                                   raster::RectF bounds = {},
+                                   const std::function<bool(raster::SurfaceId)>
+                                       &is_floating = {});
 
 /// For a scene event about a Wayland window, the request to send to its
 /// client (configure on resize/focus/maximize, close on the X button).

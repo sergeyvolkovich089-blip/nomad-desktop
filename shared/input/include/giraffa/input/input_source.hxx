@@ -2,10 +2,12 @@
 
 #include <giraffa/input/events.hxx>
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,7 @@ struct KeyTranslation {
   std::uint32_t modifiers = 0;
   /// Active layout (0 = first) after this key.
   std::uint32_t layout_group = 0;
+  KeymapModifiers raw_modifiers;
 };
 
 /// The system's single keyboard layout state (one per seat). Every key from
@@ -58,6 +61,8 @@ public:
 
   [[nodiscard]] virtual std::uint32_t modifiers() const = 0;
   [[nodiscard]] virtual std::uint32_t layout_group() const = 0;
+  /// Held modifiers in the numbering of keymap_text().
+  [[nodiscard]] virtual KeymapModifiers raw_modifiers() const { return {}; }
   /// Human-readable layout names in group order (for a layout indicator).
   [[nodiscard]] virtual std::vector<std::string> layout_names() const = 0;
   /// XKB v1 keymap text for clients that translate keys themselves (Wayland
@@ -100,6 +105,40 @@ struct XkbNames {
 /// xkbcommon-backed keymap service; nullptr where xkbcommon is not available
 /// or the names do not compile.
 [[nodiscard]] std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &names);
+
+/// Shift, Ctrl, Alt, Super and the locks: they change what other keys mean.
+[[nodiscard]] bool is_modifier_key(KeyCode key) noexcept;
+
+/// Keys held down on one keyboard. When the keyboard goes away (the window of a
+/// nested session loses it, the device is unplugged) nobody will report their
+/// releases, so the source sends them itself.
+class HeldKeys {
+public:
+  void note(const KeyInputEvent &ev);
+  /// The releases still owed, last pressed first, with no modifiers but locks.
+  [[nodiscard]] std::vector<InputEvent> release_all(IKeymapService *keymap);
+
+private:
+  std::vector<KeyInputEvent> m_Held;
+};
+
+/// Repeats a key while it is held: KeyAction::Repeat plus the text it types.
+/// Input devices and Wayland hosts only report the press and the release.
+class KeyRepeat {
+public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::milliseconds kDelay{600};
+  static constexpr std::chrono::milliseconds kInterval{40}; // 25 a second
+
+  /// Takes every event on its way to the shell.
+  void note(const InputEvent &ev, Clock::time_point now);
+  /// Appends what is due by `now`, one repeat at most (no bursts after a stall).
+  void tick(Clock::time_point now, IKeymapService &keymap, std::vector<InputEvent> &out);
+
+private:
+  std::optional<KeyInputEvent> m_Key;
+  Clock::time_point m_Due{};
+};
 
 /// Thread-safe input queue with high-frequency pointer-move and scroll coalescing
 /// plus software pointer coordinate clamping for relative mouse drivers.

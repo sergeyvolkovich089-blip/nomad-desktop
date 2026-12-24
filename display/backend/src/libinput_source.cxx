@@ -268,7 +268,8 @@ void LibinputSource::poll_events(std::vector<input::InputEvent> &out_events) {
       m_Impl->modifiers = translated.modifiers;
       out_events.emplace_back(input::KeyInputEvent{kc, scancode, translated.keysym, action,
                                                    m_Impl->modifiers, ts_ns,
-                                                   translated.layout_group});
+                                                   translated.layout_group,
+                                                   translated.raw_modifiers});
       if (action == input::KeyAction::Pressed && !translated.utf8.empty()) {
         out_events.emplace_back(input::TextInputEvent{translated.utf8, ts_ns});
       }

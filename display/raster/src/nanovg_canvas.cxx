@@ -708,8 +708,8 @@ void NanoVGCanvas::upload_image(ImageId image_id, const ImageBitmap &bitmap) {
   }
 
   const int handle = nvgCreateImageRGBA(
-      m_Ctx, static_cast<int>(bitmap.width), static_cast<int>(bitmap.height), 0,
-      bitmap.rgba.data());
+      m_Ctx, static_cast<int>(bitmap.width), static_cast<int>(bitmap.height),
+      bitmap.premultiplied ? NVG_IMAGE_PREMULTIPLIED : 0, bitmap.rgba.data());
   if (handle != 0) {
     m_Images[image_id] =
         CachedImage{handle, bitmap.width, bitmap.height, bitmap.generation,

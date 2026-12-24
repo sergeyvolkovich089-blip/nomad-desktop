@@ -22,8 +22,8 @@ void commit(raster::PixelSurfaceContent &content, const PixelCopy &px) {
 }
 
 /// Resizes the window so its content area (inside the themed chrome) is
-/// exactly w x h, keeping the top-left corner.
-void fit_content(CompositorScene &scene, raster::Window &w, std::uint32_t cw,
+/// exactly w x h, keeping the top-left corner. True if that changed it.
+bool fit_content(CompositorScene &scene, raster::Window &w, std::uint32_t cw,
                  std::uint32_t ch) {
   const RectF content = w.content_rect_local();
   const float extra_w = w.geometry.width - content.width;
@@ -31,14 +31,24 @@ void fit_content(CompositorScene &scene, raster::Window &w, std::uint32_t cw,
   const RectF g{w.geometry.x, w.geometry.y, static_cast<float>(cw) + extra_w,
                 static_cast<float>(ch) + extra_h};
   if (g.width != w.geometry.width || g.height != w.geometry.height) {
-    (void)scene.set_window_geometry(w.id, g);
+    return scene.set_window_geometry(w.id, g);
   }
+  return false;
+}
+
+std::shared_ptr<raster::PixelSurfaceContent> new_content(CompositorScene &scene,
+                                                         const PixelCopy &px) {
+  auto content = std::make_shared<raster::PixelSurfaceContent>(scene.allocate_pixel_image_id());
+  content->set_wayland_pixels();
+  commit(*content, px);
+  return content;
 }
 
 } // namespace
 
 BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &event,
-                                   RectF bounds) {
+                                   RectF bounds,
+                                   const std::function<bool(raster::SurfaceId)> &is_floating) {
   BridgeOutcome out;
   std::visit(
       [&](const auto &e) {
@@ -57,15 +67,13 @@ BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &
           p.app_id = e.app_id;
           p.geometry = RectF{80.0f, 80.0f, static_cast<float>(e.pixels.width),
                              static_cast<float>(e.pixels.height)};
-          auto content =
-              std::make_shared<raster::PixelSurfaceContent>(scene.allocate_pixel_image_id());
-          commit(*content, e.pixels);
+          auto content = new_content(scene, e.pixels);
           auto *w = scene.create_window(p, std::move(content));
           if (w == nullptr) {
             return;
           }
           w->closes_itself = true;
-          fit_content(scene, *w, e.pixels.width, e.pixels.height);
+          (void)fit_content(scene, *w, e.pixels.width, e.pixels.height);
           out.created = e.id;
         } else if constexpr (std::is_same_v<T, PopupMapped>) {
           const auto *parent = scene.find_window(e.parent);
@@ -89,9 +97,7 @@ BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &
           p.parent_id = e.parent;
           p.app_id = parent->app_id;
           p.geometry = g;
-          auto content =
-              std::make_shared<raster::PixelSurfaceContent>(scene.allocate_pixel_image_id());
-          commit(*content, e.pixels);
+          auto content = new_content(scene, e.pixels);
           if (scene.create_window(p, std::move(content)) != nullptr) {
             out.popup_created = e.id;
           }
@@ -109,15 +115,16 @@ BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &
           if (auto *pc = pixel_content(*w)) {
             commit(*pc, e.pixels);
           }
-          // A floating window follows the client's own size (first frames,
-          // client-side resizes); maximized / grabbed windows keep the WM's.
+          // A floating window follows a size the app chose itself (a dialog that
+          // grew, a terminal that keeps to whole rows). All others keep theirs.
           const RectF c = w->content_rect_local();
           const bool size_differs =
               std::abs(c.width - static_cast<float>(e.pixels.width)) >= 1.0f ||
               std::abs(c.height - static_cast<float>(e.pixels.height)) >= 1.0f;
-          if (size_differs && !w->maximized && !e.configure_pending &&
-              scene.resizing_window() != e.id) {
-            fit_content(scene, *w, e.pixels.width, e.pixels.height);
+          if (size_differs && e.own_size && !w->maximized &&
+              scene.resizing_window() != e.id && (!is_floating || is_floating(e.id)) &&
+              fit_content(scene, *w, e.pixels.width, e.pixels.height)) {
+            out.resized = e.id;
           }
         } else if constexpr (std::is_same_v<T, ToplevelTitleChanged>) {
           if (scene.find_window(e.id) != nullptr && !e.title.empty()) {
@@ -165,6 +172,9 @@ std::vector<HostRequest> InputRouter::route(const input::InputEvent &in,
   }
   if (pointer_event) {
     m_PointerOver = pointer_target;
+  }
+  if (std::holds_alternative<input::KeyInputEvent>(in) && out.empty()) {
+    out.push_back(RefreshModifiers{}); // a shortcut: Alt may be up again
   }
   return out;
 }

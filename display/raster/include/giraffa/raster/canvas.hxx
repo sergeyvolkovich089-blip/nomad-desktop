@@ -144,8 +144,10 @@ struct PostProcessParams {
 struct ImageBitmap {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
-  /// Unpremultiplied RGBA8888 pixel data (width * height * 4 bytes).
+  /// RGBA8888 pixel data (width * height * 4 bytes), not multiplied by alpha
+  /// unless `premultiplied` says so.
   std::vector<std::uint8_t> rgba;
+  bool premultiplied = false;
   /// Monotonically incremented when pixels change (used by GPU texture caches).
   std::uint64_t generation = 1;
 

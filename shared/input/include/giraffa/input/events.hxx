@@ -193,6 +193,15 @@ struct PointerLeaveEvent {
   std::uint64_t timestamp_ns = 0;
 };
 
+/// Held modifiers in the numbering of the keymap itself. Apps that translate
+/// keys on their own (Wayland) need all of them: `modifiers` has no AltGr.
+struct KeymapModifiers {
+  std::uint32_t depressed = 0;
+  std::uint32_t latched = 0;
+  std::uint32_t locked = 0;
+  bool operator==(const KeymapModifiers &) const = default;
+};
+
 struct KeyInputEvent {
   KeyCode key = KeyCode::Unknown;
   std::uint32_t scancode = 0;
@@ -202,6 +211,8 @@ struct KeyInputEvent {
   std::uint64_t timestamp_ns = 0;
   /// Active keyboard layout (group) after this key, from IKeymapService.
   std::uint32_t layout_group = 0;
+  /// After this key; all zero when the source does not know them.
+  KeymapModifiers raw_modifiers;
 };
 
 struct TextInputEvent {

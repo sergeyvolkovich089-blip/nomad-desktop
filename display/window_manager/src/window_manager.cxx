@@ -406,6 +406,24 @@ bool WindowManager::is_floating(raster::SurfaceId id) const {
          !m_SnappedZones.contains(id) && !is_tiled(id);
 }
 
+void WindowManager::ask_maximized(raster::SurfaceId id, bool maximized) {
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr || w->maximized == maximized || w->morphed_widget) {
+    return;
+  }
+  if (beside_column()) {
+    (void)toggle_maximized(id);
+  } else { // the session merges the title into the bar
+    m_PendingShellHooks.push_back(ShellHookEvent{ShellHookKind::ToggleMaximize, id});
+  }
+}
+
+void WindowManager::ask_minimized(raster::SurfaceId id) {
+  if (const auto *w = m_Scene.find_window(id); w != nullptr && !w->minimized) {
+    m_PendingShellHooks.push_back(ShellHookEvent{ShellHookKind::Minimize, id});
+  }
+}
+
 void WindowManager::relayout_if_tiled(raster::SurfaceId id) {
   if (is_tiled(id)) {
     relayout_workspace(*m_Workspaces.workspace_of(id));
@@ -1001,7 +1019,9 @@ bool WindowManager::handle_wm_shortcut(
     return true;
   }
 
-  if (key.action != input::KeyAction::Pressed) {
+  // Holding Tab runs through the switcher; other shortcuts act once per press.
+  if (key.action != input::KeyAction::Pressed &&
+      !(key.action == input::KeyAction::Repeat && m_SwitcherActive)) {
     return false;
   }
 
@@ -1676,6 +1696,11 @@ WindowManager::process_input(const input::InputEvent &event) {
         m_ConsumedShortcutKeys.push_back(key->key);
       }
       return shortcut_events;
+    }
+    if (key->action == input::KeyAction::Repeat &&
+        std::find(m_ConsumedShortcutKeys.begin(), m_ConsumedShortcutKeys.end(),
+                  key->key) != m_ConsumedShortcutKeys.end()) {
+      return {};
     }
   }
   if (const auto *swipe = std::get_if<input::TouchpadSwipeEvent>(&event)) {

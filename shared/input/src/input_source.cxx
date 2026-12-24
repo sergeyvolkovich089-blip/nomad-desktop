@@ -246,6 +246,87 @@ std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &) {
 }
 #endif
 
+bool is_modifier_key(KeyCode key) noexcept {
+  switch (key) {
+  case KeyCode::LeftShift: case KeyCode::RightShift:
+  case KeyCode::LeftControl: case KeyCode::RightControl:
+  case KeyCode::LeftAlt: case KeyCode::RightAlt:
+  case KeyCode::LeftSuper: case KeyCode::RightSuper:
+  case KeyCode::CapsLock:
+    return true;
+  default:
+    return false;
+  }
+}
+
+namespace {
+bool same_key(const KeyInputEvent &a, const KeyInputEvent &b) noexcept {
+  return a.key == b.key && a.scancode == b.scancode;
+}
+} // namespace
+
+void HeldKeys::note(const KeyInputEvent &ev) {
+  if (ev.action == KeyAction::Repeat) {
+    return;
+  }
+  std::erase_if(m_Held, [&](const auto &h) { return same_key(h, ev); });
+  if (ev.action == KeyAction::Pressed) {
+    m_Held.push_back(ev);
+  }
+}
+
+std::vector<InputEvent> HeldKeys::release_all(IKeymapService *keymap) {
+  if (keymap != nullptr) {
+    keymap->release_all_keys();
+  }
+  std::vector<InputEvent> out;
+  for (auto it = m_Held.rbegin(); it != m_Held.rend(); ++it) {
+    KeyInputEvent up = *it;
+    up.action = KeyAction::Released;
+    up.modifiers = keymap != nullptr ? keymap->modifiers()
+                                     : up.modifiers & (ModCapsLock | ModNumLock);
+    up.raw_modifiers = keymap != nullptr ? keymap->raw_modifiers() : KeymapModifiers{};
+    out.emplace_back(up);
+  }
+  m_Held.clear();
+  return out;
+}
+
+void KeyRepeat::note(const InputEvent &ev, Clock::time_point now) {
+  const auto *key = std::get_if<KeyInputEvent>(&ev);
+  if (key == nullptr || key->action == KeyAction::Repeat) {
+    return;
+  }
+  if (key->action == KeyAction::Released) {
+    if (m_Key && same_key(*m_Key, *key)) {
+      m_Key.reset();
+    }
+  } else if (!is_modifier_key(key->key)) { // the last key pressed repeats
+    m_Key = *key;
+    m_Due = now + kDelay;
+  }
+}
+
+void KeyRepeat::tick(Clock::time_point now, IKeymapService &keymap,
+                     std::vector<InputEvent> &out) {
+  if (!m_Key || now < m_Due) {
+    return;
+  }
+  m_Due = std::max(m_Due + kInterval, now);
+  const auto tr = keymap.process_key(m_Key->key, m_Key->scancode, KeyAction::Repeat);
+  KeyInputEvent ev = *m_Key;
+  ev.action = KeyAction::Repeat;
+  ev.keysym = tr.keysym;
+  ev.modifiers = tr.modifiers;
+  ev.layout_group = tr.layout_group;
+  ev.raw_modifiers = tr.raw_modifiers;
+  ev.timestamp_ns = 0;
+  out.emplace_back(ev);
+  if (!tr.utf8.empty()) {
+    out.emplace_back(TextInputEvent{tr.utf8, 0});
+  }
+}
+
 void InputQueue::set_screen_bounds(float width, float height) noexcept {
   std::lock_guard lock(m_Mutex);
   m_ScreenWidth = std::max(1.0f, width);

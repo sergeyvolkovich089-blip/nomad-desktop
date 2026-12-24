@@ -641,6 +641,7 @@ int main(int argc, char **argv) {
     wl_opts.output_width = session.viewport_width();
     wl_opts.output_height = session.viewport_height();
     wl_opts.keymap_text = keymap_service->keymap_text();
+    wl_opts.keymap = keymap_service;
     wl_frontend = wayland::WaylandFrontend::create(std::move(wl_opts));
     const std::string wl_socket = wl_frontend ? wl_frontend->add_socket_auto() : "";
     if (wl_socket.empty()) {
@@ -1184,10 +1185,22 @@ int main(int argc, char **argv) {
               wl_sync.welcome(m->id);
             } else if (const auto *a = std::get_if<wayland::ToplevelAnswered>(&ev)) {
               wm.app_answered(a->id);
+            } else if (const auto *st = std::get_if<wayland::ToplevelStateRequested>(&ev)) {
+              using What = wayland::ToplevelStateRequested::What;
+              if (st->what == What::Minimize) {
+                wm.ask_minimized(st->id);
+              } else {
+                wm.ask_maximized(st->id, st->what == What::Maximize);
+              }
             }
             // Popups (menus) are kept inside the workarea; they are not
             // managed (no workspace / task bar / focus).
-            const auto out = wayland::apply_frontend_event(eng.scene(), ev, wm.workarea());
+            const auto out = wayland::apply_frontend_event(
+                eng.scene(), ev, wm.workarea(),
+                [&wm](raster::SurfaceId id) { return wm.is_floating(id); });
+            if (out.resized) {
+              wm.sync_window_visual(*out.resized, /*snap=*/true, /*update_saved_floating=*/true);
+            }
             if (out.created) wm.manage_window(*out.created);
             if (out.retitled) wm.refresh_group_tabs(*out.retitled);
             if (out.reply) wl_frontend->post(*out.reply);
@@ -1775,6 +1788,7 @@ int main(int argc, char **argv) {
   // 6) Main Presentation Loop
   input::InputQueue host_input(static_cast<float>(session.viewport_width()),
                                static_cast<float>(session.viewport_height()));
+  input::KeyRepeat key_repeat;
   auto last_time = std::chrono::steady_clock::now();
   int frames = 0;
 
@@ -1832,7 +1846,13 @@ int main(int argc, char **argv) {
     if (libinput_src.is_open()) {
       host_input.ingest(libinput_src);
     }
-    for (auto &ev : host_input.drain()) {
+    auto input_events = host_input.drain();
+    for (const auto &ev : input_events) {
+      key_repeat.note(ev, now);
+    }
+    key_repeat.tick(now, *keymap_service, input_events);
+    bool keys_kept = false; // by the shell: no app saw them
+    for (auto &ev : input_events) {
       bool consumed = false;
       {
         std::lock_guard lock(state_mutex);
@@ -1849,6 +1869,8 @@ int main(int argc, char **argv) {
       }
       if (!consumed) {
         wm_thread.post_input(std::move(ev));
+      } else {
+        keys_kept |= std::holds_alternative<input::KeyInputEvent>(ev);
       }
     }
 
@@ -1877,6 +1899,13 @@ int main(int argc, char **argv) {
         });
     wm_thread.post_tick(tick_dt);
     wm_thread.wait_idle();
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+    if (keys_kept && wl_frontend) {
+      wl_frontend->post(wayland::RefreshModifiers{});
+    }
+#else
+    (void)keys_kept;
+#endif
     if (app_launcher) {
       const auto exited = app_launcher->reap_exited();
       std::lock_guard lock(state_mutex);
@@ -1914,7 +1943,10 @@ int main(int argc, char **argv) {
     if (auto frame = wm_thread.latest_frame(); frame && frame->display_list) {
       if (display_backend) {
         display_backend->set_cursor(frame->cursor);
-        display_backend->present_display_list(*frame->display_list);
+        if (!display_backend->present_display_list(*frame->display_list)) {
+          // No picture (yet): nothing paces this loop now.
+          std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
       }
     }
 

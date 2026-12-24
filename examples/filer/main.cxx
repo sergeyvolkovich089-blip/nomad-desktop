@@ -1406,6 +1406,10 @@ int main(int argc, char **argv) {
         return;
       }
       const filer::AppsKey key = filer::apps_key_from_hid(ke->key());
+      if (ke->state() == protocol::KeyState::Repeat &&
+          (key == filer::AppsKey::Enter || key == filer::AppsKey::Escape)) {
+        return; // holding Enter must not open an app over and over
+      }
       run_apps_command(filer::apps_handle_key(apps_view, all_apps,
                                               apps_ctx, key, ke->modifiers()));
     } else if (const auto *ti = ev.payload_as_TextInput()) {

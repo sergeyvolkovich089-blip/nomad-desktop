@@ -123,6 +123,11 @@ public:
 
   [[nodiscard]] ImageId image_id() const noexcept { return m_ImageId; }
 
+  /// Pixels of a Wayland app: colours come multiplied by alpha, and a frame of
+  /// another size than the window (drawn before it heard of the new one, or
+  /// not able to follow) is shown as it is, not stretched.
+  void set_wayland_pixels() noexcept { m_WaylandPixels = true; }
+
   /// CSS cursor name the app asked for over this surface ("text", "pointer"...).
   void set_cursor_name(std::string name) { m_CursorName = std::move(name); }
   [[nodiscard]] std::string_view cursor_name() const noexcept override {
@@ -135,6 +140,7 @@ public:
 private:
   ImageId m_ImageId = 0;
   std::string m_CursorName = "default";
+  bool m_WaylandPixels = false;
   PixelFrame m_Frame;
   mutable ImageBitmap m_RgbaCache;
   mutable std::uint64_t m_RgbaCacheGen = 0;

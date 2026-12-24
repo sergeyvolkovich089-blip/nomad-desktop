@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
@@ -105,6 +107,7 @@ struct WaylandVulkanBackend::Impl {
   std::uint32_t last_enter_serial = 0;
   input::CursorShape current_cursor = input::CursorShape::Default;
   std::vector<input::InputEvent> staged_events;
+  input::HeldKeys held_keys;
 
   // Vulkan objects
   VkInstance vk_instance = VK_NULL_HANDLE;
@@ -279,12 +282,16 @@ struct WaylandVulkanBackend::Impl {
                                 wl_surface *, wl_array *) {}
   static void on_keyboard_leave(void *data, wl_keyboard *, std::uint32_t,
                                 wl_surface *) {
-    // Keys released outside our window never reach us: forget held keys.
-    auto *self = static_cast<Impl *>(data);
-    if (self->keymap_service) {
-      self->keymap_service->release_all_keys();
-      self->modifiers = self->keymap_service->modifiers();
-    }
+    static_cast<Impl *>(data)->release_held_keys();
+  }
+
+  /// Keys released outside our window never reach us: let go of them here, or
+  /// the app that saw them pressed repeats them forever.
+  void release_held_keys() {
+    auto ups = held_keys.release_all(keymap_service.get());
+    modifiers = keymap_service ? keymap_service->modifiers()
+                               : modifiers & (input::ModCapsLock | input::ModNumLock);
+    std::move(ups.begin(), ups.end(), std::back_inserter(staged_events));
   }
 
   static void on_keyboard_key(void *data, wl_keyboard * /*kb*/,
@@ -301,12 +308,14 @@ struct WaylandVulkanBackend::Impl {
     std::uint32_t sym = 0;
     std::string utf8;
     std::uint32_t group = 0;
+    input::KeymapModifiers raw_modifiers;
     if (self->keymap_service) {
       // Same layouts / group as a standalone session ([keyboard] config).
       const auto tr = self->keymap_service->process_key(kc, key, act);
       sym = tr.keysym;
       utf8 = tr.utf8;
       group = tr.layout_group;
+      raw_modifiers = tr.raw_modifiers;
       self->modifiers = tr.modifiers;
     } else if (self->xkb_st != nullptr) {
       const xkb_keycode_t xkb_code = key + 8;
@@ -332,8 +341,10 @@ struct WaylandVulkanBackend::Impl {
       utf8 = tr.utf8;
     }
 
-    self->staged_events.emplace_back(
-        input::KeyInputEvent{kc, key, sym, act, self->modifiers, ts_ns, group});
+    const input::KeyInputEvent ev{kc,    key,   sym,          act, self->modifiers,
+                                  ts_ns, group, raw_modifiers};
+    self->held_keys.note(ev);
+    self->staged_events.emplace_back(ev);
     if (act == input::KeyAction::Pressed && !utf8.empty()) {
       self->staged_events.emplace_back(input::TextInputEvent{utf8, ts_ns});
     }
@@ -403,6 +414,7 @@ struct WaylandVulkanBackend::Impl {
       wl_keyboard_add_listener(self->keyboard, &kKeyboardListener, self);
     } else if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) == 0 &&
                self->keyboard != nullptr) {
+      self->release_held_keys();
       wl_keyboard_destroy(self->keyboard);
       self->keyboard = nullptr;
     }
@@ -575,6 +587,60 @@ struct WaylandVulkanBackend::Impl {
 
     depth_format = find_depth_stencil_format(vk_gpu);
     return create_swapchain_and_nvg();
+  }
+
+  /// Everything init_vulkan() made. Also after the device was lost.
+  void destroy_vulkan() {
+    destroy_swapchain_and_nvg();
+    if (vk_device != VK_NULL_HANDLE) {
+      if (in_flight_fence != VK_NULL_HANDLE) {
+        vkDestroyFence(vk_device, in_flight_fence, nullptr);
+        in_flight_fence = VK_NULL_HANDLE;
+      }
+      if (image_available_sem != VK_NULL_HANDLE) {
+        vkDestroySemaphore(vk_device, image_available_sem, nullptr);
+        image_available_sem = VK_NULL_HANDLE;
+      }
+      if (cmd_pool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(vk_device, cmd_pool, nullptr);
+        cmd_pool = VK_NULL_HANDLE;
+      }
+      vkDestroyDevice(vk_device, nullptr);
+      vk_device = VK_NULL_HANDLE;
+    }
+    if (vk_surface != VK_NULL_HANDLE) {
+      vkDestroySurfaceKHR(vk_instance, vk_surface, nullptr);
+      vk_surface = VK_NULL_HANDLE;
+    }
+    if (vk_instance != VK_NULL_HANDLE) {
+      vkDestroyInstance(vk_instance, nullptr);
+      vk_instance = VK_NULL_HANDLE;
+    }
+    vk_gpu = VK_NULL_HANDLE;
+    vk_queue_family = UINT32_MAX;
+  }
+
+  /// The driver was reset or the surface is gone: the next frame starts from an
+  /// empty Vulkan, tried again every second until it works.
+  bool vulkan_lost = false;
+  std::chrono::steady_clock::time_point retry_at{};
+
+  bool lost(const char *what) {
+    std::cerr << "[backend] Vulkan: " << what << ", starting it again\n";
+    vulkan_lost = true;
+    retry_at = std::chrono::steady_clock::now();
+    return false;
+  }
+
+  bool recover() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < retry_at) {
+      return false;
+    }
+    retry_at = now + std::chrono::seconds(1);
+    destroy_vulkan();
+    vulkan_lost = !init_vulkan();
+    return !vulkan_lost;
   }
 
   void destroy_swapchain_and_nvg() {
@@ -860,33 +926,8 @@ void WaylandVulkanBackend::shutdown() {
   if (!m_Impl) {
     return;
   }
-  m_Impl->destroy_swapchain_and_nvg();
-
-  if (m_Impl->vk_device != VK_NULL_HANDLE) {
-    if (m_Impl->in_flight_fence != VK_NULL_HANDLE) {
-      vkDestroyFence(m_Impl->vk_device, m_Impl->in_flight_fence, nullptr);
-      m_Impl->in_flight_fence = VK_NULL_HANDLE;
-    }
-    if (m_Impl->image_available_sem != VK_NULL_HANDLE) {
-      vkDestroySemaphore(m_Impl->vk_device, m_Impl->image_available_sem,
-                         nullptr);
-      m_Impl->image_available_sem = VK_NULL_HANDLE;
-    }
-    if (m_Impl->cmd_pool != VK_NULL_HANDLE) {
-      vkDestroyCommandPool(m_Impl->vk_device, m_Impl->cmd_pool, nullptr);
-      m_Impl->cmd_pool = VK_NULL_HANDLE;
-    }
-    vkDestroyDevice(m_Impl->vk_device, nullptr);
-    m_Impl->vk_device = VK_NULL_HANDLE;
-  }
-  if (m_Impl->vk_surface != VK_NULL_HANDLE) {
-    vkDestroySurfaceKHR(m_Impl->vk_instance, m_Impl->vk_surface, nullptr);
-    m_Impl->vk_surface = VK_NULL_HANDLE;
-  }
-  if (m_Impl->vk_instance != VK_NULL_HANDLE) {
-    vkDestroyInstance(m_Impl->vk_instance, nullptr);
-    m_Impl->vk_instance = VK_NULL_HANDLE;
-  }
+  m_Impl->destroy_vulkan();
+  m_Impl->vulkan_lost = false;
 
   if (m_Impl->xkb_st != nullptr) {
     xkb_state_unref(m_Impl->xkb_st);
@@ -1028,8 +1069,11 @@ void WaylandVulkanBackend::set_cursor(input::CursorShape shape) {
 
 bool WaylandVulkanBackend::present_display_list(
     const raster::DisplayList &display_list) {
-  if (m_Impl->vk_device == VK_NULL_HANDLE ||
-      !m_Impl->vk_compositor.initialized()) {
+  if (m_Impl->vulkan_lost) {
+    if (!m_Impl->recover()) {
+      return false;
+    }
+  } else if (m_Impl->vk_device == VK_NULL_HANDLE) {
     return false;
   }
 
@@ -1037,30 +1081,32 @@ bool WaylandVulkanBackend::present_display_list(
     m_Impl->resize_pending = false;
     m_Impl->destroy_swapchain_and_nvg();
     if (!m_Impl->create_swapchain_and_nvg()) {
-      return false;
+      return m_Impl->lost("no swapchain after a resize");
     }
   }
 
-  vkWaitForFences(m_Impl->vk_device, 1, &m_Impl->in_flight_fence, VK_TRUE,
-                  UINT64_MAX);
+  if (vkWaitForFences(m_Impl->vk_device, 1, &m_Impl->in_flight_fence, VK_TRUE,
+                      UINT64_MAX) != VK_SUCCESS) {
+    return m_Impl->lost("the device is lost");
+  }
 
   std::uint32_t img_idx = 0;
   VkResult res = vkAcquireNextImageKHR(
       m_Impl->vk_device, m_Impl->swapchain, UINT64_MAX,
       m_Impl->image_available_sem, VK_NULL_HANDLE, &img_idx);
   if (res == VK_ERROR_OUT_OF_DATE_KHR) {
-    m_Impl->destroy_swapchain_and_nvg();
-    return m_Impl->create_swapchain_and_nvg();
+    m_Impl->resize_pending = true; // a new swapchain on the next frame
+    return true;
   }
   if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
-    return false;
+    return m_Impl->lost("cannot get an image to draw on");
   }
 
   m_Impl->current_frame = img_idx;
 
   if (!m_Impl->vk_compositor.record_frame(display_list,
                                           m_Impl->framebuffers[img_idx])) {
-    return false;
+    return m_Impl->lost("cannot record a frame");
   }
 
   VkCommandBuffer cmd = m_Impl->cmd_buffers[img_idx];
@@ -1081,14 +1127,7 @@ bool WaylandVulkanBackend::present_display_list(
   vkResetFences(m_Impl->vk_device, 1, &m_Impl->in_flight_fence);
   if (vkQueueSubmit(m_Impl->vk_queue, 1, &si, m_Impl->in_flight_fence) !=
       VK_SUCCESS) {
-    // Re-create fence in signaled state so the next frame does not deadlock.
-    vkDestroyFence(m_Impl->vk_device, m_Impl->in_flight_fence, nullptr);
-    VkFenceCreateInfo fence_ci{};
-    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fence_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    (void)vkCreateFence(m_Impl->vk_device, &fence_ci, nullptr,
-                        &m_Impl->in_flight_fence);
-    return false;
+    return m_Impl->lost("the frame was not accepted");
   }
 
   VkPresentInfoKHR pi{};
@@ -1102,6 +1141,8 @@ bool WaylandVulkanBackend::present_display_list(
   res = vkQueuePresentKHR(m_Impl->vk_queue, &pi);
   if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
     m_Impl->resize_pending = true;
+  } else if (res != VK_SUCCESS) {
+    return m_Impl->lost("cannot show the frame");
   }
   return true;
 }

@@ -284,12 +284,51 @@ void test_first_window() {
   CHECK(c.cfg_w == 300 && c.cfg_h == 200 && c.cfg_activated && c.cfg_maximized);
   CHECK(!wayland::host_request_for(raster::SceneWindowConfigured{42, 1, 1}).has_value());
 
-  // The client answers with a 300x200 buffer: the floating window follows.
+  // A frame drawn before the app heard of the new size, and then one of exactly
+  // that size, leave the window as the shell made it.
   scene.find_window(mapped->id)->maximized = false;
+  auto send_frame = [&](int fw, int fh) {
+    wl_buffer *b = make_buffer(c, fw, fh, 0x00FF00);
+    wl_surface_attach(c.surface, b, 0, 0);
+    wl_surface_commit(c.surface);
+    events.clear();
+    CHECK(pump_until(*fe, c, [&] {
+      for (auto &e : fe->take_events()) events.push_back(std::move(e));
+      return !events.empty();
+    }));
+    wl_buffer_destroy(b);
+    return wayland::apply_frontend_event(scene, events[0]).resized.has_value();
+  };
+  CHECK(!send_frame(64, 48));
   xdg_surface_ack_configure(c.xsurface, c.last_serial);
+  CHECK(!send_frame(300, 200));
+  // Another size is the app's own choice: a floating window follows, a snapped
+  // or tiled one does not.
+  CHECK(send_frame(310, 210) && !send_frame(310, 210));
+  {
+    wl_buffer *b = make_buffer(c, 330, 230, 0x00FF00);
+    wl_surface_attach(c.surface, b, 0, 0);
+    wl_surface_commit(c.surface);
+    events.clear();
+    CHECK(pump_until(*fe, c, [&] {
+      for (auto &e : fe->take_events()) events.push_back(std::move(e));
+      return !events.empty();
+    }));
+    CHECK(!wayland::apply_frontend_event(scene, events[0], {}, [](auto) { return false; })
+               .resized.has_value());
+    wl_buffer_destroy(b);
+  }
+  // Now with the size told by the shell: nothing to follow.
   wl_buffer *buf2 = make_buffer(c, 300, 200, 0xFF0000);
   wl_surface_attach(c.surface, buf2, 0, 0);
   wl_surface_commit(c.surface);
+  CHECK(scene.set_window_geometry(mapped->id, [&] {
+    auto g = scene.find_window(mapped->id)->geometry; // as if snapped to 300x200
+    const auto cr1 = scene.find_window(mapped->id)->content_rect_local();
+    g.width += 300.0f - cr1.width;
+    g.height += 200.0f - cr1.height;
+    return g;
+  }()));
   events.clear();
   CHECK(pump_until(*fe, c, [&] {
     for (auto &e : fe->take_events()) events.push_back(std::move(e));
@@ -400,6 +439,7 @@ struct SeatLog {
   std::vector<std::pair<std::uint32_t, std::uint32_t>> keys; // evdev, state
   std::uint32_t mods_depressed = 0, mods_group = 0;
   int mods_events = 0;
+  std::vector<std::uint32_t> mods_at_key; // depressed, when each key arrived
 };
 
 const wl_pointer_listener kPointer = {
@@ -449,7 +489,11 @@ const wl_keyboard_listener kKeyboard = {
       ++static_cast<SeatLog *>(d)->kb_leave;
     },
     .key = [](void *d, wl_keyboard *, std::uint32_t, std::uint32_t, std::uint32_t key,
-              std::uint32_t st) { static_cast<SeatLog *>(d)->keys.emplace_back(key, st); },
+              std::uint32_t st) {
+      auto *l = static_cast<SeatLog *>(d);
+      l->keys.emplace_back(key, st);
+      l->mods_at_key.push_back(l->mods_depressed);
+    },
     .modifiers = [](void *d, wl_keyboard *, std::uint32_t, std::uint32_t dep, std::uint32_t,
                     std::uint32_t, std::uint32_t group) {
       auto *l = static_cast<SeatLog *>(d);
@@ -1004,7 +1048,270 @@ void test_hung_app_is_disconnected() {
   std::cout << "   [PASS] no answer, disconnected, unmapped\n";
 }
 
+/// Connects a client and maps a toplevel with `buf`.
+struct MappedApp {
+  std::unique_ptr<wayland::WaylandFrontend> fe;
+  TestClient c;
+  SeatLog log;
+  raster::SurfaceId id = 0;
+  std::vector<wayland::FrontendEvent> events; // since the last wait
+  int fd = -1;
+
+  explicit MappedApp(wayland::FrontendOptions opts)
+      : fe(wayland::WaylandFrontend::create(std::move(opts))) {
+    CHECK(fe != nullptr);
+    int sv[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(fe->add_client_fd(sv[0]));
+    fd = sv[1];
+    c.display = wl_display_connect_to_fd(sv[1]);
+    c.registry = wl_display_get_registry(c.display);
+    wl_registry_add_listener(c.registry, &kRegistry, &c);
+    CHECK(pump_until(*fe, c, [&] { return c.compositor && c.shm && c.wm_base && c.seat && c.ddm; }));
+    log.pointer = wl_seat_get_pointer(c.seat);
+    wl_pointer_add_listener(log.pointer, &kPointer, &log);
+    log.keyboard = wl_seat_get_keyboard(c.seat);
+    wl_keyboard_add_listener(log.keyboard, &kKeyboard, &log);
+    c.surface = wl_compositor_create_surface(c.compositor);
+    c.xsurface = xdg_wm_base_get_xdg_surface(c.wm_base, c.surface);
+    xdg_surface_add_listener(c.xsurface, &kXdgSurface, &c);
+    c.toplevel = xdg_surface_get_toplevel(c.xsurface);
+    xdg_toplevel_add_listener(c.toplevel, &kToplevel, &c);
+  }
+  ~MappedApp() {
+    wl_display_disconnect(c.display);
+    for (int i = 0; i < 50 && fe->client_count() != 0; ++i) fe->dispatch(2);
+  }
+  /// The first commit of a window: the shell answers with a configure.
+  void first_commit() {
+    const int before = c.configures;
+    wl_surface_commit(c.surface);
+    CHECK(pump_until(*fe, c, [&] { return c.configures == before + 1; }));
+    xdg_surface_ack_configure(c.xsurface, c.last_serial);
+  }
+  /// Commits a buffer and returns the frontend's event about it.
+  template <class Event> Event show(wl_buffer *buf) {
+    wl_surface_attach(c.surface, buf, 0, 0);
+    wl_surface_commit(c.surface);
+    return wait<Event>();
+  }
+  template <class Event> Event wait() {
+    events.clear();
+    const Event *found = nullptr;
+    CHECK(pump_until(*fe, c, [&] {
+      for (auto &e : fe->take_events()) events.push_back(std::move(e));
+      for (const auto &e : events) {
+        if (found = std::get_if<Event>(&e); found != nullptr) return true;
+      }
+      return false;
+    }));
+    return *found;
+  }
+  void idle() {
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(1);
+    }
+  }
+};
+
+void test_window_geometry_without_shadows() {
+  std::cout << "7) Apps with their own frame: the shadow is not part of the window...\n";
+  MappedApp app({1280, 720});
+  auto &c = app.c;
+  // 100x60 window inside a 140x120 surface: 20 px of shadow left, 30 above.
+  wl_buffer *buf = make_buffer(c, 140, 120, 0x111111);
+  xdg_surface_set_window_geometry(c.xsurface, 20, 30, 100, 60);
+  app.first_commit();
+  auto mapped = app.show<wayland::ToplevelMapped>(buf);
+  CHECK(mapped.pixels.width == 100 && mapped.pixels.height == 60);
+  CHECK(mapped.pixels.bytes.size() == 100U * 60U * 4U);
+
+  // The right part of the picture: a marked pixel at the window's corner.
+  const int fd = ::memfd_create("giraffa-test-shm", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ::ftruncate(fd, 140 * 120 * 4) == 0);
+  auto *px = static_cast<std::uint32_t *>(
+      ::mmap(nullptr, 140 * 120 * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+  px[30 * 140 + 20] = 0x80402010U; // premultiplied half-transparent
+  wl_shm_pool *pool = wl_shm_create_pool(c.shm, fd, 140 * 120 * 4);
+  wl_buffer *marked =
+      wl_shm_pool_create_buffer(pool, 0, 140, 120, 140 * 4, WL_SHM_FORMAT_ARGB8888);
+  wl_buffer_add_listener(marked, &kBuffer, &c);
+  const auto frame = app.show<wayland::ToplevelCommitted>(marked);
+  CHECK(frame.pixels.bytes[0] == 0x10 && frame.pixels.bytes[3] == 0x80);
+
+  raster::CompositorScene scene;
+  CHECK(wayland::apply_frontend_event(scene, mapped).created == mapped.id);
+  (void)wayland::apply_frontend_event(scene, frame);
+  auto *w = scene.find_window(mapped.id);
+  CHECK(std::abs(w->content_rect_local().width - 100.0f) < 0.5f);
+
+  // Its colours are premultiplied, and a frame of another size than the window
+  // keeps its proportions.
+  raster::DisplayList dl;
+  w->content->paint(dl, raster::RectF{0, 0, 400, 300}, {});
+  bool whole = false;
+  for (const auto &cmd : dl.commands()) {
+    if (const auto *d = std::get_if<raster::CmdDrawImage>(&cmd)) {
+      whole = d->image_rect.width == 100.0f && d->image_rect.height == 60.0f &&
+              d->dst_rect.width == 100.0f && d->dst_rect.height == 60.0f;
+    }
+  }
+  CHECK(whole);
+  CHECK(dynamic_cast<raster::PixelSurfaceContent *>(w->content.get())
+            ->rgba_bitmap().premultiplied);
+
+  // The pointer is told in coordinates of the whole surface.
+  app.fe->post(wayland::InputToToplevel{mapped.id, input::PointerMoveEvent{5, 6, 0, 1}});
+  CHECK(pump_until(*app.fe, c, [&] { return app.log.ptr_enter == 1; }));
+  CHECK(app.log.last_x == 25.0 && app.log.last_y == 36.0);
+
+  // A menu is placed from the window's corner, not the shadow's.
+  auto *pos = xdg_wm_base_create_positioner(c.wm_base);
+  xdg_positioner_set_size(pos, 50, 40);
+  xdg_positioner_set_anchor_rect(pos, 10, 10, 1, 1);
+  xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+  xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+  PopupLog pl;
+  wl_surface *ps = wl_compositor_create_surface(c.compositor);
+  xdg_surface *pxs = xdg_wm_base_get_xdg_surface(c.wm_base, ps);
+  xdg_surface_add_listener(pxs, &kPopupXdg, &pl);
+  xdg_popup *popup = xdg_surface_get_popup(pxs, c.xsurface, pos);
+  xdg_popup_add_listener(popup, &kPopup, &pl);
+  xdg_surface_set_window_geometry(pxs, 8, 8, 50, 40); // it has a shadow, too
+  wl_surface_commit(ps);
+  CHECK(pump_until(*app.fe, c, [&] { return pl.xdg_configures == 1; }));
+  xdg_surface_ack_configure(pxs, pl.xdg_serial);
+  wl_buffer *pbuf = make_buffer(c, 66, 56, 0xEEEEEE);
+  wl_surface_attach(ps, pbuf, 0, 0);
+  wl_surface_commit(ps);
+  const auto pm = app.wait<wayland::PopupMapped>();
+  CHECK(pm.x == 10 && pm.y == 10 && pm.pixels.width == 50 && pm.pixels.height == 40);
+  std::cout << "   [PASS] shadow cut off, input and menus counted from the window\n";
+}
+
+void test_keyboard_state_follows_the_seat() {
+  std::cout << "8) Held keys: AltGr, shortcuts the shell keeps, a changed focus...\n";
+  const auto keymap = input::create_xkb_keymap_service({"pl", "", ""});
+  if (!keymap) {
+    std::cout << "   [SKIP] xkbcommon not available\n";
+    return;
+  }
+  wayland::FrontendOptions opts{1280, 720};
+  opts.keymap_text = keymap->keymap_text();
+  opts.keymap = keymap;
+  MappedApp app(std::move(opts));
+  auto &c = app.c;
+  auto &log = app.log;
+  app.first_commit();
+  const auto id = app.show<wayland::ToplevelMapped>(make_buffer(c, 64, 48, 0)).id;
+  auto press = [&](input::KeyCode kc, std::uint32_t code, input::KeyAction act) {
+    const auto tr = keymap->process_key(kc, code, act);
+    return input::KeyInputEvent{kc, code,     tr.keysym, act, tr.modifiers,
+                                1,  tr.layout_group, tr.raw_modifiers};
+  };
+  using input::KeyAction;
+  using input::KeyCode;
+
+  // Alt went down for Alt+Tab; the window that opens then hears of it, and that
+  // it is up again although no key event tells.
+  (void)press(KeyCode::LeftAlt, 56, KeyAction::Pressed);
+  app.fe->post(wayland::ConfigureToplevel{id, 64, 48, true, false});
+  CHECK(pump_until(*app.fe, c, [&] { return log.kb_enter == 1 && log.mods_events == 1; }));
+  CHECK(log.mods_depressed != 0);
+  (void)press(KeyCode::LeftAlt, 56, KeyAction::Released);
+  wayland::InputRouter router;
+  for (auto &rq : router.route(input::KeyInputEvent{.key = KeyCode::LeftAlt,
+                                                    .action = KeyAction::Released}, {})) {
+    app.fe->post(std::move(rq));
+  }
+  CHECK(pump_until(*app.fe, c, [&] { return log.mods_events == 2; }));
+  CHECK(log.mods_depressed == 0 && log.keys.empty());
+
+  // AltGr is a modifier the shell itself does not know.
+  app.fe->post(wayland::InputToToplevel{id, press(KeyCode::RightAlt, 100, KeyAction::Pressed)});
+  app.fe->post(wayland::InputToToplevel{id, press(KeyCode::A, 30, KeyAction::Pressed)});
+  CHECK(pump_until(*app.fe, c, [&] { return log.keys.size() == 2; }));
+  CHECK(log.mods_at_key[0] == 0 && log.mods_at_key[1] != 0);
+  app.fe->post(wayland::InputToToplevel{id, press(KeyCode::A, 30, KeyAction::Released)});
+  app.fe->post(wayland::InputToToplevel{id, press(KeyCode::RightAlt, 100, KeyAction::Released)});
+  CHECK(pump_until(*app.fe, c, [&] { return log.keys.size() == 4; }));
+  CHECK(log.mods_depressed == 0);
+
+  // Shift that nobody told about: the key still comes with it, not before it.
+  (void)press(KeyCode::LeftShift, 42, KeyAction::Pressed);
+  app.fe->post(wayland::InputToToplevel{id, press(KeyCode::A, 30, KeyAction::Pressed)});
+  CHECK(pump_until(*app.fe, c, [&] { return log.keys.size() == 5; }));
+  CHECK(log.mods_at_key[4] != 0);
+  std::cout << "   [PASS] modifiers are always those of the seat\n";
+}
+
+void test_state_requests_unmap_and_busy_apps() {
+  std::cout << "9) State requests, hiding and showing again, drags, a busy app...\n";
+  MappedApp app({1280, 720});
+  auto &c = app.c;
+  app.first_commit();
+  wl_buffer *buf = make_buffer(c, 64, 48, 0x336699);
+  const auto id = app.show<wayland::ToplevelMapped>(buf).id;
+  using What = wayland::ToplevelStateRequested::What;
+
+  xdg_toplevel_set_maximized(c.toplevel);
+  auto asked = app.wait<wayland::ToplevelStateRequested>();
+  CHECK(asked.id == id && asked.what == What::Maximize);
+  app.fe->post(wayland::ConfigureToplevel{id, 640, 480, true, true});
+  CHECK(pump_until(*app.fe, c, [&] { return c.cfg_maximized; }));
+  // What is already so, and what the shell cannot do, is answered at once.
+  int before = c.configures;
+  xdg_toplevel_set_maximized(c.toplevel);
+  CHECK(pump_until(*app.fe, c, [&] { return c.configures == before + 1; }));
+  xdg_toplevel_set_fullscreen(c.toplevel, nullptr);
+  CHECK(pump_until(*app.fe, c, [&] { return c.configures == before + 2; }));
+  CHECK(c.cfg_w == 640 && c.cfg_h == 480 && c.cfg_maximized && c.cfg_activated);
+  xdg_toplevel_unset_maximized(c.toplevel);
+  CHECK(app.wait<wayland::ToplevelStateRequested>().what == What::Unmaximize);
+  xdg_toplevel_set_minimized(c.toplevel);
+  CHECK(app.wait<wayland::ToplevelStateRequested>().what == What::Minimize);
+
+  // Hidden with an empty commit, then shown again from the first commit on.
+  wl_surface_attach(c.surface, nullptr, 0, 0);
+  wl_surface_commit(c.surface);
+  CHECK(app.wait<wayland::ToplevelUnmapped>().id == id);
+  app.first_commit();
+  CHECK(c.cfg_w == 0 && c.cfg_h == 0);
+  CHECK(app.show<wayland::ToplevelMapped>(buf).id == id);
+
+  // A drag the shell does not support ends at once.
+  static const wl_data_source_listener kSource = {
+      .target = [](void *, wl_data_source *, const char *) {},
+      .send = [](void *, wl_data_source *, const char *, std::int32_t fd) { ::close(fd); },
+      .cancelled = [](void *d, wl_data_source *) { *static_cast<bool *>(d) = true; },
+      .dnd_drop_performed = [](void *, wl_data_source *) {},
+      .dnd_finished = [](void *, wl_data_source *) {},
+      .action = [](void *, wl_data_source *, std::uint32_t) {},
+  };
+  bool cancelled = false;
+  auto *src = wl_data_device_manager_create_data_source(c.ddm);
+  wl_data_source_add_listener(src, &kSource, &cancelled);
+  auto *dd = wl_data_device_manager_get_data_device(c.ddm, c.seat);
+  wl_data_device_start_drag(dd, src, c.surface, nullptr, 1);
+  CHECK(pump_until(*app.fe, c, [&] { return cancelled; }));
+
+  // The app stops reading for a while and is still there afterwards.
+  for (int i = 0; i < 20000; ++i) {
+    app.fe->post(wayland::InputToToplevel{
+        id, input::PointerMoveEvent{static_cast<float>(i % 60), 5, 0, 1}});
+    if (i % 500 == 0) app.fe->dispatch(0);
+  }
+  app.fe->dispatch(0);
+  CHECK(app.fe->client_count() == 1);
+  CHECK(pump_until(*app.fe, c, [&] { return app.log.motions == 19999; }, 2000));
+  std::cout << "   [PASS] every request is answered, busy is not gone\n";
+}
+
 int main() {
+  test_window_geometry_without_shadows();
+  test_keyboard_state_follows_the_seat();
+  test_state_requests_unmap_and_busy_apps();
   test_hung_app_is_disconnected();
   test_first_window();
   test_scene_sync();

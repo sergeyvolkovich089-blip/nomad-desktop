@@ -65,6 +65,7 @@ public:
     }
     out.modifiers = modifiers_locked();
     out.layout_group = xkb_state_serialize_layout(m_State, XKB_STATE_LAYOUT_EFFECTIVE);
+    out.raw_modifiers = raw_locked();
     return out;
   }
 
@@ -87,6 +88,11 @@ public:
     return xkb_state_serialize_layout(m_State, XKB_STATE_LAYOUT_EFFECTIVE);
   }
 
+  KeymapModifiers raw_modifiers() const override {
+    std::lock_guard lock(m_Mutex);
+    return raw_locked();
+  }
+
   std::vector<std::string> layout_names() const override {
     std::vector<std::string> out;
     const auto n = xkb_keymap_num_layouts(m_Keymap);
@@ -100,6 +106,12 @@ public:
   std::string keymap_text() const override { return m_Text; }
 
 private:
+  KeymapModifiers raw_locked() const {
+    return {xkb_state_serialize_mods(m_State, XKB_STATE_MODS_DEPRESSED),
+            xkb_state_serialize_mods(m_State, XKB_STATE_MODS_LATCHED),
+            xkb_state_serialize_mods(m_State, XKB_STATE_MODS_LOCKED)};
+  }
+
   std::uint32_t modifiers_locked() const {
     auto on = [this](const char *mod) {
       return xkb_state_mod_name_is_active(m_State, mod, XKB_STATE_MODS_EFFECTIVE) > 0;

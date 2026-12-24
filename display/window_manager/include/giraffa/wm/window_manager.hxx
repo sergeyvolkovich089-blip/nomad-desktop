@@ -291,6 +291,14 @@ public:
   void set_hidden_workspaces(std::uint32_t mask) noexcept { m_HiddenSpaces = mask; }
   [[nodiscard]] std::vector<WorkspaceId> shown_workspaces() const;
 
+  /// Its place and size are its own: not maximized, snapped or tiled.
+  [[nodiscard]] bool is_floating(raster::SurfaceId id) const;
+
+  /// An app asks to maximize / restore or to minimize its window (a button in
+  /// its own header): the same as the buttons of the title bar.
+  void ask_maximized(raster::SurfaceId id, bool maximized);
+  void ask_minimized(raster::SurfaceId id);
+
   /// The panel is a column over the whole height: no top bar above the windows.
   [[nodiscard]] bool beside_column() const noexcept { return m_Workarea.y < 0.5f; }
 
@@ -300,8 +308,6 @@ private:
   void refocus_shown();
   /// `id` stands in a tiled workspace, which places it.
   [[nodiscard]] bool is_tiled(raster::SurfaceId id) const;
-  /// Its place and size are its own: worth keeping to return to.
-  [[nodiscard]] bool is_floating(raster::SurfaceId id) const;
   void relayout_if_tiled(raster::SurfaceId id);
   /// Tabs share one place: the side they are snapped to and the size to return to.
   void copy_placement(raster::SurfaceId from, raster::SurfaceId to);
