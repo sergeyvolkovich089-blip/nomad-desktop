@@ -67,8 +67,18 @@ void WindowManager::set_workarea(raster::RectF workarea) {
     m_WorkareaShown.set_target(workarea);
     m_Animating = true;
   }
+  const bool was_column = !m_Workarea.empty() && beside_column();
   m_Workarea = workarea;
   m_Scene.set_window_area(workarea);
+  if (was_column && !beside_column()) {
+    // With a top bar the session keeps track of the one maximized window, and
+    // knows nothing of those maximized beside the column.
+    for (const auto id : std::vector(m_Scene.z_order())) {
+      if (const auto *w = m_Scene.find_window(id); w != nullptr && w->maximized) {
+        (void)toggle_maximized(id);
+      }
+    }
+  }
   if (auto *ws = m_Workspaces.active()) {
     relayout_workspace(ws->id);
   }
@@ -222,6 +232,14 @@ void WindowManager::manage_window(raster::SurfaceId id,
     relayout_workspace(*ws_id);
   }
   sync_workspace_interactivity();
+
+  // What the user has just opened gets the keyboard, as the panel shows it.
+  if (w->role == protocol::SurfaceRole::Toplevel && !w->morphed_widget &&
+      w->interactive && !w->grouped_hidden) {
+    m_Scene.raise_window(id);
+    m_Scene.set_window_focused(id);
+    note_focus();
+  }
 }
 
 void WindowManager::sync_workspace_interactivity() {
@@ -299,15 +317,14 @@ void WindowManager::minimize_window(raster::SurfaceId id) {
   if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {
     return;
   }
-  if (!w->maximized && !w->morphed_widget) {
-    m_SavedFloatingRects[id] = w->geometry;
-  }
+  save_floating_rect(id);
   const bool was_focused = (m_Scene.focused_window() == id);
   m_Scene.set_window_minimized(id, true);
   sync_workspace_interactivity();
   if (was_focused) {
     pass_focus_on(id);
   }
+  relayout_if_tiled(id);
   m_Animating = true;
 }
 
@@ -353,6 +370,48 @@ void WindowManager::pass_focus_on(raster::SurfaceId leaving) {
   note_focus();
 }
 
+void WindowManager::refocus_shown() {
+  const auto focused = m_Scene.focused_window();
+  const auto *w = m_Scene.find_window(focused);
+  const bool desktop = w != nullptr && w->role == protocol::SurfaceRole::Desktop;
+  if (w != nullptr && !desktop && w->interactive && !w->grouped_hidden) {
+    return;
+  }
+  pass_focus_on(focused);
+  if (!desktop && m_Scene.focused_window() == focused) {
+    m_Scene.clear_window_focus();
+  }
+}
+
+void WindowManager::copy_placement(raster::SurfaceId from, raster::SurfaceId to) {
+  if (const auto it = m_SavedFloatingRects.find(from); it != m_SavedFloatingRects.end()) {
+    m_SavedFloatingRects[to] = raster::RectF{it->second};
+  }
+  if (const auto it = m_SnappedZones.find(from); it != m_SnappedZones.end()) {
+    m_SnappedZones[to] = SnapZone{it->second};
+  } else {
+    m_SnappedZones.erase(to);
+  }
+}
+
+bool WindowManager::is_tiled(raster::SurfaceId id) const {
+  const auto ws_id = m_Workspaces.workspace_of(id);
+  const auto *ws = ws_id ? m_Workspaces.find(*ws_id) : nullptr;
+  return ws != nullptr && ws->layout_mode != LayoutMode::Floating;
+}
+
+bool WindowManager::is_floating(raster::SurfaceId id) const {
+  const auto *w = m_Scene.find_window(id);
+  return w != nullptr && !w->maximized && !w->morphed_widget &&
+         !m_SnappedZones.contains(id) && !is_tiled(id);
+}
+
+void WindowManager::relayout_if_tiled(raster::SurfaceId id) {
+  if (is_tiled(id)) {
+    relayout_workspace(*m_Workspaces.workspace_of(id));
+  }
+}
+
 void WindowManager::restore_window(raster::SurfaceId id) {
   auto *w = m_Scene.find_window(id);
   if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {
@@ -382,15 +441,15 @@ void WindowManager::restore_window(raster::SurfaceId id) {
       vit->second.scale.set_target(1.0f);
       vit->second.rect.snap(w->geometry);
     }
+    relayout_if_tiled(id);
   }
   sync_workspace_interactivity();
   m_Animating = true;
 }
 
 void WindowManager::save_floating_rect(raster::SurfaceId id) {
-  if (const auto *w = m_Scene.find_window(id);
-      w != nullptr && !w->maximized && !w->morphed_widget) {
-    m_SavedFloatingRects[id] = w->geometry;
+  if (is_floating(id)) {
+    m_SavedFloatingRects[id] = m_Scene.find_window(id)->geometry;
   }
 }
 
@@ -491,9 +550,7 @@ void WindowManager::set_workspace_layout(WorkspaceId ws_id, LayoutMode mode) {
   }
   if (ws->layout_mode == LayoutMode::Floating && mode != LayoutMode::Floating) {
     for (const auto wid : ws->windows) {
-      if (const auto *w = m_Scene.find_window(wid)) {
-        m_SavedFloatingRects[wid] = w->geometry;
-      }
+      save_floating_rect(wid);
     }
   }
   const bool leaving_non_floating =
@@ -550,13 +607,16 @@ void WindowManager::toggle_overview() {
   m_Animating = true;
 }
 
-bool WindowManager::switch_workspace(WorkspaceId ws_id) {
+bool WindowManager::switch_workspace(WorkspaceId ws_id, bool refocus) {
   if (!m_Workspaces.switch_to(ws_id)) {
     return false;
   }
   m_Animating = true;
   sync_workspace_interactivity();
   relayout_workspace(ws_id);
+  if (refocus) {
+    refocus_shown();
+  }
   return true;
 }
 
@@ -705,6 +765,7 @@ bool WindowManager::move_window_to_workspace(raster::SurfaceId id,
     relayout_workspace(*old_ws);
   }
   relayout_workspace(ws_id);
+  refocus_shown();
   m_Animating = true;
   return true;
 }
@@ -840,6 +901,7 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
       if (w->maximized && !m_Workarea.empty()) {
         m_Scene.set_window_geometry(wid, m_Workarea);
       } else if (restore_floating) {
+        m_SnappedZones.erase(wid);
         if (auto sit = m_SavedFloatingRects.find(wid);
             sit != m_SavedFloatingRects.end()) {
           m_Scene.set_window_geometry(wid, clamp_to_workarea(sit->second));
@@ -864,9 +926,7 @@ bool WindowManager::toggle_maximized(raster::SurfaceId id) {
     return false;
   }
   if (!w->maximized) {
-    if (!m_SnappedZones.contains(id)) {
-      m_SavedFloatingRects[id] = w->geometry;
-    }
+    save_floating_rect(id);
     m_SnappedZones.erase(id);
     m_Scene.set_window_maximized(id, true);
     m_Scene.set_window_geometry(id, m_Workarea);
@@ -880,6 +940,7 @@ bool WindowManager::toggle_maximized(raster::SurfaceId id) {
         sit != m_SavedFloatingRects.end()) {
       m_Scene.set_window_geometry(id, clamp_to_workarea(sit->second));
     }
+    relayout_if_tiled(id);
   }
   if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
     vit->second.rect.set_target(w->geometry);
@@ -1285,7 +1346,10 @@ WindowManager::OverviewHit WindowManager::overview_hit(float x, float y) const {
   if (const auto *ws = m_Workspaces.active()) {
     for (auto it = ws->windows.rbegin(); it != ws->windows.rend(); ++it) {
       const auto *w = m_Scene.find_window(*it);
-      if (w == nullptr || w->grouped_hidden) continue;
+      if (w == nullptr || w->grouped_hidden || w->minimized || w->morphed_widget ||
+          w->role == protocol::SurfaceRole::Widget) {
+        continue; // not laid out here, so not under the pointer either
+      }
       auto vit = m_Visuals.find(*it);
       if (vit == m_Visuals.end() || vit->second.closing) continue;
       if (inside(vit->second.rect.current())) {
@@ -1477,7 +1541,10 @@ bool WindowManager::handle_snap_menu(const input::InputEvent &event,
         if (w != nullptr) {
           const bool was_max = w->maximized;
           if (zone == SnapZone::Maximize) {
-            if (!was_max) {
+            if (!was_max && beside_column()) {
+              (void)toggle_maximized(id);
+              out.push_back(configured_event(id));
+            } else if (!was_max) { // the session merges the title into the bar
               out.emplace_back(raster::SceneWindowAction{
                   id, raster::WindowChromeAction::ToggleMaximize});
             }
@@ -1861,7 +1928,7 @@ WindowManager::process_input(const input::InputEvent &event) {
             it != m_Visuals.end() && m_Scene.resizing_window() == w->id) {
           it->second.rect.snap(w->geometry);
         }
-        if (!w->maximized && !w->morphed_widget) {
+        if (!w->maximized && !w->morphed_widget && !is_tiled(w->id)) {
           m_SavedFloatingRects[w->id] = w->geometry;
         }
       }
@@ -1930,12 +1997,19 @@ bool WindowManager::tick(float dt_sec) {
     active = true;
   }
   if (m_Scene.is_dragging()) {
-    if (m_Workspaces.update_drag_edge_portal(m_LastPointerX, m_Workarea,
-                                             dt_sec)) {
-      sync_workspace_interactivity();
-      m_PendingShellHooks.push_back(ShellHookEvent{
-          ShellHookKind::WorkspaceSwitched, m_Workspaces.active_id(),
-          m_Workspaces.active_id()});
+    const int step =
+        m_Workspaces.update_drag_edge_portal(m_LastPointerX, m_Workarea, dt_sec);
+    if (step != 0) {
+      const auto shown = shown_workspaces(); // no wrapping round at the ends
+      const auto next =
+          std::find(shown.begin(), shown.end(), m_Workspaces.active_id()) -
+          shown.begin() + step;
+      if (next >= 0 && next < static_cast<std::ptrdiff_t>(shown.size()) &&
+          switch_workspace(shown[static_cast<std::size_t>(next)])) {
+        m_PendingShellHooks.push_back(ShellHookEvent{
+            ShellHookKind::WorkspaceSwitched, m_Workspaces.active_id(),
+            m_Workspaces.active_id()});
+      }
       active = true;
     }
   }
@@ -2919,12 +2993,8 @@ bool WindowManager::group_window_into(raster::SurfaceId incoming,
   m_Scene.set_window_maximized(incoming, shared_max);
   m_Scene.set_window_decoration(incoming, shared_dec);
   m_Scene.set_window_geometry(incoming, shared_rect);
-  if (auto sit = m_SavedFloatingRects.find(grp->active);
-      sit != m_SavedFloatingRects.end()) {
-    m_SavedFloatingRects[incoming] = sit->second;
-  } else {
-    m_SavedFloatingRects[incoming] = shared_rect;
-  }
+  m_SavedFloatingRects[incoming] = shared_rect;
+  copy_placement(grp->active, incoming);
 
   if (activate) {
     if (auto *old_w = m_Scene.find_window(grp->active)) {
@@ -2952,6 +3022,7 @@ bool WindowManager::group_window_into(raster::SurfaceId incoming,
   sync_group_chrome(*grp);
   sync_workspace_interactivity();
   m_Animating = true;
+  relayout_if_tiled(incoming);
   return true;
 }
 
@@ -3003,15 +3074,11 @@ bool WindowManager::activate_tab(raster::SurfaceId id) {
   raster::RectF rect = next_w->geometry;
   bool is_max = next_w->maximized;
   auto dec = next_w->decoration;
-  std::optional<raster::RectF> saved_float;
   if (auto *old_w = m_Scene.find_window(grp->active)) {
     rect = old_w->geometry;
     is_max = old_w->maximized;
     dec = old_w->decoration;
-    if (auto sit = m_SavedFloatingRects.find(grp->active);
-        sit != m_SavedFloatingRects.end()) {
-      saved_float = sit->second;
-    }
+    copy_placement(grp->active, id);
     old_w->visible = false;
     old_w->interactive = false;
     old_w->grouped_hidden = true;
@@ -3025,9 +3092,6 @@ bool WindowManager::activate_tab(raster::SurfaceId id) {
   m_Scene.set_window_maximized(id, is_max);
   m_Scene.set_window_decoration(id, dec);
   m_Scene.set_window_geometry(id, rect);
-  if (saved_float.has_value()) {
-    m_SavedFloatingRects[id] = *saved_float;
-  }
   if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
     vit->second.rect.snap(rect);
     vit->second.opacity.snap(1.0f);
@@ -3076,6 +3140,7 @@ bool WindowManager::detach_tab(raster::SurfaceId id,
   m_Scene.set_window_geometry(id, detached);
   m_Scene.set_window_tabs(id, {});
   m_SavedFloatingRects[id] = detached;
+  m_SnappedZones.erase(id);
   if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
     vit->second.rect.snap(detached);
     vit->second.opacity.snap(1.0f);
@@ -3084,6 +3149,7 @@ bool WindowManager::detach_tab(raster::SurfaceId id,
   m_Scene.raise_window(id);
   m_Scene.set_window_focused(id);
   sync_workspace_interactivity();
+  relayout_if_tiled(id);
   m_Animating = true;
   return true;
 }
@@ -3132,6 +3198,7 @@ void WindowManager::remove_from_tab_group(raster::SurfaceId id) {
           m_Scene.set_window_maximized(next_id, old_max);
           m_Scene.set_window_decoration(next_id, old_dec);
           m_Scene.set_window_geometry(next_id, old_rect);
+          copy_placement(id, next_id);
           if (auto vit = m_Visuals.find(next_id); vit != m_Visuals.end()) {
             vit->second.rect.snap(old_rect);
             vit->second.opacity.snap(1.0f);

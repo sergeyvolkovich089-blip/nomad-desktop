@@ -307,6 +307,8 @@ public:
   bool set_window_maximized(SurfaceId id, bool maximized);
   bool set_window_minimized(SurfaceId id, bool minimized);
   bool set_window_focused(SurfaceId id);
+  /// No window has the keyboard (the workspace on screen is empty).
+  void clear_window_focus();
   bool raise_window(SurfaceId id);
   bool set_window_locale(SurfaceId id, const i18n::LocaleId &locale);
   bool set_window_color_override(SurfaceId id,

@@ -392,6 +392,17 @@ bool CompositorScene::set_window_focused(SurfaceId id) {
   return true;
 }
 
+void CompositorScene::clear_window_focus() {
+  if (auto *prev = find_window(m_FocusedWindow)) {
+    prev->focused = false;
+    if (prev->content) {
+      prev->content->set_focused(false);
+    }
+    rebuild_chrome(*prev);
+  }
+  m_FocusedWindow = 0;
+}
+
 bool CompositorScene::raise_window(SurfaceId id) {
   auto *w = find_window(id);
   if (w == nullptr || w->role == protocol::SurfaceRole::Desktop) {

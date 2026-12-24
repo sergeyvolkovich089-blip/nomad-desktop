@@ -242,25 +242,23 @@ bool WorkspaceManager::is_workspace_visible(WorkspaceId id) const noexcept {
   return std::abs(static_cast<float>(id) - m_SlideIndex.value) < 1.01f;
 }
 
-bool WorkspaceManager::update_drag_edge_portal(float pointer_x,
+int WorkspaceManager::update_drag_edge_portal(float pointer_x,
                                                raster::RectF workarea,
                                                float dt_sec, float edge_px,
                                                float dwell_threshold_sec) {
-  if (workarea.empty()) {
-    reset_drag_edge_portal();
-    return false;
-  }
-
+  const float right = workarea.x + workarea.width;
   int dir = 0;
-  if (pointer_x <= workarea.x + edge_px) {
-    dir = -1;
-  } else if (pointer_x >= workarea.x + workarea.width - edge_px) {
-    dir = +1;
+  if (!workarea.empty() && pointer_x >= workarea.x && pointer_x <= right) {
+    if (pointer_x <= workarea.x + edge_px) {
+      dir = -1;
+    } else if (pointer_x >= right - edge_px) {
+      dir = +1;
+    }
   }
 
   if (dir == 0) {
     reset_drag_edge_portal();
-    return false;
+    return 0;
   }
 
   if (dir != m_EdgeDir) {
@@ -271,9 +269,9 @@ bool WorkspaceManager::update_drag_edge_portal(float pointer_x,
 
   if (m_EdgeDwellSec >= dwell_threshold_sec) {
     m_EdgeDwellSec = 0.0f;
-    return switch_relative(dir);
+    return dir;
   }
-  return false;
+  return 0;
 }
 
 void WorkspaceManager::reset_drag_edge_portal() noexcept {

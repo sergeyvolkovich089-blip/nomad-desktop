@@ -453,6 +453,9 @@ int main(int argc, char **argv) {
     if (!session.config().wallpaper.empty()) {
       doc.set_string("wallpapers", "default", session.config().wallpaper);
     }
+    for (const auto &[id, uri] : session.saved_wallpapers()) {
+      doc.set_string("board", id, uri); // of spaces not opened yet this time
+    }
     for (const auto &b : session.config().boards) {
       if (!b.wallpaper.empty()) {
         doc.set_string("board", b.id, b.wallpaper);
@@ -473,10 +476,10 @@ int main(int argc, char **argv) {
           session.set_board_wallpaper("", def_wp);
           session.add_available_wallpaper(def_wp);
         }
-        for (const auto &b : session.config().boards) {
-          const std::string bw = doc.get_string_or("board", b.id, "");
+        for (const auto &id : doc.keys("board")) {
+          const std::string bw = doc.get_string_or("board", id, "");
           if (!bw.empty()) {
-            session.set_board_wallpaper(b.id, bw);
+            session.set_board_wallpaper(id, bw);
             session.add_available_wallpaper(bw);
           }
         }
@@ -1812,7 +1815,7 @@ int main(int argc, char **argv) {
                                            wm::WindowManager &) {
           eng.scene().shared_resources().invalidate_uri(uri);
         });
-        session.set_board_wallpaper("", *wp);
+        session.set_source_wallpaper(*wp);
         session.add_available_wallpaper(*wp);
         refresh_shell_locked();
       }
@@ -1835,12 +1838,13 @@ int main(int argc, char **argv) {
         std::lock_guard lock(state_mutex);
         // Renaming a workspace, the launcher, and Ctrl+K itself.
         std::vector<wm::SessionAction> input_actions;
-        if (session.handle_global_input(ev, input_actions)) {
-          if (!input_actions.empty()) {
-            dispatch_actions_locked(std::move(input_actions));
-          }
+        const bool was_renaming = session.is_renaming_workspace();
+        consumed = session.handle_global_input(ev, input_actions);
+        if (!input_actions.empty()) {
+          dispatch_actions_locked(std::move(input_actions));
+        }
+        if (consumed || was_renaming != session.is_renaming_workspace()) {
           refresh_shell_locked();
-          consumed = true;
         }
       }
       if (!consumed) {

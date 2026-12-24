@@ -88,8 +88,10 @@ public:
   [[nodiscard]] bool is_workspace_visible(WorkspaceId id) const noexcept;
 
   /// Updates edge-dwell portal timer while dragging a Live Object (e.g. 💾).
-  /// Switches workspace automatically once pointer dwells at left/right edge >= threshold_sec.
-  bool update_drag_edge_portal(float pointer_x, raster::RectF workarea,
+  /// Returns -1 / +1 once the pointer has rested at the left / right edge of the
+  /// workarea for `dwell_threshold_sec` (then the wait starts again), otherwise 0.
+  /// The panel beside the workarea is not an edge: rows are dragged there.
+  int update_drag_edge_portal(float pointer_x, raster::RectF workarea,
                                float dt_sec, float edge_px = 14.0f,
                                float dwell_threshold_sec = 0.35f);
 

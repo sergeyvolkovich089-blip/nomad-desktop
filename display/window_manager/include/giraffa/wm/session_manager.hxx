@@ -561,7 +561,15 @@ public:
   /// Sets wallpaper path globally or for the active workspace only (empty = solid).
   void set_wallpaper(std::string path, bool current_workspace_only = false);
   /// Restores a persisted wallpaper for a specific board id (or global when empty).
+  /// For a workspace that is not there yet it waits until that one is added.
   void set_board_wallpaper(std::string_view board_id, std::string path);
+  /// Wallpapers of workspaces that have not been added yet (board id -> path).
+  [[nodiscard]] const std::map<std::string, std::string> &saved_wallpapers() const noexcept {
+    return m_SavedWallpapers;
+  }
+  /// The image the wallpaper source (file / carousel / url) shows now. Kept
+  /// apart from the user's own choice, which "manual" goes back to.
+  void set_source_wallpaper(std::string path) { m_SourceWallpaper = std::move(path); }
   /// The active workspace's wallpaper. While a wallpaper source other than
   /// "manual" is configured (file / carousel / url), it wins on every
   /// workspace; hand-picked per-workspace images are kept for "manual".
@@ -599,6 +607,8 @@ private:
   std::size_t m_ActiveBoardIndex = 0;
   std::optional<std::size_t> m_RenamingBoardIndex;
   std::string m_RenameBuffer;
+  std::string m_SourceWallpaper;
+  std::map<std::string, std::string> m_SavedWallpapers;
   struct TabGroupInfo {
     std::vector<raster::SurfaceId> members;
     raster::SurfaceId active = 0;

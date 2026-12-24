@@ -682,6 +682,10 @@ config::BoardConfig &SessionManager::append_board() {
   nb.name = "Workspace " + std::to_string(n);
   nb.locked = false;
   nb.accent_color = m_Theme.tokens.accent;
+  if (const auto it = m_SavedWallpapers.find(nb.id); it != m_SavedWallpapers.end()) {
+    nb.wallpaper = it->second;
+    m_SavedWallpapers.erase(it);
+  }
   m_Config.boards.push_back(std::move(nb));
   return m_Config.boards.back();
 }
@@ -1422,6 +1426,7 @@ void SessionManager::set_board_wallpaper(std::string_view board_id,
       return;
     }
   }
+  m_SavedWallpapers[std::string(board_id)] = std::move(path);
 }
 
 void SessionManager::set_wallpaper(std::string path,
@@ -1443,8 +1448,8 @@ void SessionManager::set_wallpaper(std::string path,
 }
 
 std::string SessionManager::active_wallpaper() const {
-  if (m_Config.wallpaper_mode != "manual" && !m_Config.wallpaper.empty()) {
-    return m_Config.wallpaper;
+  if (m_Config.wallpaper_mode != "manual" && !m_SourceWallpaper.empty()) {
+    return m_SourceWallpaper;
   }
   if (m_ActiveBoardIndex < m_Config.boards.size() &&
       !m_Config.boards[m_ActiveBoardIndex].wallpaper.empty()) {
@@ -1520,9 +1525,30 @@ bool SessionManager::handle_rename_input(
     }
     return true;
   }
+  if (const auto *pb = std::get_if<input::PointerButtonEvent>(&ev);
+      pb != nullptr && pb->action == input::ButtonAction::Pressed) {
+    // A press anywhere ends the editing and does what it does.
+    auto committed = commit_rename_workspace();
+    out_actions.insert(out_actions.end(), committed.begin(), committed.end());
+    return false;
+  }
   if (const auto *ki = std::get_if<input::KeyInputEvent>(&ev)) {
+    switch (ki->key) {
+    case input::KeyCode::LeftShift: case input::KeyCode::RightShift:
+    case input::KeyCode::LeftControl: case input::KeyCode::RightControl:
+    case input::KeyCode::LeftAlt: case input::KeyCode::RightAlt:
+    case input::KeyCode::LeftSuper: case input::KeyCode::RightSuper:
+      return false; // may be the start of a window shortcut
+    default:
+      break;
+    }
     if (ki->action != input::KeyAction::Pressed) {
       return true;
+    }
+    if ((ki->modifiers & (input::ModSuper | input::ModAlt)) != 0) {
+      auto committed = commit_rename_workspace(); // Alt+Tab, Super+2: off we go
+      out_actions.insert(out_actions.end(), committed.begin(), committed.end());
+      return false;
     }
     if (ki->key == input::KeyCode::Enter) {
       auto committed = commit_rename_workspace();
@@ -1694,6 +1720,9 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
 
   if (ev.kind == ShellHookKind::WorkspaceSwitched) {
     const std::size_t idx = static_cast<std::size_t>(ev.workspace_id);
+    if (m_RenamingBoardIndex.has_value()) {
+      actions = commit_rename_workspace();
+    }
     if (idx < m_Config.boards.size()) {
       m_ActiveBoardIndex = idx;
       m_StatusText = "Workspace: " + m_Config.boards[idx].name;
@@ -1996,6 +2025,8 @@ void SessionManager::forget_client_file_picks(std::uint64_t client) {
 std::vector<SessionAction>
 SessionManager::apply_settings(const config::SessionConfig &next) {
   std::vector<SessionAction> actions;
+  const bool collapsed_for_max =
+      m_MaximizedSurface != 0 && m_Config.collapses_panel_on_max();
   m_Config.wallpaper_fit = next.wallpaper_fit;
   m_Config.wallpaper_mode = next.wallpaper_mode;
   m_Config.wallpaper_file = next.wallpaper_file;
@@ -2033,6 +2064,10 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
         m_MaximizedSurface, true, m_Config.merges_maximized_header(), wa});
     if (m_Config.column_panel()) {
       m_MaximizedSurface = 0; // it has its own title bar again
+      if (collapsed_for_max) {
+        m_RailCollapsed = m_RailCollapsedBeforeMax;
+        actions.push_back(SessionActionSetWorkarea{compute_workarea()});
+      }
     }
   }
   append_redock_actions(actions);
@@ -3084,7 +3119,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionFocusWindow>) {
           if (const auto ws = wm.workspaces().workspace_of(a.surface_id)) {
-            wm.switch_workspace(*ws);
+            wm.switch_workspace(*ws, /*refocus=*/false);
           }
           wm.restore_window(a.surface_id);
           return true;

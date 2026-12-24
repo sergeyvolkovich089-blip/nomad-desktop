@@ -190,7 +190,9 @@ public:
   /// Workspace card under the dragged window that would receive it, if any.
   [[nodiscard]] std::optional<WorkspaceId> overview_drop_target() const noexcept;
 
-  bool switch_workspace(WorkspaceId ws_id);
+  /// The window used last there gets the keyboard, unless the caller is about to
+  /// focus one itself (`refocus` = false).
+  bool switch_workspace(WorkspaceId ws_id, bool refocus = true);
   bool cycle_workspace(bool forward = true);
   /// Moves `id` (with all tabs of its group) to `ws_id` and queues a
   /// `WindowMovedWorkspace` shell hook for each moved window.
@@ -293,6 +295,16 @@ public:
   [[nodiscard]] bool beside_column() const noexcept { return m_Workarea.y < 0.5f; }
 
 private:
+  /// The keyboard goes with what is on screen: if the focused window went out of
+  /// sight, the last used one of the active workspace takes over, or nobody.
+  void refocus_shown();
+  /// `id` stands in a tiled workspace, which places it.
+  [[nodiscard]] bool is_tiled(raster::SurfaceId id) const;
+  /// Its place and size are its own: worth keeping to return to.
+  [[nodiscard]] bool is_floating(raster::SurfaceId id) const;
+  void relayout_if_tiled(raster::SurfaceId id);
+  /// Tabs share one place: the side they are snapped to and the size to return to.
+  void copy_placement(raster::SurfaceId from, raster::SurfaceId to);
   void apply_snap(raster::SurfaceId id, SnapZone zone);
   void render_switcher_hud(raster::ICanvas2D &canvas);
   void open_switcher();

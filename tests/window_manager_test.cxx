@@ -1033,6 +1033,81 @@ void test_recent_windows_first_and_apps_asked_before_closing() {
 
 } // namespace
 
+void test_focus_tiling_and_tabs_keep_their_place() {
+  std::cout << "8) Testing focus, tiling, tabs and overview after windows come and go...\n";
+  raster::CompositorScene scene;
+  wm::WindowManager m(scene, raster::RectF{252, 0, 1028, 720}, 3);
+  auto open = [&](raster::SurfaceId id, raster::RectF g) {
+    raster::WindowCreateParams p;
+    p.id = id;
+    p.role = protocol::SurfaceRole::Toplevel;
+    p.decoration = protocol::DecorationMode::Themed;
+    p.geometry = g;
+    CHECK(scene.create_window(p, nullptr) != nullptr);
+    m.manage_window(id);
+  };
+  auto rect = [&](raster::SurfaceId id) { return scene.find_window(id)->geometry; };
+  auto settle = [&] { for (int i = 0; i < 90; ++i) (void)m.tick(1.0f / 60.0f); };
+  open(1, {300, 60, 400, 300});
+  open(2, {500, 160, 420, 320});
+  CHECK(scene.focused_window() == 2); // what has just been opened gets the keys
+
+  // A window sent away does not keep the keyboard.
+  CHECK(m.move_window_to_workspace(2, 1));
+  CHECK(scene.focused_window() == 1);
+  CHECK(m.move_window_to_workspace(1, 1));
+  CHECK(scene.focused_window() == 0);
+  CHECK(m.switch_workspace(1) && scene.focused_window() == 1);
+
+  // Tiling, minimizing and coming back never lose the size a window had.
+  m.toggle_tiling();
+  CHECK(rect(1).height > 600.0f);
+  m.minimize_window(2);
+  CHECK(rect(1).width > 950.0f); // the one left takes the whole space
+  m.restore_window(2);
+  CHECK(rect(1).width < 950.0f && rect(2).width < 950.0f);
+  CHECK(m.toggle_maximized(1) && m.toggle_maximized(1));
+  CHECK(rect(1).width < 950.0f && !scene.find_window(1)->maximized);
+  m.toggle_tiling();
+  CHECK(rect(1).width == 400.0f && rect(1).height == 300.0f);
+  CHECK(rect(2).width == 420.0f && rect(2).height == 320.0f);
+  // The same with a maximized one.
+  CHECK(m.toggle_maximized(1));
+  m.toggle_tiling();
+  m.toggle_tiling();
+  CHECK(!scene.find_window(1)->maximized && rect(1).width == 400.0f);
+
+  // The tab that takes over a maximized group returns to the group's size.
+  open(3, {340, 90, 300, 200});
+  CHECK(m.group_window_into(3, 1, /*activate=*/true));
+  CHECK(m.toggle_maximized(3));
+  CHECK(m.detach_tab(3));
+  CHECK(scene.find_window(1)->maximized && !scene.find_window(3)->maximized);
+  CHECK(m.toggle_maximized(1) && rect(1).width == 400.0f);
+
+  // A minimized window is not under the pointer in the overview.
+  m.minimize_window(3);
+  m.minimize_window(2);
+  m.toggle_overview();
+  settle();
+  const auto gone = m.visual_state(3)->rect.current();
+  for (const auto action : {input::ButtonAction::Pressed, input::ButtonAction::Released}) {
+    (void)m.process_input(input::PointerButtonEvent{
+        .action = action, .x = gone.x + 10, .y = gone.y + gone.height - 10});
+  }
+  CHECK(scene.find_window(3)->minimized);
+
+  // A dragged thing goes on to the next space at the edge of the windows' area,
+  // not while it is over the column, and does not wrap round at the end.
+  wm::WorkspaceManager spaces(3);
+  const raster::RectF area{252, 0, 1028, 720};
+  CHECK(spaces.update_drag_edge_portal(20.0f, area, 1.0f) == 0);
+  CHECK(spaces.update_drag_edge_portal(255.0f, area, 1.0f) == -1);
+  CHECK(spaces.update_drag_edge_portal(1275.0f, area, 0.2f) == 0);
+  CHECK(spaces.update_drag_edge_portal(1275.0f, area, 0.2f) == 1);
+  std::cout << "   [PASS] focus follows the screen, sizes survive tiling and tabs\n";
+}
+
 int main() {
   test_spring_physics_and_layouts();
   test_wm_animations_snap_workspaces_and_effects();
@@ -1042,6 +1117,7 @@ int main() {
   test_overview_live_previews_and_drag_to_workspace();
   test_task_groups_shift_drag_alt_tab_and_alt_grave();
   test_recent_windows_first_and_apps_asked_before_closing();
+  test_focus_tiling_and_tabs_keep_their_place();
   std::cout << "All WindowManager tests passed.\n";
   return 0;
 }

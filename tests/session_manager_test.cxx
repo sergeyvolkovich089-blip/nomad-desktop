@@ -809,6 +809,92 @@ void test_column_panel() {
     const auto g = engine.scene().find_window(id)->geometry;
     CHECK_W(g.x == 40.0f && g.y == 0.0f && g.width == 1400.0f && g.height == 900.0f);
   }
+
+  // Going to another space takes the keyboard along: to the window used last
+  // there, or to nobody when it is empty.
+  CHECK_W(engine.scene().focused_window() == 33);
+  apply(sm.handle_shell_click("board-ws1"));
+  CHECK_W(engine.scene().focused_window() == 31);
+  apply(sm.handle_shell_click("board-ws3"));
+  CHECK_W(engine.scene().focused_window() == 0);
+  // A click on a row of another space goes straight to it: the window used
+  // before stays the one Alt+Tab returns to.
+  apply(sm.handle_shell_click("board-ws2"));
+  apply(sm.handle_shell_click("dock-win-32"));
+  CHECK_W(engine.scene().focused_window() == 32);
+  for (const auto action : {input::KeyAction::Pressed, input::KeyAction::Released}) {
+    const auto key = action == input::KeyAction::Pressed ? input::KeyCode::Tab
+                                                         : input::KeyCode::LeftAlt;
+    if (key == input::KeyCode::Tab) {
+      (void)w.process_input(input::KeyInputEvent{
+          .key = key, .action = action, .modifiers = input::ModAlt});
+      CHECK_W(w.switcher_selection() == 31); // the order within the space: 32, 31
+    } else {
+      (void)w.process_input(input::KeyInputEvent{.key = key, .action = action});
+    }
+  }
+
+  // Editing a name ends with anything that is not typing, and is kept.
+  apply(sm.handle_shell_click("board-ws1"));
+  if (sm.active_board_index() != 0) apply(sm.handle_shell_click("board-ws1"));
+  apply(sm.handle_shell_click("btn-toggle-rail"));
+  auto edit = [&](const char *text) {
+    CHECK_W(sm.begin_rename_workspace(0));
+    CHECK_W(sm.handle_global_input(input::TextInputEvent{text}, acts));
+  };
+  edit("1");
+  CHECK_W(!sm.handle_global_input(
+      input::PointerButtonEvent{.action = input::ButtonAction::Pressed, .x = 700,
+                                .y = 400}, acts));
+  CHECK_W(!sm.is_renaming_workspace() && sm.space_title(0) == "Диплом1");
+  edit("2");
+  CHECK_W(!sm.handle_global_input(
+      input::KeyInputEvent{.key = input::KeyCode::LeftSuper}, acts));
+  CHECK_W(!sm.handle_global_input(
+      input::KeyInputEvent{.key = input::KeyCode::Digit2, .modifiers = input::ModSuper},
+      acts));
+  CHECK_W(!sm.is_renaming_workspace() && sm.space_title(0) == "Диплом12");
+  edit("3");
+  apply(sm.handle_shell_hook({wm::ShellHookKind::WorkspaceSwitched, 1, 1}));
+  CHECK_W(!sm.is_renaming_workspace() && sm.space_title(0) == "Диплом123");
+}
+
+void test_switching_panel_layout_live() {
+  std::cout << "Testing the panel layout switched while a window is maximized...\n";
+  auto sm = make_test_session("corner");
+  sm.set_viewport(1440, 900);
+  raster::RasterEngine engine;
+  wm::WindowManager w(engine.scene(), sm.compute_workarea());
+  auto apply = [&](const std::vector<wm::SessionAction> &acts) {
+    for (const auto &a : acts) (void)wm::apply_wm_action(a, engine, w, 9000);
+  };
+  raster::WindowCreateParams wp;
+  wp.id = 5;
+  wp.geometry = raster::RectF{400, 100, 500, 300};
+  (void)engine.scene().create_window(wp, nullptr);
+  w.manage_window(5);
+  apply(sm.on_window_created(5, "Notes", "notes"));
+  const bool open_before = !sm.build_shell_model()->rail_collapsed;
+  apply(sm.handle_shell_hook({wm::ShellHookKind::ToggleMaximize, 5}));
+  CHECK_W(sm.maximized_surface() == 5 && sm.build_shell_model()->rail_collapsed);
+
+  auto next = sm.config();
+  next.panel_layout = "column";
+  apply(sm.apply_settings(next));
+  const auto *win = engine.scene().find_window(5);
+  CHECK_W(sm.maximized_surface() == 0 && win->maximized);
+  CHECK_W(win->decoration == protocol::DecorationMode::Themed);
+  CHECK_W(!sm.build_shell_model()->rail_collapsed == open_before);
+  CHECK_W(win->geometry.x == sm.compute_workarea().x &&
+          win->geometry.width == sm.compute_workarea().width);
+
+  // Back again: the session does not know what was maximized beside the column.
+  next.panel_layout = "corner";
+  apply(sm.apply_settings(next));
+  CHECK_W(!win->maximized && win->geometry.width == 500.0f);
+  apply(sm.handle_shell_hook({wm::ShellHookKind::ToggleMaximize, 5}));
+  CHECK_W(win->maximized && sm.maximized_surface() == 5);
+  std::cout << "  [PASS]\n";
 }
 
 void test_dragging_rows_in_the_column() {
@@ -1982,9 +2068,18 @@ void test_wallpaper_source_wins_over_workspace() {
   sm.set_board_wallpaper("", "file:///global.png");
   CHECK_W(sm.active_wallpaper() == "file:///ws.png"); // manual: the workspace's own
   sm.set_wallpaper_mode("carousel");
-  CHECK_W(sm.active_wallpaper() == "file:///global.png"); // a source wins everywhere
+  sm.set_source_wallpaper("file:///carousel/7.png");
+  CHECK_W(sm.active_wallpaper() == "file:///carousel/7.png"); // a source wins everywhere
+  CHECK_W(sm.config().wallpaper == "file:///global.png"); // what gets saved is untouched
   sm.set_wallpaper_mode("manual");
   CHECK_W(sm.active_wallpaper() == "file:///ws.png"); // and the hand-picked one is kept
+
+  // The wallpaper of a workspace added later waits for it, also across a save.
+  sm.set_board_wallpaper("ws4", "file:///four.png");
+  CHECK_W(sm.saved_wallpapers().size() == 1);
+  (void)sm.handle_shell_click("btn-add-board");
+  CHECK_W(sm.config().boards.back().id == "ws4");
+  CHECK_W(sm.active_wallpaper() == "file:///four.png" && sm.saved_wallpapers().empty());
   std::cout << "  [PASS]\n";
 }
 
@@ -2112,6 +2207,7 @@ void test_shell_bugfix_regressions() {
 int main() {
   test_powerbox_file_pick();
   test_wallpaper_source_wins_over_workspace();
+  test_switching_panel_layout_live();
   test_settings_reload_and_notify();
   test_widget_slots_placement();
   test_app_shell_items();
