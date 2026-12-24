@@ -1,8 +1,10 @@
 #include <giraffa/ipc/posix_transport.hxx>
 #include <giraffa/protocol/codec.hxx>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
@@ -150,6 +152,9 @@ public:
         static_cast<std::uint32_t>(packet.payload.size()),
         static_cast<std::uint32_t>(packet.handles.size()),
     };
+    if (m_MaxQueued > 0) {
+      return enqueue(header, std::move(packet));
+    }
 
     // Send header alongside SCM_RIGHTS ancillary data so handle ownership is
     // strictly bound to this exact message header.
@@ -162,26 +167,8 @@ public:
     msg.msg_iovlen = 1;
 
     std::vector<char> control_buf;
-    if (!packet.handles.empty()) {
-      const std::size_t fds_bytes = packet.handles.size() * sizeof(int);
-      control_buf.resize(CMSG_SPACE(fds_bytes), 0);
-      msg.msg_control = control_buf.data();
-      msg.msg_controllen = control_buf.size();
-
-      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-      cmsg->cmsg_level = SOL_SOCKET;
-      cmsg->cmsg_type = SCM_RIGHTS;
-      cmsg->cmsg_len = CMSG_LEN(fds_bytes);
-
-      std::vector<int> fds;
-      fds.reserve(packet.handles.size());
-      for (const auto &h : packet.handles) {
-        if (!h.valid()) {
-          return TransportStatus::Error;
-        }
-        fds.push_back(static_cast<int>(h.raw()));
-      }
-      std::memcpy(CMSG_DATA(cmsg), fds.data(), fds_bytes);
+    if (!attach_handles(msg, control_buf, packet.handles)) {
+      return TransportStatus::Error;
     }
 
     std::size_t header_sent = 0;
@@ -314,6 +301,48 @@ public:
     return TransportStatus::Ok;
   }
 
+  void queue_sends(std::size_t max_bytes) override { m_MaxQueued = max_bytes; }
+
+  std::size_t queued_bytes() const noexcept override { return m_QueuedBytes; }
+
+  TransportStatus flush() override {
+    while (!m_Queue.empty()) {
+      if (m_Fd < 0) {
+        return TransportStatus::Closed;
+      }
+      Outgoing &out = m_Queue.front();
+      struct iovec iov {};
+      iov.iov_base = out.bytes.data() + out.sent;
+      iov.iov_len = out.bytes.size() - out.sent;
+      struct msghdr msg {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      std::vector<char> control_buf;
+      if (out.sent == 0 && !out.handles.empty()) {
+        iov.iov_len = sizeof(WireHeader); // the handles belong to the header
+        (void)attach_handles(msg, control_buf, out.handles);
+      }
+      const ssize_t n = ::sendmsg(m_Fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) {
+        out.sent += static_cast<std::size_t>(n);
+        m_QueuedBytes -= static_cast<std::size_t>(n);
+        if (out.sent == out.bytes.size()) {
+          m_Queue.pop_front();
+        }
+        continue;
+      }
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return TransportStatus::Ok; // the peer is busy: next time
+      }
+      close();
+      return TransportStatus::Closed;
+    }
+    return TransportStatus::Ok;
+  }
+
   bool is_open() const noexcept override { return m_Fd >= 0; }
 
   void close() noexcept override {
@@ -321,16 +350,77 @@ public:
       ::close(m_Fd);
       m_Fd = -1;
     }
+    m_Queue.clear();
+    m_QueuedBytes = 0;
   }
 
 private:
+  struct Outgoing {
+    std::vector<std::uint8_t> bytes; // header and payload
+    std::vector<OsHandle> handles;
+    std::size_t sent = 0;
+  };
+
+  /// Puts `handles` into the ancillary data of `msg`; `storage` must outlive it.
+  static bool attach_handles(struct msghdr &msg, std::vector<char> &storage,
+                             const std::vector<OsHandle> &handles) {
+    if (handles.empty()) {
+      return true;
+    }
+    std::vector<int> fds;
+    fds.reserve(handles.size());
+    for (const auto &h : handles) {
+      if (!h.valid()) {
+        return false;
+      }
+      fds.push_back(static_cast<int>(h.raw()));
+    }
+    const std::size_t fds_bytes = fds.size() * sizeof(int);
+    storage.assign(CMSG_SPACE(fds_bytes), 0);
+    msg.msg_control = storage.data();
+    msg.msg_controllen = storage.size();
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(fds_bytes);
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), fds_bytes);
+    return true;
+  }
+
+  TransportStatus enqueue(const WireHeader &header, Packet &&packet) {
+    for (const auto &h : packet.handles) {
+      if (!h.valid()) {
+        return TransportStatus::Error;
+      }
+    }
+    const std::size_t size = sizeof(header) + packet.payload.size();
+    if (m_QueuedBytes + size > m_MaxQueued) {
+      close();
+      return TransportStatus::Closed;
+    }
+    Outgoing out;
+    out.bytes.resize(size);
+    std::memcpy(out.bytes.data(), &header, sizeof(header));
+    std::copy(packet.payload.begin(), packet.payload.end(),
+              out.bytes.begin() + sizeof(header));
+    out.handles = std::move(packet.handles);
+    m_Queue.push_back(std::move(out));
+    m_QueuedBytes += size;
+    return flush();
+  }
+
   int m_Fd = -1;
+  std::size_t m_MaxQueued = 0; // 0: send() waits for the peer
+  std::deque<Outgoing> m_Queue;
+  std::size_t m_QueuedBytes = 0;
 };
 
 class PosixUnixServer final : public ITransportServer {
 public:
   PosixUnixServer(int listen_fd, std::string socket_path)
-      : m_ListenFd(listen_fd), m_SocketPath(std::move(socket_path)) {}
+      : m_ListenFd(listen_fd), m_SocketPath(std::move(socket_path)) {
+    (void)::lstat(m_SocketPath.c_str(), &m_File);
+  }
 
   ~PosixUnixServer() override { close(); }
 
@@ -369,7 +459,11 @@ public:
       m_ListenFd = -1;
     }
     if (!m_SocketPath.empty()) {
-      ::unlink(m_SocketPath.c_str());
+      struct stat now {}; // only our own file, not one that took its place
+      if (::lstat(m_SocketPath.c_str(), &now) == 0 && now.st_dev == m_File.st_dev &&
+          now.st_ino == m_File.st_ino) {
+        ::unlink(m_SocketPath.c_str());
+      }
       m_SocketPath.clear();
     }
   }
@@ -377,6 +471,7 @@ public:
 private:
   int m_ListenFd = -1;
   std::string m_SocketPath;
+  struct stat m_File {};
 };
 
 class PosixSharedMemoryAllocator final : public ISharedMemoryAllocator {
@@ -444,11 +539,28 @@ create_unix_server(std::string_view socket_path) {
   }
 
   std::string path_str(socket_path);
-  ::unlink(path_str.c_str());
-
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
   std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
+
+  // Clear away what a crashed session left, and nothing else: not a file that
+  // is no socket, and not the socket of a session that still answers.
+  struct stat old {};
+  if (::lstat(path_str.c_str(), &old) == 0) {
+    const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    const bool dead =
+        S_ISSOCK(old.st_mode) && probe >= 0 &&
+        ::connect(probe, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 &&
+        errno == ECONNREFUSED;
+    if (probe >= 0) {
+      ::close(probe);
+    }
+    if (!dead) {
+      ::close(fd);
+      return nullptr;
+    }
+    ::unlink(path_str.c_str());
+  }
 
   if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
     ::close(fd);

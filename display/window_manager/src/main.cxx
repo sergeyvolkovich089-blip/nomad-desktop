@@ -93,6 +93,37 @@ struct ClientSession {
   std::vector<raster::SurfaceId> surfaces;
 };
 
+/// What an app may leave unread before the shell gives it up.
+constexpr std::size_t kMaxUnread = 48U * 1024U * 1024U;
+
+/// Never waits for the app: one that is busy (shredding a big file, a slow
+/// network folder) must not stop the desktop. Pointer moves are left out while
+/// it is behind; it hears of the next one when it has caught up.
+void send_to_app(ipc::ITransportChannel &channel, ipc::Packet &&packet) {
+  constexpr std::size_t kBehind = 64U * 1024U;
+  if (channel.queued_bytes() > kBehind) {
+    const auto *env = protocol::decode_server_envelope(packet.payload);
+    const auto *in = env != nullptr ? env->payload_as_InputEvent() : nullptr;
+    if (in != nullptr &&
+        in->payload_type() == protocol::RawInputPayload::PointerMove) {
+      return;
+    }
+  }
+  (void)channel.send(std::move(packet));
+}
+
+/// `name`, or `name 2`, `name 3`... in front of the extension: the first that
+/// is still free in `dir`.
+std::string free_file_name(const vfs::IVfsBackend &fs,
+                           const std::filesystem::path &dir, const std::string &name) {
+  const std::filesystem::path p(name);
+  std::string out = name;
+  for (int n = 2; n < 1000 && fs.exists((dir / out).string()); ++n) {
+    out = p.stem().string() + " " + std::to_string(n) + p.extension().string();
+  }
+  return out;
+}
+
 /// Thread-safe mailbox between the session controller and the compositor thread.
 /// Holds a weak_ptr so ShellSurfaceContent is always destroyed on the compositor
 /// thread before RasterEngine/FontEngine tears down.
@@ -240,8 +271,11 @@ int main(int argc, char **argv) {
     const std::filesystem::path dt_dir(GIRAFFA_DEFAULT_DATATYPES_DIR);
     std::error_code ec;
     if (std::filesystem::is_directory(dt_dir, ec)) {
-      for (const auto &ent : std::filesystem::directory_iterator(dt_dir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
+      std::filesystem::directory_iterator pos(dt_dir, ec);
+      for (; !ec && pos != std::filesystem::directory_iterator(); pos.increment(ec)) {
+        const auto &ent = *pos;
+        std::error_code file_ec;
+        if (!ent.is_regular_file(file_ec)) continue;
         const auto ext = ent.path().extension().string();
         if (ext != ".datatype" && ext != ".so") continue;
         std::string err;
@@ -755,6 +789,25 @@ int main(int argc, char **argv) {
   std::unordered_map<std::uint64_t, PendingDropMeta> drop_meta;
   std::uint64_t next_client_id = 1;
 
+  // File pickers that run: one that ends without an answer counts as cancelled.
+  struct RunningPicker {
+    apps::ProcessId pid = 0;
+    std::string token;
+    std::optional<std::chrono::steady_clock::time_point> exited;
+  };
+  std::vector<RunningPicker> pickers; // under state_mutex
+  auto cancel_pick_locked = [&](const std::string &token) {
+    if (token.empty()) return;
+    auto cancel = session.complete_file_pick(token, "");
+    if (cancel.empty()) return;
+    wm_thread.post_command([cancel = std::move(cancel)](raster::RasterEngine &eng,
+                                                        wm::WindowManager &wm) {
+      for (const auto &a : cancel) {
+        (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
+      }
+    });
+  };
+
   struct PendingProjectSave {
     std::string file_name;
     std::string full_path;
@@ -913,24 +966,18 @@ int main(int argc, char **argv) {
         for (const auto &kv : la.extra_env) {
           rq->env.push_back(kv);
         }
-        if (app_launcher && app_launcher->launch(*rq)) {
+        const auto pid = app_launcher ? app_launcher->launch(*rq) : std::nullopt;
+        if (pid) {
+          if (!la.pick_token.empty()) {
+            pickers.push_back({*pid, la.pick_token, std::nullopt});
+          }
           session.set_status("Started " + la.app_id);
           continue;
         }
       }
       session.set_status("Failed to launch " + la.app_id);
       session.cancel_pending_widget_launch(la.app_id);
-      if (!la.pick_token.empty()) { // the asking app gets a cancel, not silence
-        auto cancel = session.complete_file_pick(la.pick_token, "");
-        if (!cancel.empty()) {
-          wm_thread.post_command([cancel = std::move(cancel)](raster::RasterEngine &eng,
-                                                              wm::WindowManager &wm) {
-            for (const auto &a : cancel) {
-              (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
-            }
-          });
-        }
-      }
+      cancel_pick_locked(la.pick_token); // the asking app gets a cancel, not silence
     }
 
     for (const auto &ou : open_uris) {
@@ -1170,6 +1217,18 @@ int main(int argc, char **argv) {
   std::thread ipc_thread;
 #if defined(GIRAFFA_HAS_POSIX_IPC)
   auto ipc_server = ipc::posix::create_unix_server(socket_path);
+  // Another session listens there already: take the next free name. Apps get
+  // it from their environment.
+  for (int n = 1; !ipc_server && n < 10; ++n) {
+    const std::string next = socket_path + "-" + std::to_string(n);
+    if ((ipc_server = ipc::posix::create_unix_server(next))) {
+      socket_path = next;
+    }
+  }
+  if (!ipc_server) {
+    std::cerr << "[WM] Cannot listen on " << socket_path
+              << ": Giraffa apps will not be able to connect\n";
+  }
   if (ipc_server) {
     std::cout << "[WM] Listening for Giraffa libdisplay clients on "
               << socket_path << "\n";
@@ -1181,6 +1240,7 @@ int main(int argc, char **argv) {
           auto sess = std::make_unique<ClientSession>();
           sess->id = cid;
           sess->channel = std::move(ch);
+          sess->channel->queue_sends(kMaxUnread);
           clients.emplace(cid, std::move(sess));
           std::cout << "[WM] Client #" << cid << " connected\n";
         }
@@ -1190,6 +1250,7 @@ int main(int argc, char **argv) {
           std::lock_guard lock(state_mutex);
           bool shell_dirty = false;
           for (auto &[cid, sess] : clients) {
+            (void)sess->channel->flush();
             ipc::Packet pkt;
             while (true) {
               const auto st = sess->channel->recv(pkt, 0);
@@ -1634,27 +1695,34 @@ int main(int argc, char **argv) {
 
                         if (meta.target_id == "transformer-drop") {
                           if (auto res = flow_transformers.transform(payload)) {
-                            const std::string safe_out = sanitize_filename(
-                                res->output_filename, tf->transfer_id());
+                            const std::string safe_out = free_file_name(
+                                *host_vfs, flow_exports_dir,
+                                sanitize_filename(res->output_filename,
+                                                  tf->transfer_id()));
                             const auto out_path =
                                 (flow_exports_dir / safe_out).string();
-                            (void)host_vfs->write_bytes(out_path,
-                                                        res->output_bytes);
-                            session.on_flow_item_received(safe_out, res->summary);
+                            if (host_vfs->write_bytes(out_path, res->output_bytes)) {
+                              session.on_flow_item_received(safe_out, res->summary);
+                            } else {
+                              session.set_status("Could not save " + safe_out);
+                            }
                           } else {
                             session.on_flow_transfer_finished(tf->transfer_id(),
                                                               meta.target_id);
                           }
                         } else {
-                          const std::string fname = sanitize_filename(
-                              meta.suggested_name, tf->transfer_id());
+                          const std::string fname = free_file_name(
+                              *host_vfs, flow_exports_dir,
+                              sanitize_filename(meta.suggested_name,
+                                                tf->transfer_id()));
                           const auto out_path =
                               (flow_exports_dir / fname).string();
-                          if (!payload.bytes.empty()) {
-                            (void)host_vfs->write_bytes(out_path, payload.bytes);
+                          if (host_vfs->write_bytes(out_path, payload.bytes)) {
+                            session.on_flow_item_received(fname,
+                                                          "Shelf saved: " + fname);
+                          } else {
+                            session.set_status("Could not save " + fname);
                           }
-                          session.on_flow_item_received(fname,
-                                                        "Shelf saved: " + fname);
                         }
                       } else {
                         session.set_status("Transfer cancelled or failed");
@@ -1672,21 +1740,21 @@ int main(int argc, char **argv) {
             if (rp.destination_client != 0) {
               if (auto cit = clients.find(rp.destination_client);
                   cit != clients.end()) {
-                (void)cit->second->channel->send(std::move(rp.packet));
+                send_to_app(*cit->second->channel, std::move(rp.packet));
               }
             } else if (rp.destination_surface != 0) {
               if (auto oit = surface_owner.find(rp.destination_surface);
                   oit != surface_owner.end()) {
                 if (auto cit = clients.find(oit->second);
                     cit != clients.end()) {
-                  (void)cit->second->channel->send(std::move(rp.packet));
+                  send_to_app(*cit->second->channel, std::move(rp.packet));
                 }
               }
             } else {
               for (auto &[cid, sess] : clients) {
                 ipc::Packet copy;
                 copy.payload = rp.packet.payload;
-                (void)sess->channel->send(std::move(copy));
+                send_to_app(*sess->channel, std::move(copy));
               }
             }
           }
@@ -1806,7 +1874,22 @@ int main(int argc, char **argv) {
     wm_thread.post_tick(tick_dt);
     wm_thread.wait_idle();
     if (app_launcher) {
-      (void)app_launcher->reap_exited();
+      const auto exited = app_launcher->reap_exited();
+      std::lock_guard lock(state_mutex);
+      if (!pickers.empty()) {
+        for (auto &p : pickers) {
+          if (std::find(exited.begin(), exited.end(), p.pid) != exited.end()) {
+            p.exited = now;
+          }
+        }
+        // A moment later: its answer may still be on the way. After an answer
+        // the token is spent and this does nothing.
+        std::erase_if(pickers, [&](const RunningPicker &p) {
+          const bool over = p.exited && now - *p.exited > std::chrono::seconds(1);
+          if (over) cancel_pick_locked(p.token);
+          return over;
+        });
+      }
     }
 
     {

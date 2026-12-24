@@ -193,11 +193,11 @@ void test_posix_launcher() {
 
   std::size_t reaped = 0;
   for (int i = 0; i < 200 && reaped == 0; ++i) {
-    reaped += launcher->reap_exited();
+    reaped += launcher->reap_exited().size();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   CHECK(reaped == 1);
-  CHECK(launcher->reap_exited() == 0);
+  CHECK(launcher->reap_exited().empty());
   CHECK(std::filesystem::exists(marker));
   std::filesystem::remove(marker);
   std::cout << "   [PASS] spawn, missing binary rejected, reaped\n";

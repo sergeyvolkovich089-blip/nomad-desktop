@@ -637,7 +637,11 @@ void Connection::dispatch_envelope(const protocol::ServerEnvelope &env,
   }
   case protocol::ServerMessage::TransferRequested: {
     if (const auto *tr = env.payload_as_TransferRequested();
-        tr && m_Callbacks.on_transfer_requested) {
+        tr && !m_Callbacks.on_transfer_requested) {
+      // The receiver waits for an answer.
+      (void)complete_transfer(tr->transfer_id(), protocol::TransferStatus::UnsupportedType,
+                              "not supported by the source");
+    } else if (tr) {
       TransferRequestedInfo info;
       info.transfer_id = tr->transfer_id();
       info.source_surface_id = tr->source_surface_id();

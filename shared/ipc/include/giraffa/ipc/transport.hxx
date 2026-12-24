@@ -31,6 +31,13 @@ public:
 
   [[nodiscard]] virtual TransportStatus send(Packet &&packet) = 0;
 
+  /// For a side that must never wait for its peer (the shell). From now on
+  /// send() keeps what the peer does not take at once, and flush() sends it on.
+  /// A peer that leaves more than `max_bytes` unread is given up: Closed.
+  virtual void queue_sends(std::size_t max_bytes) { (void)max_bytes; }
+  virtual TransportStatus flush() { return TransportStatus::Ok; }
+  [[nodiscard]] virtual std::size_t queued_bytes() const noexcept { return 0; }
+
   /// Receives the next packet.
   /// `timeout_ms`: < 0 blocks indefinitely, 0 polls without blocking, > 0 waits up to N ms.
   [[nodiscard]] virtual TransportStatus recv(Packet &out_packet,

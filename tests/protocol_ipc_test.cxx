@@ -394,6 +394,105 @@ void test_client_waits_for_the_rest_of_a_packet() {
 }
 #endif
 
+#if defined(GIRAFFA_HAS_POSIX_IPC)
+// The shell sends under its lock: an app that does not read must not hold it.
+void test_shell_never_waits() {
+  using namespace giraffa;
+  using clock = std::chrono::steady_clock;
+  const std::string path =
+      "/tmp/giraffa_ipc_busy_" + std::to_string(::getpid()) + ".sock";
+  auto server = ipc::posix::create_unix_server(path);
+  CHECK(server != nullptr);
+  auto app = ipc::posix::connect_unix_socket(path);
+  auto shell = server->accept(2000);
+  CHECK(app && shell);
+  shell->queue_sends(3 * 1024 * 1024);
+  auto shm = ipc::posix::create_posix_shm_allocator();
+
+  const auto start = clock::now();
+  constexpr int kPackets = 2000;
+  for (int i = 0; i < kPackets; ++i) {
+    ipc::Packet p;
+    p.payload.assign(1000, static_cast<std::uint8_t>(i % 251));
+    if (i % 100 == 7) { // handles stay with their packet
+      auto region = shm->allocate(64, "busy");
+      region.data()[0] = static_cast<std::uint8_t>(i % 251);
+      p.handles.push_back(region.duplicate_handle());
+    }
+    CHECK(shell->send(std::move(p)) == ipc::TransportStatus::Ok);
+  }
+  CHECK(clock::now() - start < std::chrono::milliseconds(1500));
+  CHECK(shell->queued_bytes() > 0);
+
+  std::thread reader([&] { // the app wakes up: nothing is lost or out of order
+    for (int i = 0; i < kPackets; ++i) {
+      ipc::Packet p;
+      CHECK(app->recv(p, 2000) == ipc::TransportStatus::Ok);
+      CHECK(p.payload.size() == 1000 && p.payload[999] == i % 251);
+      CHECK(p.handles.size() == (i % 100 == 7 ? 1U : 0U));
+      if (!p.handles.empty()) {
+        auto region = shm->map(std::move(p.handles[0]), 64, false);
+        CHECK(region.valid() && region.data()[0] == i % 251);
+      }
+    }
+  });
+  while (shell->queued_bytes() > 0) {
+    CHECK(shell->flush() == ipc::TransportStatus::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  reader.join();
+
+  // One that never wakes up is given up, still without waiting.
+  auto st = ipc::TransportStatus::Ok;
+  for (int i = 0; i < 100 && st == ipc::TransportStatus::Ok; ++i) {
+    ipc::Packet p;
+    p.payload.assign(256 * 1024, 1);
+    st = shell->send(std::move(p));
+  }
+  CHECK(st == ipc::TransportStatus::Closed && !shell->is_open());
+  server->close();
+  std::cout << "  [PASS] a busy app does not hold the shell\n";
+}
+
+void test_socket_is_not_taken_over() {
+  using namespace giraffa;
+  const std::string path =
+      "/tmp/giraffa_ipc_own_" + std::to_string(::getpid()) + ".sock";
+  auto first = ipc::posix::create_unix_server(path);
+  CHECK(first != nullptr);
+  CHECK(ipc::posix::create_unix_server(path) == nullptr); // it answers
+  CHECK(ipc::posix::connect_unix_socket(path) != nullptr);
+
+  // Someone removed the file and another session took the name: closing the
+  // first leaves the second alone.
+  ::unlink(path.c_str());
+  auto second = ipc::posix::create_unix_server(path);
+  CHECK(second != nullptr);
+  first->close();
+  CHECK(ipc::posix::connect_unix_socket(path) != nullptr);
+  second->close();
+  CHECK(::access(path.c_str(), F_OK) != 0);
+
+  // Left behind by a crash: cleared away. Not a socket: left alone.
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+  const int stale = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(::bind(stale, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+  ::close(stale);
+  auto third = ipc::posix::create_unix_server(path);
+  CHECK(third != nullptr);
+  third->close();
+  std::FILE *f = std::fopen(path.c_str(), "w");
+  CHECK(f != nullptr);
+  std::fclose(f);
+  CHECK(ipc::posix::create_unix_server(path) == nullptr);
+  CHECK(::access(path.c_str(), F_OK) == 0);
+  ::unlink(path.c_str());
+  std::cout << "  [PASS] a second session does not take the socket\n";
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -429,6 +528,8 @@ int main() {
     server->close();
   }
   test_client_waits_for_the_rest_of_a_packet();
+  test_shell_never_waits();
+  test_socket_is_not_taken_over();
 #endif
 
   std::cout << "All protocol & IPC tests passed.\n";

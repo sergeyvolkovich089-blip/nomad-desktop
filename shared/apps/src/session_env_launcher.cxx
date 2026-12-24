@@ -25,7 +25,7 @@ public:
     return m_Inner->launch(rq);
   }
 
-  std::size_t reap_exited() override { return m_Inner->reap_exited(); }
+  std::vector<ProcessId> reap_exited() override { return m_Inner->reap_exited(); }
 
 private:
   std::unique_ptr<IAppLauncher> m_Inner;

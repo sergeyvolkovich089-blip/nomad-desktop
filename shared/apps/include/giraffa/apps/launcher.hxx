@@ -34,8 +34,8 @@ public:
   launch(const LaunchRequest &request) = 0;
 
   /// Collects exited children (no zombies in a long-running session).
-  /// Returns how many were reaped. Never blocks.
-  virtual std::size_t reap_exited() { return 0; }
+  /// Returns their ids. Never blocks.
+  virtual std::vector<ProcessId> reap_exited() { return {}; }
 };
 
 /// posix_spawnp-based launcher; nullptr on platforms without it.

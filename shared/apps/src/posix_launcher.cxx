@@ -99,14 +99,14 @@ public:
     return static_cast<ProcessId>(pid);
   }
 
-  std::size_t reap_exited() override {
+  std::vector<ProcessId> reap_exited() override {
     std::lock_guard lock(m_Mutex);
-    std::size_t reaped = 0;
+    std::vector<ProcessId> reaped;
     std::erase_if(m_Children, [&](pid_t pid) {
       int status = 0;
       const pid_t r = ::waitpid(pid, &status, WNOHANG);
       if (r == pid || (r < 0 && errno == ECHILD)) {
-        ++reaped;
+        reaped.push_back(static_cast<ProcessId>(pid));
         return true;
       }
       return false;
