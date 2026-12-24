@@ -63,7 +63,7 @@ int compute_pct(const CpuSample &prev, const CpuSample &cur) {
       (cur.total > prev.total) ? (cur.total - prev.total) : 0;
   const std::uint64_t didle =
       (cur.idle > prev.idle) ? (cur.idle - prev.idle) : 0;
-  if (dtot == 0) {
+  if (dtot == 0 || didle >= dtot) {
     return 0;
   }
   return static_cast<int>(std::clamp<std::uint64_t>(
@@ -81,10 +81,15 @@ struct MemStats {
 
 MemStats read_mem_stats() {
   std::ifstream f("/proc/meminfo");
-  std::string key, unit;
-  std::uint64_t val = 0;
+  std::string line;
   std::uint64_t total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
-  while (f >> key >> val >> unit) {
+  while (std::getline(f, line)) {
+    std::istringstream iss(line);
+    std::string key;
+    std::uint64_t val = 0;
+    if (!(iss >> key >> val)) {
+      continue;
+    }
     if (key == "MemTotal:") total_kb = val;
     else if (key == "MemAvailable:") avail_kb = val;
     else if (key == "SwapTotal:") swap_total_kb = val;
@@ -448,6 +453,7 @@ int main(int argc, char **argv) {
     (void)surface.commit(token++);
   };
 
+  auto last_sample = std::chrono::steady_clock::now();
   display::EventCallbacks cb;
   cb.on_frame_done = [&](const display::FrameDoneInfo &fd) {
     if (fd.surface_id == surface.id()) {
@@ -486,6 +492,7 @@ int main(int argc, char **argv) {
       state.paused = !state.paused;
       if (!state.paused) {
         prev_cpu = read_cpu_snapshot();
+        last_sample = std::chrono::steady_clock::now();
       }
     } else if (id == "btn-rate") {
       state.interval_sec =
@@ -499,7 +506,7 @@ int main(int argc, char **argv) {
 
   sample_now();
   repaint();
-  auto last_sample = std::chrono::steady_clock::now();
+  last_sample = std::chrono::steady_clock::now();
   const auto start_tp = last_sample;
 
   while (running && conn.is_open()) {

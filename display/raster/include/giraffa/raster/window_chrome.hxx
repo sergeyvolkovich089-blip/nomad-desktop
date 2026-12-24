@@ -37,6 +37,9 @@ public:
                         std::span<const objects::LiveWidget> widgets,
                         std::uint32_t width, std::uint32_t height);
 
+  /// Paints the exterior drop shadow outside the window frame (call before
+  /// clipping to window geometry).
+  void paint_shadow(ICanvas2D &canvas) const;
   /// `screen` is the whole screen in frame coordinates, for glass themes.
   void paint(ICanvas2D &canvas, std::optional<RectF> screen = std::nullopt) const;
   /// Paints the crisp 1px outer frame outline on top of client content.

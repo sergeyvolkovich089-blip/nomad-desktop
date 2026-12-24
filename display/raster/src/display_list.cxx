@@ -7,6 +7,7 @@ namespace giraffa::raster {
 void DisplayList::clear() noexcept {
   m_Commands.clear();
   m_Images.clear();
+  m_PostProcess = {};
 }
 
 void DisplayList::upload_images(ICanvas2D &target) const {
@@ -30,6 +31,14 @@ void DisplayList::replay_commands(ICanvas2D &target) const {
             target.concat_transform(c.matrix);
           } else if constexpr (std::is_same_v<T, CmdMultiplyOpacity>) {
             target.multiply_opacity(c.alpha);
+          } else if constexpr (std::is_same_v<T, CmdPushLayer>) {
+            target.push_layer(c.bounds, c.opacity, c.clip_radius);
+          } else if constexpr (std::is_same_v<T, CmdPopLayer>) {
+            target.pop_layer();
+          } else if constexpr (std::is_same_v<T, CmdBackdropBlur>) {
+            target.draw_backdrop_blur(c.blur);
+          } else if constexpr (std::is_same_v<T, CmdSetPostProcess>) {
+            target.set_post_process(c.params);
           } else if constexpr (std::is_same_v<T, CmdFillRect>) {
             target.fill_rect(c.rect, c.radius, c.color);
           } else if constexpr (std::is_same_v<T, CmdFillLinearGradient>) {
@@ -90,6 +99,21 @@ void DisplayList::concat_transform(Transform2D matrix) {
 
 void DisplayList::multiply_opacity(float alpha) {
   m_Commands.emplace_back(CmdMultiplyOpacity{alpha});
+}
+
+void DisplayList::push_layer(RectF bounds, float opacity, Radii clip_radius) {
+  m_Commands.emplace_back(CmdPushLayer{bounds, opacity, clip_radius});
+}
+
+void DisplayList::pop_layer() { m_Commands.emplace_back(CmdPopLayer{}); }
+
+void DisplayList::draw_backdrop_blur(const BackdropBlur &blur) {
+  m_Commands.emplace_back(CmdBackdropBlur{blur});
+}
+
+void DisplayList::set_post_process(const PostProcessParams &params) {
+  m_PostProcess = params;
+  m_Commands.emplace_back(CmdSetPostProcess{params});
 }
 
 void DisplayList::fill_rect(RectF rect, Radii radius, Color color) {

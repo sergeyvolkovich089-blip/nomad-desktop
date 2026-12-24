@@ -349,6 +349,54 @@ void test_file_pick_messages() {
   std::cout << "   [PASS]\n";
 }
 
+void test_global_resource_and_expectation_isolation() {
+  std::cout << "7) Untrusted clients cannot overwrite shared resources or clear others' expectations...\n";
+  Server srv;
+  auto &a = srv.connect(1);
+  auto &b = srv.connect(2);
+  srv.hello(a);
+  srv.hello(b);
+  const auto sa = srv.create(a, "Owner");
+
+  // Client B tries to register a global shared resource (surface_id = 0).
+  {
+    flatbuffers::FlatBufferBuilder fb(128);
+    const auto uri = fb.CreateString("app://system/icon");
+    const std::vector<std::uint8_t> bytes{1, 2, 3, 4};
+    const auto dv = fb.CreateVector(bytes);
+    const auto req = protocol::CreateRegisterResource(
+        fb, 0, uri, protocol::ResourceKind::Image, dv, -1, 0, 0);
+    CHECK(b.conn->send_client_envelope(
+              fb, protocol::ClientMessage::RegisterResource, req.Union()) ==
+          ipc::TransportStatus::Ok);
+  }
+  // Client A sets an InputExpectation; Client B tries to cancel it with surface_id=0.
+  {
+    flatbuffers::FlatBufferBuilder fb(128);
+    const auto types = fb.CreateVectorOfStrings({"giraffa/fs.file"});
+    const auto prompt = fb.CreateString("Pick");
+    const auto req = protocol::CreateSetInputExpectation(fb, sa, 42, types, prompt);
+    CHECK(a.conn->send_client_envelope(
+              fb, protocol::ClientMessage::SetInputExpectation, req.Union()) ==
+          ipc::TransportStatus::Ok);
+  }
+  srv.pump();
+  CHECK(b.errors.size() == 1);
+  CHECK(srv.engine.scene().active_expectation().active());
+
+  {
+    flatbuffers::FlatBufferBuilder fb(64);
+    const auto req = protocol::CreateSetInputExpectation(fb, 0, 0, 0, 0);
+    CHECK(b.conn->send_client_envelope(
+              fb, protocol::ClientMessage::SetInputExpectation, req.Union()) ==
+          ipc::TransportStatus::Ok);
+  }
+  srv.pump();
+  CHECK(b.errors.size() == 2);
+  CHECK(srv.engine.scene().active_expectation().active());
+  std::cout << "   [PASS] shared resources & expectations isolated per client\n";
+}
+
 int main() {
   test_distinct_ranges_and_direct_welcome();
   test_foreign_surface_rejected();
@@ -356,6 +404,7 @@ int main() {
   test_shell_items_owned_and_activation_direct();
   test_settings_changed_direct();
   test_file_pick_messages();
+  test_global_resource_and_expectation_isolation();
   std::cout << "All client isolation tests passed.\n";
   return 0;
 }

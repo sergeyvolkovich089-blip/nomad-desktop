@@ -35,6 +35,8 @@ enum class ShellHookKind : std::uint8_t {
   TabGroupChanged = 9,
   /// The app replaced its titlebar widgets (`widgets`, labels translated).
   TitlebarWidgetsChanged = 10,
+  /// A maximized window was snapped or tiled out of maximized state by the WM.
+  MaximizedCleared = 11,
 };
 
 struct ShellHookEvent {
@@ -237,8 +239,10 @@ public:
   [[nodiscard]] bool is_animating() const noexcept { return m_Animating; }
   [[nodiscard]] bool switcher_active() const noexcept { return m_SwitcherActive; }
 
-private:
+  /// Syncs workspace interactivity (hides/disables windows on inactive boards).
   void sync_workspace_interactivity();
+
+private:
   void apply_snap(raster::SurfaceId id, SnapZone zone);
   void render_switcher_hud(raster::ICanvas2D &canvas);
   void render_overview_strip(raster::ICanvas2D &canvas);
@@ -331,6 +335,7 @@ private:
   bool m_SwitcherActive = false;
   std::vector<raster::SurfaceId> m_SwitcherOrder;
   std::size_t m_SwitcherIndex = 0;
+  std::vector<input::KeyCode> m_ConsumedShortcutKeys;
 
   // Magnetic edge snap state while interactively moving a window
   raster::SurfaceId m_TrackedMoveWin = 0;

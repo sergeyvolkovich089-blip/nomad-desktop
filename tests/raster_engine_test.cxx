@@ -761,12 +761,142 @@ void test_glass_themes() {
   std::cout << "   [PASS]\n";
 }
 
+void test_raster_regressions() {
+  std::cout << "6) Regressions: per-document ImageId isolation, single BufferRelease, pick-on-click...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+
+  // 6a) Two DocumentSurfaces with local inline SVGs get distinct ImageIds in one DisplayList
+  raster::DocumentSurface doc1(fonts), doc2(fonts);
+  doc1.set_viewport(200, 100, 1.0f);
+  doc2.set_viewport(200, 100, 1.0f);
+  const char *svg_a = "<svg width='20' height='20'><rect width='20' height='20' fill='red'/></svg>";
+  const char *svg_b = "<svg width='20' height='20'><circle cx='10' cy='10' r='8' fill='blue'/></svg>";
+  CHECK(doc1.load_document(svg_a));
+  CHECK(doc2.load_document(svg_b));
+  raster::DisplayList combined;
+  doc1.ensure_display_list().replay(combined);
+  doc2.ensure_display_list().replay(combined);
+  std::vector<raster::ImageId> drawn_ids;
+  for (const auto &cmd : combined.commands()) {
+    if (const auto *di = std::get_if<raster::CmdDrawImage>(&cmd)) {
+      drawn_ids.push_back(di->image_id);
+    }
+  }
+  CHECK(drawn_ids.size() == 2 && drawn_ids[0] != drawn_ids[1]); // distinct ImageIds!
+
+  // 6b) Mode 1 CommitSurface emits exactly ONE BufferRelease per committed buffer
+  auto shm = ipc::create_in_memory_shm_allocator();
+  auto pair = ipc::create_in_memory_transport_pair();
+  raster::RasterEngine engine(shm);
+  display::Connection conn(std::move(pair.client), shm);
+  int release_count = 0;
+  conn.callbacks().on_buffer_release = [&](const display::BufferReleaseInfo &) {
+    ++release_count;
+  };
+  auto surf = conn.create_pixel_surface(16, 16, "Px");
+  CHECK(surf.has_value());
+  auto b1 = surf->allocate_pixel_buffer(16, 16);
+  auto b2 = surf->allocate_pixel_buffer(16, 16);
+  CHECK(b1 && b2);
+  auto pump = [&] {
+    ipc::Packet p;
+    std::vector<raster::RoutedPacket> out;
+    while (pair.server->recv(p, 0) == ipc::TransportStatus::Ok) {
+      (void)engine.handle_client_packet_routed(std::move(p), out);
+    }
+    for (auto &rp : out) (void)pair.server->send(std::move(rp.packet));
+    conn.dispatch_pending();
+  };
+  CHECK(surf->attach_buffer(*b1) == ipc::TransportStatus::Ok);
+  CHECK(surf->commit(1) == ipc::TransportStatus::Ok);
+  pump();
+  CHECK(release_count == 1);
+  CHECK(surf->attach_buffer(*b2) == ipc::TransportStatus::Ok);
+  CHECK(surf->commit(2) == ipc::TransportStatus::Ok);
+  pump();
+  CHECK(release_count == 2); // never 3 (duplicate release of b1)!
+
+  // 6c) Genera pick-on-click works on normal LMB press + release
+  raster::CompositorScene scene;
+  CHECK(scene.fonts().register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  scene.fonts().set_default_family("Roboto");
+  auto content = std::make_shared<raster::DocumentSurfaceContent>(scene.fonts());
+  raster::WindowCreateParams wp;
+  wp.id = 10;
+  wp.decoration = protocol::DecorationMode::Custom;
+  wp.geometry = raster::RectF{0, 0, 200, 100};
+  CHECK(scene.create_window(wp, content) != nullptr);
+  content->document().load_document(
+      "<div id='obj' data-obj-type='giraffa/fs.file' data-obj-ref='file:///a.txt' "
+      "style='width:120px;height:40px;'>File</div>");
+  (void)content->presentation_snapshot();
+  raster::InputExpectation exp;
+  exp.surface_id = 99;
+  exp.expectation_id = 7;
+  exp.accepted_types = {"giraffa/fs.file"};
+  scene.set_input_expectation(exp);
+  (void)scene.process_input(
+      input::PointerButtonEvent{0, input::ButtonAction::Pressed, 20, 20, 0, 1});
+  const auto evs = scene.process_input(
+      input::PointerButtonEvent{0, input::ButtonAction::Released, 20, 20, 0, 2});
+  bool picked = false;
+  for (const auto &e : evs) {
+    if (const auto *pk = std::get_if<raster::ScenePresentationPicked>(&e);
+        pk && pk->expectation_id == 7 && pk->object.object_uri == "file:///a.txt") {
+      picked = true;
+    }
+  }
+  CHECK(picked);
+
+  // 6d) Phase 1 compositor commands: push_layer/pop_layer, Glass Pop backdrop
+  // blur, and Night Light / brightness post-processing.
+  {
+    raster::DisplayList dl;
+    dl.push_layer(raster::RectF{10, 10, 100, 80}, 0.5f,
+                  raster::Radii{8, 8, 8, 8});
+    dl.fill_rect(raster::RectF{10, 10, 100, 80}, {}, raster::Color{255, 0, 0, 255});
+    dl.pop_layer();
+    CHECK(count_commands<raster::CmdPushLayer>(dl) == 1);
+    CHECK(count_commands<raster::CmdPopLayer>(dl) == 1);
+
+    raster::ShellStyle gst;
+    gst.glass = true;
+    gst.glass_shell = raster::Color{20, 24, 32, 180};
+    gst.glass_sheet = raster::Color{24, 28, 38, 190};
+    gst.glass_pop = raster::Color{22, 26, 36, 175};
+    gst.fg = raster::Color{245, 248, 252, 255};
+    gst.muted_fg = raster::Color{176, 186, 200, 255};
+    raster::Glass glass;
+    glass.prepare(gst, 1280, 720, nullptr, 0, {});
+    raster::DisplayList pop_dl;
+    glass.pane(pop_dl, raster::RectF{100, 100, 240, 160},
+               raster::Radii{10, 10, 10, 10}, raster::GlassTint::Pop);
+    CHECK(count_commands<raster::CmdBackdropBlur>(pop_dl) == 1);
+
+    raster::ShellSurfaceContent sh(fonts);
+    auto m = std::make_shared<raster::ShellModel>();
+    m->quick.night_light = true;
+    m->quick.brightness_percent = 70;
+    sh.set_viewport(1280, 720, 1.0f);
+    sh.set_model(m);
+    raster::DisplayList pp_dl;
+    sh.paint_topmost_overlay(pp_dl);
+    CHECK(count_commands<raster::CmdSetPostProcess>(pp_dl) == 1);
+    CHECK(pp_dl.post_process().warmth > 0.5f);
+    CHECK(pp_dl.post_process().brightness < 0.75f);
+  }
+  std::cout << "   [PASS]\n";
+}
+
 int main() {
   test_font_engine_harfbuzz();
   test_document_surface_html_css_svg();
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
   test_glass_themes();
+  test_raster_regressions();
   std::cout << "All rasterizer tests passed.\n";
   return 0;
 }

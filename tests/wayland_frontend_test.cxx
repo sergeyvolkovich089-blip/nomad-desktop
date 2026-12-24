@@ -800,6 +800,129 @@ void test_popups_decorations_cursors() {
   std::cout << "   [PASS] SSD forced, text cursor, menu placed/grabbed/dismissed, slid on screen\n";
 }
 
+void test_teardown_uaf_and_modifier_regressions() {
+  std::cout << "5) Teardown safety (frame callback, decoration, xdg_surface) & dual modifiers...\n";
+  const auto keymap = input::create_xkb_keymap_service({});
+  CHECK(keymap != nullptr);
+  wayland::FrontendOptions opts{1280, 720};
+  opts.keymap_text = keymap->keymap_text();
+  auto fe = wayland::WaylandFrontend::create(opts);
+  CHECK(fe != nullptr);
+  int sv[2];
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(fe->add_client_fd(sv[0]));
+  TestClient c;
+  c.display = wl_display_connect_to_fd(sv[1]);
+  c.registry = wl_display_get_registry(c.display);
+  wl_registry_add_listener(c.registry, &kRegistry, &c);
+  CHECK(pump_until(*fe, c, [&] {
+    return c.compositor && c.shm && c.wm_base && c.seat && c.deco_mgr;
+  }));
+
+  // 5a) Committed wl_surface.frame callback destroyed after wl_surface teardown (no UAF).
+  {
+    wl_surface *s = wl_compositor_create_surface(c.compositor);
+    wl_callback *cb = wl_surface_frame(s);
+    wl_surface_commit(s);
+    wl_surface_destroy(s);
+    wl_callback_destroy(cb);
+    wl_display_flush(c.display);
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(2);
+    }
+  }
+
+  // 5b) zxdg_toplevel_decoration_v1 set_mode after xdg_toplevel destroy (no UAF),
+  // and ConfigureToplevel after xdg_surface destroy before xdg_toplevel (no null deref).
+  {
+    wl_surface *s = wl_compositor_create_surface(c.compositor);
+    xdg_surface *xs = xdg_wm_base_get_xdg_surface(c.wm_base, s);
+    xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
+    auto *deco = zxdg_decoration_manager_v1_get_toplevel_decoration(c.deco_mgr, tl);
+    wl_surface_commit(s);
+    wl_display_flush(c.display);
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(2);
+    }
+    xdg_toplevel_destroy(tl);
+    zxdg_toplevel_decoration_v1_set_mode(deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    zxdg_toplevel_decoration_v1_destroy(deco);
+    xdg_surface_destroy(xs);
+    wl_surface_destroy(s);
+    wl_display_flush(c.display);
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(2);
+    }
+  }
+
+  // 5c) Dual Left+Right Shift: releasing LeftShift keeps Shift depressed.
+  {
+    SeatLog log;
+    log.keyboard = wl_seat_get_keyboard(c.seat);
+    wl_keyboard_add_listener(log.keyboard, &kKeyboard, &log);
+    c.surface = wl_compositor_create_surface(c.compositor);
+    c.xsurface = xdg_wm_base_get_xdg_surface(c.wm_base, c.surface);
+    xdg_surface_add_listener(c.xsurface, &kXdgSurface, &c);
+    c.toplevel = xdg_surface_get_toplevel(c.xsurface);
+    xdg_toplevel_add_listener(c.toplevel, &kToplevel, &c);
+    wl_surface_commit(c.surface);
+    CHECK(pump_until(*fe, c, [&] { return c.configures >= 1; }));
+    xdg_surface_ack_configure(c.xsurface, c.last_serial);
+    wl_buffer *buf = make_buffer(c, 120, 80, 0x202020);
+    wl_surface_attach(c.surface, buf, 0, 0);
+    wl_surface_commit(c.surface);
+    raster::SurfaceId id = 0;
+    CHECK(pump_until(*fe, c, [&] {
+      for (auto &e : fe->take_events()) {
+        if (const auto *m = std::get_if<wayland::ToplevelMapped>(&e)) id = m->id;
+      }
+      return id != 0;
+    }));
+    fe->post(wayland::ConfigureToplevel{id, 120, 80, true, false});
+    CHECK(pump_until(*fe, c, [&] { return log.kb_enter == 1; }));
+
+    auto send_key = [&](input::KeyCode kc, std::uint32_t sc, input::KeyAction act) {
+      const auto tr = keymap->process_key(kc, sc, act);
+      fe->post(wayland::InputToToplevel{
+          id, input::KeyInputEvent{kc, sc, tr.keysym, act, tr.modifiers, 1'000'000,
+                                   tr.layout_group}});
+    };
+    send_key(input::KeyCode::LeftShift, 42, input::KeyAction::Pressed);
+    send_key(input::KeyCode::RightShift, 54, input::KeyAction::Pressed);
+    send_key(input::KeyCode::LeftShift, 42, input::KeyAction::Released);
+    CHECK(pump_until(*fe, c, [&] { return log.keys.size() == 3; }));
+    CHECK(log.mods_depressed != 0); // RightShift is still held!
+    send_key(input::KeyCode::RightShift, 54, input::KeyAction::Released);
+    CHECK(pump_until(*fe, c, [&] { return log.keys.size() == 4; }));
+    CHECK(log.mods_depressed == 0);
+
+    // Destroy xdg_surface before xdg_toplevel, then send ConfigureToplevel (no crash).
+    xdg_surface_destroy(c.xsurface);
+    wl_display_flush(c.display);
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(2);
+    }
+    fe->post(wayland::ConfigureToplevel{id, 200, 100, true, false});
+    for (int i = 0; i < 10; ++i) {
+      pump_client(c);
+      fe->dispatch(2);
+    }
+    xdg_toplevel_destroy(c.toplevel);
+    wl_surface_destroy(c.surface);
+    wl_buffer_destroy(buf);
+  }
+
+  wl_display_flush(c.display);
+  wl_display_disconnect(c.display);
+  for (int i = 0; i < 50 && fe->client_count() != 0; ++i) fe->dispatch(2);
+  CHECK(fe->client_count() == 0);
+  std::cout << "   [PASS] teardown safety and dual-modifier tracking\n";
+}
+
 } // namespace
 
 // The test client exits without destroying its wl_proxy objects; only those
@@ -813,6 +936,7 @@ int main() {
   test_scene_sync();
   test_input();
   test_popups_decorations_cursors();
+  test_teardown_uaf_and_modifier_regressions();
   std::cout << "All Wayland frontend tests passed.\n";
   return 0;
 }

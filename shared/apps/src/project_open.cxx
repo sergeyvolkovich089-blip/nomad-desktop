@@ -68,6 +68,15 @@ plan_object_open(std::string_view target_uri, std::string_view mime_type,
   LaunchRequest rq;
   rq.app_id = manifest->id;
   rq.argv = manifest->exec;
+  if (target_uri.starts_with("file://")) {
+    const std::string local_path(target_uri.substr(7));
+    if (!local_path.empty()) {
+      if (manifest->id == "giraffa-filer" && mime_type == "giraffa/fs.dir") {
+        rq.argv.push_back("--root");
+      }
+      rq.argv.push_back(local_path);
+    }
+  }
   if (!display_socket.empty()) {
     rq.env.emplace_back("GIRAFFA_DISPLAY", std::string(display_socket));
   }

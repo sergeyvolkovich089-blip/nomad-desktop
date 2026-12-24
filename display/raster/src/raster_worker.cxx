@@ -149,7 +149,8 @@ void RasterWorker::post_scroll(float dx, float dy, float x, float y) {
 
 void RasterWorker::wait_idle() {
   std::unique_lock lock(m_QueueMutex);
-  m_IdleCv.wait(lock, [this]() { return m_Tasks.empty() && !m_Busy; });
+  m_IdleCv.wait(lock,
+                [this]() { return !m_Running || (m_Tasks.empty() && !m_Busy); });
 }
 
 std::shared_ptr<const SurfaceFrameSnapshot>

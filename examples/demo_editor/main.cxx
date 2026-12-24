@@ -326,6 +326,9 @@ int main(int argc, char **argv) {
             }
           } else {
             (void)surface.set_mode(protocol::SurfaceMode::Document);
+            auto patch = surface.begin_patch();
+            patch.set_text("counter-value", std::to_string(counter));
+            (void)patch.send();
           }
           auto w = build_titlebar_widgets(is_uk, is_pixel_mode);
           (void)surface.set_titlebar_widgets(w);
@@ -460,6 +463,9 @@ int main(int argc, char **argv) {
 
   float anim_phase = 0.0f;
   const auto start_tp = std::chrono::steady_clock::now();
+  auto next_pixel_frame = start_tp;
+  auto mode1_buf2 = surface.allocate_pixel_buffer(520, 320);
+  bool use_second_buf = false;
 
   while (running && conn.is_open()) {
     const auto st = conn.poll_once(16);
@@ -481,11 +487,18 @@ int main(int argc, char **argv) {
       }
     }
 
-    if (is_pixel_mode && mode1_buf && mode1_buf->valid()) {
-      anim_phase += 0.06f;
-      fill_mode1_wave_rgba(*mode1_buf, anim_phase);
-      (void)surface.attach_buffer(*mode1_buf);
-      (void)surface.commit(frame_token++);
+    const auto now = std::chrono::steady_clock::now();
+    if (is_pixel_mode && now >= next_pixel_frame) {
+      auto &active_buf =
+          (use_second_buf && mode1_buf2 && mode1_buf2->valid()) ? mode1_buf2 : mode1_buf;
+      if (active_buf && active_buf->valid()) {
+        anim_phase += 0.06f;
+        fill_mode1_wave_rgba(*active_buf, anim_phase);
+        (void)surface.attach_buffer(*active_buf);
+        (void)surface.commit(frame_token++);
+        use_second_buf = !use_second_buf;
+        next_pixel_frame = now + std::chrono::milliseconds(16);
+      }
     }
   }
 

@@ -181,6 +181,33 @@ public:
     m_Dst.concat_transform(matrix);
   }
   void multiply_opacity(float alpha) override { m_Dst.multiply_opacity(alpha); }
+  void push_layer(RectF bounds, float opacity = 1.0f,
+                  Radii clip_radius = {}) override {
+    m_Dst.push_layer(bounds, opacity, clip_radius);
+  }
+  void pop_layer() override { m_Dst.pop_layer(); }
+  void draw_backdrop_blur(const BackdropBlur &blur) override {
+    m_Dst.draw_backdrop_blur(blur);
+  }
+  void set_post_process(const PostProcessParams &params) override {
+    m_Dst.set_post_process(params);
+  }
+  void draw_gradient_border(RectF rect, Radii radius, float width,
+                            const LinearGradient &gradient) override {
+    m_Dst.draw_gradient_border(rect, radius, width, gradient);
+  }
+  void fill_inverted_corner(RectF corner_box, Corner corner,
+                            Color color) override {
+    m_Dst.fill_inverted_corner(corner_box, corner, color);
+  }
+  void draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
+                         Radii radii = {}) override {
+    m_Dst.draw_image_region(image_id, image_rect, dst, radii);
+  }
+  void draw_image_inverted_corner(ImageId image_id, RectF image_rect,
+                                  RectF corner_box, Corner corner) override {
+    m_Dst.draw_image_inverted_corner(image_id, image_rect, corner_box, corner);
+  }
 
   void fill_rect(RectF rect, Radii radius, Color color) override {
     if (rect.y + rect.height >= m_H - 2.0f) {

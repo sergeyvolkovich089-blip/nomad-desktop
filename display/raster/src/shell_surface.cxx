@@ -135,7 +135,7 @@ struct ShellSurfaceContent::Painter {
   objects::PresentationSnapshot *snap;
   const std::string &hover;
   const std::string &pressed;
-  std::map<int, FontId> font_cache;
+  std::unordered_map<int, FontId> &font_cache;
   std::optional<std::pair<RectF, std::string>> active_tooltip;
   std::optional<std::size_t> drop_board = std::nullopt;
 
@@ -305,7 +305,7 @@ struct ShellSurfaceContent::Painter {
     c.draw_borders(RectF{cx - 4.5f, cy - 4.5f, 9.0f, 9.0f},
                    uniform_border(1.5f, col, Radii{4.5f, 4.5f, 4.5f, 4.5f}));
     surface(RectF{cx - 1.0f, cy - 5.0f, 5.5f, 5.5f}, Radii{2.8f, 2.8f, 2.8f, 2.8f},
-            GlassTint::Shell, st.card_bg);
+            GlassTint::Shell, st.shell_bg);
   }
 
   void icon_sun(RectF r, Color col) {
@@ -456,8 +456,10 @@ struct ShellSurfaceContent::Painter {
     const float rad = d * 0.5f;
     const RectF gr{r.x + (r.width - d) * 0.5f, r.y + (r.height - d) * 0.5f, d, d};
     if (st.flat_dots) {
-      c.fill_rect(gr, Radii{rad, rad, rad, rad},
-                  is_pressed ? mix(base, Color{0, 0, 0, 255}, 0.22f) : base);
+      Color col = base;
+      if (is_pressed) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
+      else if (hovered) col = mix(col, Color{255, 255, 255, 255}, 0.14f);
+      c.fill_rect(gr, Radii{rad, rad, rad, rad}, col);
       return;
     }
     Color col = (active || hovered) ? base : Color{0xC4, 0xCB, 0xD4, 255};
@@ -645,11 +647,28 @@ struct ShellSurfaceContent::Painter {
       tabs_w += widths.back();
     }
     if (btns_total + tabs_w > avail) {
-      const float scale = std::max(0.0f, avail - btns_total) / tabs_w;
-      tabs_w = 0.0f;
-      for (float &w : widths) {
-        w = std::max(kIconTab, w * scale);
-        tabs_w += w;
+      const float tabs_budget = std::max(0.0f, avail - btns_total);
+      if (tabs_budget <= 4.0f) {
+        tabs.clear();
+        widths.clear();
+        tabs_w = 0.0f;
+      } else {
+        const float min_tab =
+            std::min(kIconTab, tabs_budget / static_cast<float>(tabs.size()));
+        const float scale = tabs_budget / std::max(1.0f, tabs_w);
+        tabs_w = 0.0f;
+        for (float &w : widths) {
+          w = std::max(min_tab, w * scale);
+          tabs_w += w;
+        }
+        if (tabs_w > tabs_budget && tabs_w > 0.0f) {
+          const float fit_scale = tabs_budget / tabs_w;
+          tabs_w = 0.0f;
+          for (float &w : widths) {
+            w *= fit_scale;
+            tabs_w += w;
+          }
+        }
       }
     }
     // The app's own widgets follow the tabs, as many as there is room for.
@@ -671,7 +690,7 @@ struct ShellSurfaceContent::Painter {
       app_widgets.push_back(std::move(a));
     }
     const float total = btns_total + tabs_w + widgets_w;
-    if (total > avail) return 0.0f;
+    if (btns_total > avail) return 0.0f;
     if (!mh.align_left) {
       x += (avail - total) * 0.5f;
     }
@@ -715,16 +734,19 @@ struct ShellSurfaceContent::Painter {
       if (a.badge_w > 0.0f) {
         text(r.x + r.width - a.badge_w, cy, a.w->badge_text, 10.0f, st.muted_fg);
       }
-      add_hit(r, id, a.w->tooltip.empty() ? a.label : a.w->tooltip, false,
-              !a.w->tooltip.empty());
-      if (a.w->enabled && snap != nullptr) {
-        objects::PresentationHitEntry e;
-        e.element_id = id;
-        e.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
-        e.presentation = a.w->presentation;
-        e.titlebar_widget_id = a.w->widget_id;
-        e.owner_surface_id = mh.surface_id;
-        snap->entries.push_back(std::move(e));
+      if (a.w->enabled) {
+        add_hit(r, id, a.w->tooltip.empty() ? a.label : a.w->tooltip, false,
+                !a.w->tooltip.empty());
+        if (snap != nullptr) {
+          objects::PresentationHitEntry e;
+          e.element_id = id;
+          e.bounds = objects::BoxF{r.x, r.y, r.width, r.height};
+          e.presentation = a.w->presentation;
+          e.accepted_drop_types = a.w->accepted_drop_types;
+          e.titlebar_widget_id = a.w->widget_id;
+          e.owner_surface_id = mh.surface_id;
+          snap->entries.push_back(std::move(e));
+        }
       }
       tx += a.width;
     }
@@ -1473,7 +1495,8 @@ struct ShellSurfaceContent::Painter {
 
     // The latest notifications, if the list leaves room for them.
     constexpr float kNotifH = 44.0f;
-    const float room = g.system_top() - 8.0f - g.row_rect(shown).y;
+    const std::size_t used_rows = rows.size() > cap ? cap : shown;
+    const float room = g.system_top() - 8.0f - g.row_rect(used_rows).y;
     const std::size_t n = std::min({m.notifications.size(), std::size_t{3},
                                     static_cast<std::size_t>(std::max(0.0f, room / kNotifH))});
     for (std::size_t i = 0; i < n; ++i) {
@@ -1611,6 +1634,12 @@ ShellSurfaceContent::ShellSurfaceContent(FontEngine &fonts,
   m_Snapshot = std::make_shared<objects::PresentationSnapshot>();
 }
 
+ShellSurfaceContent::~ShellSurfaceContent() {
+  for (const auto &[_, fid] : m_FontCache) {
+    m_Fonts.release_font(fid);
+  }
+}
+
 void ShellSurfaceContent::set_model(std::shared_ptr<const ShellModel> model) {
   std::lock_guard lock(m_ModelMutex);
   m_Model = std::move(model);
@@ -1742,7 +1771,7 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   }
   const bool sliding = rail_w != m.rail_width;
   Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_BaseHits,
-            snap.get(), m_Hover, m_Pressed, {}, std::nullopt};
+            snap.get(), m_Hover, m_Pressed, m_FontCache, std::nullopt};
 
   canvas.save();
   canvas.clip_rect(dst);
@@ -1846,13 +1875,12 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     old.rail_width = old.rail_collapsed ? shut_w : m_OpenWidth;
     std::vector<Hit> unused;
     Painter fading{canvas, m_Fonts, m_SharedResources, old, old.style, unused,
-                   nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+                   nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
     auto layer = [&](Painter &painter, const ShellModel &look) {
-      canvas.save();
-      canvas.clip_rect(rail_r);
-      canvas.multiply_opacity(look.rail_collapsed ? 1.0f - open : open);
+      const float alpha = look.rail_collapsed ? 1.0f - open : open;
+      canvas.push_layer(rail_r, alpha);
       painter.rail(RectF{rail_r.x, rail_r.y, look.rail_width, rail_r.height});
-      canvas.restore();
+      canvas.pop_layer();
     };
     layer(fading, old);
     layer(p, m);
@@ -1886,53 +1914,55 @@ void ShellSurfaceContent::paint_topmost_overlay(ICanvas2D &canvas) {
   }
 
   const ShellModel &m = *model;
-  const RectF screen{0.0f, 0.0f, m_W, m_H};
 
-  // Night Light warm amber filter
-  if (m.quick.night_light) {
-    canvas.fill_rect(screen, {}, Color{255, 168, 72, 24});
+  // GPU post-processing: Kelvin Night Light warmth + perceptual linear brightness.
+  PostProcessParams pp;
+  pp.warmth = m.quick.night_light ? 0.85f : 0.0f;
+  pp.brightness = std::clamp(
+      static_cast<float>(m.quick.brightness_percent) / 100.0f, 0.15f, 1.0f);
+  if (!pp.is_identity()) {
+    canvas.set_post_process(pp);
   }
-  // Brightness dim overlay (100% = no dim, 15% = max comfortable dim)
-  if (m.quick.brightness_percent < 99) {
-    const float dim =
-        std::clamp((100.0f - static_cast<float>(m.quick.brightness_percent)) /
-                       100.0f,
-                   0.0f, 0.85f) *
-        0.58f;
-    canvas.fill_rect(screen, {}, with_alpha(Color{0, 0, 0, 255}, dim));
+
+  if (m.search_open && m_Menu.has_value()) {
+    m_Menu.reset();
   }
 
   if (m_WindowDrag) {
     std::vector<Hit> unused;
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
-              nullptr, m_Hover, m_Pressed, {}, std::nullopt, m_DropBoard};
+              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt, m_DropBoard};
     p.window_drop_boards(m_W, m_H);
   } else if (m_Peek && m.rail_collapsed && !m.search_open) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
-              nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
     const std::chrono::duration<float> shown =
         std::chrono::steady_clock::now() - m_PeekSince;
-    canvas.save();
-    canvas.multiply_opacity(std::clamp(shown.count() / 0.12f, 0.0f, 1.0f));
-    p.peek_panel(m_W, m_H);
-    canvas.restore();
+    const float peek_alpha = std::clamp(shown.count() / 0.12f, 0.0f, 1.0f);
+    if (peek_alpha < 0.999f) {
+      canvas.push_layer(RectF{}, peek_alpha);
+      p.peek_panel(m_W, m_H);
+      canvas.pop_layer();
+    } else {
+      p.peek_panel(m_W, m_H);
+    }
   }
   if (m_Menu.has_value() && !m.search_open) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
-              nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
     p.item_menu(m_W, m_H, m_Menu->x, m_Menu->y, m_Menu->items);
   }
 
   if (m_Tooltip.has_value() && !m.search_open) {
     std::vector<Hit> unused;
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, unused,
-              nullptr, m_Hover, m_Pressed, {}, m_Tooltip};
+              nullptr, m_Hover, m_Pressed, m_FontCache, m_Tooltip};
     p.paint_pending_tooltip(m_W);
   }
 
   if (m.search_open) {
     Painter p{canvas, m_Fonts, m_SharedResources, m, m.style, m_OverlayHits,
-              nullptr, m_Hover, m_Pressed, {}, std::nullopt};
+              nullptr, m_Hover, m_Pressed, m_FontCache, std::nullopt};
     p.search_overlay(m_W, m_H);
   }
 
@@ -2010,11 +2040,13 @@ ShellSurfaceContent::on_pointer_button(std::uint32_t button, bool pressed_btn,
   };
   if (m_Menu.has_value()) {
     if (pressed_btn) {
-      const bool on_item =
-          h != nullptr &&
-          std::any_of(m_Menu->items.begin(), m_Menu->items.end(),
-                      [&](const auto &it) { return it.first == h->id; });
-      if (on_item) emit(h->id);
+      if (is_left) {
+        const bool on_item =
+            h != nullptr &&
+            std::any_of(m_Menu->items.begin(), m_Menu->items.end(),
+                        [&](const auto &it) { return it.first == h->id; });
+        if (on_item) emit(h->id);
+      }
       m_Menu.reset();
     }
     m_Pressed.clear();

@@ -220,7 +220,8 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
   }
 
   const bool max = state.maximized;
-  const float bw = max ? 0.0f : 1.0f;
+  const bool is_glass = !theme.tokens.glass_shell.empty();
+  const float bw = (max || is_glass) ? 0.0f : 1.0f;
   ChromeLayout out;
 
   auto widget_w = [&](const WidgetBox &b) {
@@ -264,7 +265,8 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
   } else {
     const float th = static_cast<float>(theme.titlebar_height);
     m_Titlebar = RectF{bw, bw, m_W - 2 * bw, th};
-    const bool aqua = (theme.tokens.buttons_style != "flat");
+    const bool aqua =
+        (theme.tokens.buttons_style == "dots" || theme.tokens.buttons_style == "aqua");
     const float btn_w = aqua ? 21.0f : (th + 4.0f);
     const float btn_pad = aqua ? 7.0f : 0.0f;
     const float cy = bw + th * 0.5f;
@@ -284,11 +286,17 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
       rx = m_Min.x - btn_pad - 6.0f;
     }
 
-    // Reserve space for slot 2 (right-aligned) widgets first so they stay pinned cleanly.
+    // Reserve space for slot 2 (right-aligned) widgets first so they stay pinned cleanly,
+    // without colliding with tabs or left-side window buttons on narrow windows.
     const float chip_h = std::max(18.0f, th - 10.0f);
+    const float min_tabs_reserve = std::min(56.0f, std::max(0.0f, rx - tabs_start_x));
     for (auto it = m_Widgets.rbegin(); it != m_Widgets.rend(); ++it) {
       if (it->w.slot != 2) continue;
       const float w = widget_w(*it);
+      if (rx - w < tabs_start_x + min_tabs_reserve) {
+        it->rect = RectF{};
+        continue;
+      }
       rx -= w;
       it->rect = RectF{rx, cy - chip_h * 0.5f, w, chip_h};
       rx -= kWidgetGap;
@@ -305,8 +313,7 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
     const float single_cap = (n_tabs == 1) ? 220.0f : 168.0f;
     const float min_tab_w = (n_tabs == 1) ? 56.0f : 48.0f;
     const float reserve_drag = (n_tabs == 1) ? 16.0f : 28.0f;
-    const float avail_tabs =
-        std::max(min_tab_w, rx - tabs_start_x - reserve_drag);
+    const float avail_tabs = std::max(0.0f, rx - tabs_start_x - reserve_drag);
 
     std::vector<float> widths(n_tabs, min_tab_w);
     float total_w = 0.0f;
@@ -320,9 +327,18 @@ ChromeLayout WindowChrome::relayout(const WindowTheme &theme,
       total_w += widths[i];
     }
     if (total_w > avail_tabs && total_w > 0.0f) {
+      const float floor_w = std::min(
+          8.0f + hs + 8.0f,
+          n_tabs > 0 ? (avail_tabs / static_cast<float>(n_tabs)) : 0.0f);
       const float scale = avail_tabs / total_w;
+      float scaled_total = 0.0f;
       for (float &w : widths) {
-        w = std::max(8.0f + hs + 8.0f, w * scale);
+        w = std::max(floor_w, w * scale);
+        scaled_total += w;
+      }
+      if (scaled_total > avail_tabs && scaled_total > 0.0f) {
+        const float fit = avail_tabs / scaled_total;
+        for (float &w : widths) w *= fit;
       }
     }
 
@@ -423,6 +439,18 @@ std::string WindowChrome::widget_text(std::string_view widget_id) const {
   return {};
 }
 
+void WindowChrome::paint_shadow(ICanvas2D &c) const {
+  if (m_State.maximized || m_W <= 0.0f || m_H <= 0.0f) {
+    return;
+  }
+  const bool focus = m_State.focused;
+  const float R = m_Theme.frame_radius;
+  const RectF frame{0, 0, m_W, m_H};
+  c.draw_box_shadow(BoxShadow{
+      frame, rr(R), 0, focus ? 6.0f : 3.0f, focus ? 20.0f : 10.0f, 0,
+      Color{0, 0, 0, static_cast<std::uint8_t>(focus ? 92 : 48)}, false});
+}
+
 void WindowChrome::paint(ICanvas2D &c, std::optional<RectF> screen) const {
   const auto &tk = m_Theme.tokens;
   const ShellStyle st = ShellStyle::from_tokens(tk);
@@ -440,14 +468,9 @@ void WindowChrome::paint(ICanvas2D &c, std::optional<RectF> screen) const {
   const Color tab_fg = show_accent ? tab_accent_fg : st.muted_fg;
 
   const float R = max ? 0.0f : m_Theme.frame_radius;
-  const float top_r = max ? 0.0f : std::max(0.0f, R - 1.0f);
+  const float top_r = max ? 0.0f : (st.glass ? R : std::max(0.0f, R - 1.0f));
   const RectF frame{0, 0, m_W, m_H};
 
-  if (!max) {
-    c.draw_box_shadow(BoxShadow{
-        frame, rr(R), 0, focus ? 6.0f : 3.0f, focus ? 20.0f : 10.0f, 0,
-        Color{0, 0, 0, static_cast<std::uint8_t>(focus ? 92 : 48)}, false});
-  }
   const Glass *glass = m_SharedResources != nullptr && st.glass &&
                                m_SharedResources->glass().active()
                            ? &m_SharedResources->glass()
@@ -504,18 +527,19 @@ void WindowChrome::paint(ICanvas2D &c, std::optional<RectF> screen) const {
         Color col = (focus || any_hov) ? base : Color{0xC4, 0xCB, 0xD4, 255};
         if (st.flat_dots) {
           if (!focus && !any_hov) col = alpha(st.fg, 0.3f);
-          c.fill_rect(gr, rr(rad), down ? mix(col, Color{0, 0, 0, 255}, 0.22f) : col);
-        }
-        if (down) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
-        else if (hov) col = mix(col, Color{255, 255, 255, 255}, 0.10f);
-        LinearGradient g;
-        g.x0 = gr.x; g.y0 = gr.y; g.x1 = gr.x; g.y1 = gr.y + gr.height;
-        g.stops = {
-            {0.00f, mix(col, Color{255, 255, 255, 255}, 0.36f)},
-            {0.48f, col},
-            {1.00f, mix(col, Color{255, 255, 255, 255}, 0.24f)},
-        };
-        if (!st.flat_dots) {
+          if (down) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
+          else if (hov) col = mix(col, Color{255, 255, 255, 255}, 0.14f);
+          c.fill_rect(gr, rr(rad), col);
+        } else {
+          if (down) col = mix(col, Color{0, 0, 0, 255}, 0.22f);
+          else if (hov) col = mix(col, Color{255, 255, 255, 255}, 0.10f);
+          LinearGradient g;
+          g.x0 = gr.x; g.y0 = gr.y; g.x1 = gr.x; g.y1 = gr.y + gr.height;
+          g.stops = {
+              {0.00f, mix(col, Color{255, 255, 255, 255}, 0.36f)},
+              {0.48f, col},
+              {1.00f, mix(col, Color{255, 255, 255, 255}, 0.24f)},
+          };
           c.fill_linear_gradient(gr, rr(rad), g);
           c.draw_borders(gr, uniform_border(1.0f, mix(col, Color{0, 0, 0, 255}, 0.28f), rr(rad)));
           c.fill_rect(RectF{gr.x + 2.5f, gr.y + 1.4f, d - 5.0f, 3.6f}, rr(1.8f),

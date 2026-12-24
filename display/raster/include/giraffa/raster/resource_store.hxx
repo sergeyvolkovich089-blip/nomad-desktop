@@ -36,6 +36,10 @@ public:
 
   void unregister_resource(std::string_view uri);
 
+  /// Drops any cached decoded image or miss entry for `uri` so the next
+  /// resolve_image() reloads fresh bytes from the URI loader.
+  void invalidate_uri(std::string_view uri);
+
   /// Looks up a stylesheet registered at `uri`.
   [[nodiscard]] const std::string *find_stylesheet(std::string_view uri) const;
 
@@ -82,6 +86,7 @@ private:
     std::uint32_t intrinsic_w = 0;
     std::uint32_t intrinsic_h = 0;
     std::unique_ptr<lunasvg::Document> svg_doc;
+    std::string svg_source;
     ImageBitmap bitmap;
     ImageBitmap scaled_bitmap;
     std::string last_svg_css;

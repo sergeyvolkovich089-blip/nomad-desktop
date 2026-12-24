@@ -30,8 +30,11 @@ constexpr int kOptConnectTimeout = 78;
 constexpr int kOptNoSignal = 99;
 constexpr int kOptWriteFunction = 20011;
 constexpr int kOptMaxFileSizeLarge = 30117;
+constexpr int kOptProtocols = 181;
+constexpr int kOptRedirProtocols = 182;
 constexpr int kOptProtocolsStr = 10318;
 constexpr int kOptRedirProtocolsStr = 10319;
+constexpr long kProtoHttpHttps = (1L << 0) | (1L << 1); // CURLPROTO_HTTP | CURLPROTO_HTTPS
 constexpr long kGlobalDefault = 3;
 constexpr int kErrWriteError = 23;
 
@@ -99,8 +102,16 @@ public:
     Sink sink;
     sink.max_bytes = max_bytes;
     m_Api.easy_setopt(h, kOptUrl, u.c_str());
-    m_Api.easy_setopt(h, kOptProtocolsStr, "http,https");
-    m_Api.easy_setopt(h, kOptRedirProtocolsStr, "http,https");
+    const bool proto_ok =
+        (m_Api.easy_setopt(h, kOptProtocolsStr, "http,https") == 0 &&
+         m_Api.easy_setopt(h, kOptRedirProtocolsStr, "http,https") == 0) ||
+        (m_Api.easy_setopt(h, kOptProtocols, kProtoHttpHttps) == 0 &&
+         m_Api.easy_setopt(h, kOptRedirProtocols, kProtoHttpHttps) == 0);
+    if (!proto_ok) {
+      m_Api.easy_cleanup(h);
+      out.error = "libcurl refused protocol restrictions";
+      return out;
+    }
     m_Api.easy_setopt(h, kOptFollowLocation, 1L);
     m_Api.easy_setopt(h, kOptMaxRedirs, 5L);
     m_Api.easy_setopt(h, kOptConnectTimeout, 15L);

@@ -50,7 +50,8 @@ struct PlaceItem {
 
 std::filesystem::path resolve_project_path(std::string_view raw) {
   std::filesystem::path p(raw);
-  if (p.is_absolute() || std::filesystem::exists(p)) {
+  std::error_code ec;
+  if (p.is_absolute() || (!raw.empty() && std::filesystem::exists(p, ec))) {
     return p;
   }
   return std::filesystem::path(GIRAFFA_PROJECT_ROOT) / p;
@@ -689,7 +690,7 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
       << "<span class=\"crumb-sep\">…/</span>";
   }
   for (std::size_t i = crumb_skip; i < crumbs.size(); ++i) {
-    if (i > crumb_skip) {
+    if (i > crumb_skip && crumbs[i - 1].second != "/") {
       h << "<span class=\"crumb-sep\">/</span>";
     }
     const std::size_t ci = out_crumbs.size();
@@ -922,7 +923,10 @@ std::string build_filer_html(const vfs::IVfsBackend &vfs_backend,
 int main(int argc, char **argv) {
   std::string socket_path = "/tmp/giraffa-display.sock";
   std::string config_path = "config/session.conf";
-  std::string root_dir = std::filesystem::current_path().string();
+  std::error_code cwd_ec;
+  const auto cwd_p = std::filesystem::current_path(cwd_ec);
+  std::string root_dir =
+      (!cwd_ec && !cwd_p.empty()) ? cwd_p.string() : std::string(GIRAFFA_PROJECT_ROOT);
   bool apps_mode = false;
   bool run_once = false;
   std::string pick_token, pick_title;
@@ -987,7 +991,11 @@ int main(int argc, char **argv) {
       env_state != nullptr && env_state[0] != '\0') {
     state_dir = env_state;
   } else if (config::SessionConfig base; config::SessionConfig::load_file(resolved_cfg.string(), base)) {
-    state_dir = resolve_project_path(base.projects_dir).parent_path().string();
+    const std::string pdir =
+        base.projects_dir.empty() ? ".giraffa_state/projects" : base.projects_dir;
+    state_dir = resolve_project_path(pdir).lexically_normal().parent_path().string();
+  } else {
+    state_dir = resolve_project_path(".giraffa_state").string();
   }
   if (!config::SessionConfig::load_layered(resolved_cfg.string(),
                                            config::shell_overrides_path(state_dir), cfg)) {
@@ -1029,8 +1037,15 @@ int main(int argc, char **argv) {
   std::error_code root_ec;
   const std::string abs_root = [&] {
     auto c = std::filesystem::weakly_canonical(root_dir, root_ec);
-    return (!root_ec && !c.empty()) ? c.string()
-                                    : std::filesystem::absolute(root_dir).string();
+    if (!root_ec && !c.empty() && vfs_backend->is_directory(c.string())) {
+      return c.string();
+    }
+    root_ec.clear();
+    auto a = std::filesystem::absolute(root_dir, root_ec);
+    if (!root_ec && !a.empty() && vfs_backend->is_directory(a.string())) {
+      return a.string();
+    }
+    return std::string(GIRAFFA_PROJECT_ROOT);
   }();
 
   vfs::LaunchMemoryStore launch_memory;
@@ -1153,10 +1168,11 @@ int main(int argc, char **argv) {
     return std::nullopt;
   };
 
-  auto navigate_to = [&](const std::string &target, bool push_history = true) {
+  std::string armed_shred_path;
+  auto navigate_to = [&](const std::string &target, bool push_history = true) -> bool {
     if (target.empty() || target == state.current_dir ||
         !vfs_backend->is_directory(target)) {
-      return;
+      return false;
     }
     if (push_history) {
       state.back_stack.push_back(state.current_dir);
@@ -1164,10 +1180,14 @@ int main(int argc, char **argv) {
     }
     state.current_dir = target;
     state.selected_path.clear();
+    armed_shred_path.clear();
     state.filter = FilterMode::All;
     state.status_note.clear();
-    const auto fname = std::filesystem::path(target).filename().string();
-    (void)surface.set_title(fname.empty() ? "Filer — /" : ("Filer — " + fname));
+    if (!state.picking()) {
+      const auto fname = std::filesystem::path(target).filename().string();
+      (void)surface.set_title(fname.empty() ? "Filer — /" : ("Filer — " + fname));
+    }
+    return true;
   };
 
   // What the folder on screen looked like when it was listed. The main loop
@@ -1334,6 +1354,9 @@ int main(int argc, char **argv) {
             running = false;
           }
         } else if (ev.widget_id == "filer-new-dir") {
+          if (state.apps_mode || state.picking()) {
+            return;
+          }
           std::size_t n = 1;
           std::filesystem::path new_path;
           do {
@@ -1411,14 +1434,18 @@ int main(int argc, char **argv) {
     if (tid == "btn-back" && !state.back_stack.empty()) {
       const std::string prev = state.back_stack.back();
       state.back_stack.pop_back();
-      state.forward_stack.push_back(state.current_dir);
-      navigate_to(prev, /*push_history=*/false);
+      const std::string cur = state.current_dir;
+      if (navigate_to(prev, /*push_history=*/false)) {
+        state.forward_stack.push_back(cur);
+      }
       reload_and_commit();
     } else if (tid == "btn-fwd" && !state.forward_stack.empty()) {
       const std::string next = state.forward_stack.back();
       state.forward_stack.pop_back();
-      state.back_stack.push_back(state.current_dir);
-      navigate_to(next, /*push_history=*/false);
+      const std::string cur = state.current_dir;
+      if (navigate_to(next, /*push_history=*/false)) {
+        state.back_stack.push_back(cur);
+      }
       reload_and_commit();
     } else if (tid == "btn-up") {
       const auto parent = std::filesystem::path(state.current_dir).parent_path();
@@ -1496,24 +1523,42 @@ int main(int argc, char **argv) {
           open_selected();
         } else {
           state.selected_path = e.full_path;
+          armed_shred_path.clear();
           state.status_note.clear();
           reload_and_commit();
         }
       }
     } else if (tid == "btn-trash" && !state.selected_path.empty()) {
+      armed_shred_path.clear();
       const std::string target = state.selected_path;
       if (auto item = trash_policy->move_to_trash(target)) {
         (void)conn.update_presentation_state("file://" + target, /*stale=*/true);
         state.status_note = "Trashed " + item->display_name;
         state.selected_path.clear();
-        reload_and_commit();
+      } else {
+        state.status_note = "Could not move to Trash";
       }
+      reload_and_commit();
     } else if (tid == "btn-shred" && !state.selected_path.empty()) {
       const std::string target = state.selected_path;
-      if (vfs_backend->shred_file(target, cfg.shredder_passes)) {
-        (void)conn.update_presentation_state("file://" + target, /*stale=*/true);
-        state.status_note = "Shredded permanently";
-        state.selected_path.clear();
+      if (vfs_backend->is_directory(target)) {
+        armed_shred_path.clear();
+        state.status_note = "Shred applies to regular files only";
+        reload_and_commit();
+      } else if (armed_shred_path != target) {
+        armed_shred_path = target;
+        state.status_note = "Click Shred again to permanently wipe " +
+                            std::filesystem::path(target).filename().string();
+        reload_and_commit();
+      } else {
+        armed_shred_path.clear();
+        if (vfs_backend->shred_file(target, cfg.shredder_passes)) {
+          (void)conn.update_presentation_state("file://" + target, /*stale=*/true);
+          state.status_note = "Shredded permanently";
+          state.selected_path.clear();
+        } else {
+          state.status_note = "Could not shred file";
+        }
         reload_and_commit();
       }
     } else if (tid == "btn-restore" && !trashed_items.empty()) {
@@ -1522,8 +1567,10 @@ int main(int argc, char **argv) {
         (void)conn.update_presentation_state("file://" + last.original_path,
                                              /*stale=*/false);
         state.status_note = "Restored " + last.display_name;
-        reload_and_commit();
+      } else {
+        state.status_note = "Could not restore " + last.display_name;
       }
+      reload_and_commit();
     }
   };
 
@@ -1556,9 +1603,15 @@ int main(int argc, char **argv) {
     }
     const std::string restored_dir = doc.get_string_or("state", "dir", "");
     if (!restored_dir.empty() && vfs_backend->is_directory(restored_dir)) {
+      state.apps_mode = false;
       state.current_dir = restored_dir;
-      state.selected_path = doc.get_string_or("state", "selected", "");
+      const std::string sel = doc.get_string_or("state", "selected", "");
+      state.selected_path = (!sel.empty() && vfs_backend->exists(sel)) ? sel : "";
+      armed_shred_path.clear();
       state.status_note = "Restored project state";
+      const auto fname = std::filesystem::path(restored_dir).filename().string();
+      (void)surface.set_title(fname.empty() ? "Filer — /" : ("Filer — " + fname));
+      (void)launch_memory.load(*vfs_backend, mem_path.string());
       launch_memory.update_tabs("giraffa-filer", {state.current_dir});
       (void)launch_memory.save(*vfs_backend, mem_path.string());
       reload_and_commit();
@@ -1599,11 +1652,13 @@ int main(int argc, char **argv) {
   };
   conn.set_callbacks(std::move(cb));
 
-  (void)conn.register_object_actions({
-      objects::ObjectAction{
-          "filer.open-dir", "Open in This Filer", {}, {}, {"giraffa/fs.dir"},
-          false, 0},
-  });
+  if (!state.picking()) {
+    (void)conn.register_object_actions({
+        objects::ObjectAction{
+            "filer.open-dir", "Open in This Filer", {}, {}, {"giraffa/fs.dir"},
+            false, 0},
+    });
+  }
 
   reload_and_commit();
   const auto start_tp = std::chrono::steady_clock::now();

@@ -110,14 +110,18 @@ int main(int argc, char **argv) {
   const auto cfg_path = resolve_project_path(config_path).string();
   const config::ConfigDocument session_doc = read_doc(*fs, cfg_path);
   const auto cfg = config::SessionConfig::from_document(session_doc);
+  const std::string pdir =
+      cfg.projects_dir.empty() ? ".giraffa_state/projects" : cfg.projects_dir;
   const std::string state_dir = env_or(
-      "GIRAFFA_STATE_DIR", resolve_project_path(cfg.projects_dir).parent_path().string());
+      "GIRAFFA_STATE_DIR",
+      resolve_project_path(pdir).lexically_normal().parent_path().string());
   const std::string overrides_path = config::shell_overrides_path(state_dir);
   const config::ConfigDocument overrides = read_doc(*fs, overrides_path);
 
   settings::SettingsModel model;
+  const std::string tdir = cfg.themes_dir.empty() ? "themes" : cfg.themes_dir;
   const auto themes = config::ThemePack::list_available_themes(
-      resolve_project_path(cfg.themes_dir).string());
+      resolve_project_path(tdir).string());
   for (auto &page : config::shell_settings_pages(themes)) {
     settings::PageStore ps;
     ps.doc = only_page_keys(overrides, page);
@@ -242,7 +246,10 @@ int main(int argc, char **argv) {
         std::string_view rest = f.picker;
         while (!rest.empty()) {
           const auto comma = rest.find(',');
-          accept.emplace_back(rest.substr(0, comma));
+          std::string_view tok = rest.substr(0, comma);
+          while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+          while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+          if (!tok.empty()) accept.emplace_back(tok);
           if (comma == std::string_view::npos) break;
           rest.remove_prefix(comma + 1);
         }
@@ -289,8 +296,9 @@ int main(int argc, char **argv) {
     const auto [page, field] = it->second;
     picks.erase(it);
     view.note.clear();
-    run(settings::apply_picked(model, view, page, field, uri));
-    if (uri.empty()) repaint();
+    const auto cmd = settings::apply_picked(model, view, page, field, uri);
+    run(cmd);
+    if (cmd.kind == settings::CommandKind::None) repaint();
   };
   conn.set_callbacks(std::move(cb));
   repaint();

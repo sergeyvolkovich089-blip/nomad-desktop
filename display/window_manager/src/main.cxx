@@ -94,24 +94,30 @@ struct ClientSession {
 };
 
 /// Thread-safe mailbox between the session controller and the compositor thread.
+/// Holds a weak_ptr so ShellSurfaceContent is always destroyed on the compositor
+/// thread before RasterEngine/FontEngine tears down.
 struct ShellHandle {
   std::mutex mu;
-  std::shared_ptr<raster::ShellSurfaceContent> surface;
+  std::weak_ptr<raster::ShellSurfaceContent> surface;
   std::shared_ptr<const raster::ShellModel> latest;
 
   void publish(std::shared_ptr<const raster::ShellModel> m) {
     std::lock_guard lock(mu);
     latest = std::move(m);
-    if (surface) {
-      surface->set_model(latest);
+    if (auto s = surface.lock()) {
+      s->set_model(latest);
     }
   }
-  void attach(std::shared_ptr<raster::ShellSurfaceContent> s) {
+  void attach(const std::shared_ptr<raster::ShellSurfaceContent> &s) {
     std::lock_guard lock(mu);
-    surface = std::move(s);
-    if (latest) {
-      surface->set_model(latest);
+    surface = s;
+    if (latest && s) {
+      s->set_model(latest);
     }
+  }
+  void detach() {
+    std::lock_guard lock(mu);
+    surface.reset();
   }
 };
 
@@ -895,6 +901,7 @@ int main(int argc, char **argv) {
         }
       }
       session.set_status("Failed to launch " + la.app_id);
+      session.cancel_pending_widget_launch(la.app_id);
       if (!la.pick_token.empty()) { // the asking app gets a cancel, not silence
         auto cancel = session.complete_file_pick(la.pick_token, "");
         if (!cancel.empty()) {
@@ -1114,6 +1121,7 @@ int main(int argc, char **argv) {
                         << ")\n";
               dispatch_actions_locked(session.on_window_created(
                   n.id, n.title.empty() ? "Wayland app" : n.title, n.app_id, false));
+              persist_recent_locked();
             } else if (n.kind == 1) {
               session.on_window_title_changed(n.id, n.title);
             } else if (n.kind == 3) {
@@ -1168,22 +1176,26 @@ int main(int argc, char **argv) {
                                protocol::ClientMessage::CreateSurface) {
                       if (const auto *cs = env->payload_as_CreateSurface();
                           cs && raster::client_of_surface(cs->surface_id()) ==
-                                    cid) {
+                                    cid &&
+                          !surface_owner.contains(cs->surface_id())) {
                         surface_owner[cs->surface_id()] = cid;
                         sess->surfaces.push_back(cs->surface_id());
-                        const bool is_widget =
-                            (cs->role() == protocol::SurfaceRole::Widget);
-                        post_packet_actions = session.on_window_created(
-                            cs->surface_id(),
-                            cs->title() ? cs->title()->str()
-                                        : sess->client_name,
-                            cs->app_id() ? cs->app_id()->str() : std::string{},
-                            is_widget);
-                        if (cs->want_app_status()) {
-                          session.subscribe_app_status(cs->surface_id());
+                        if (cs->role() == protocol::SurfaceRole::Toplevel ||
+                            cs->role() == protocol::SurfaceRole::Widget) {
+                          const bool is_widget =
+                              (cs->role() == protocol::SurfaceRole::Widget);
+                          post_packet_actions = session.on_window_created(
+                              cs->surface_id(),
+                              cs->title() ? cs->title()->str()
+                                          : sess->client_name,
+                              cs->app_id() ? cs->app_id()->str() : std::string{},
+                              is_widget);
+                          if (cs->want_app_status()) {
+                            session.subscribe_app_status(cs->surface_id());
+                          }
+                          persist_recent_locked();
+                          shell_dirty = true;
                         }
-                        persist_recent_locked();
-                        shell_dirty = true;
                       }
                     } else if (env->payload_type() ==
                                protocol::ClientMessage::SetSurfaceTitle) {
@@ -1242,7 +1254,7 @@ int main(int argc, char **argv) {
                 wm_thread.post_command([sid](raster::RasterEngine &eng,
                                              wm::WindowManager &wm) {
                   wm.unmanage_window(sid);
-                  eng.scene().destroy_window(sid);
+                  eng.destroy_surface_host(sid);
                 });
               }
               wm_thread.post_command([cid](raster::RasterEngine &eng,
@@ -1285,7 +1297,8 @@ int main(int argc, char **argv) {
                     if (tid == "btn-cycle-wallpaper") {
                       wallpaper_by_hand_locked();
                     }
-                    dispatch_actions_locked(session.handle_shell_click(tid));
+                    dispatch_actions_locked(
+                        session.handle_shell_click(tid, ui->modifiers()));
                     if (session.launchers().size() != pins_before) {
                       save_dock_pins(session.launchers());
                     }
@@ -1555,42 +1568,65 @@ int main(int argc, char **argv) {
                     if (auto it = drop_shms.find(tf->transfer_id());
                         it != drop_shms.end()) {
                       const auto meta = drop_meta[tf->transfer_id()];
-                      // Extract NUL-terminated or raw payload from SHM
-                      const auto *raw = it->second.data();
-                      std::size_t len = 0;
-                      while (len < it->second.size() && raw[len] != '\0') {
-                        ++len;
-                      }
-                      objects::FlowPayload payload;
-                      payload.mime_type = meta.mime_type;
-                      payload.suggested_name = meta.suggested_name;
-                      payload.bytes.assign(raw, raw + len);
-
-                      if (meta.target_id == "transformer-drop") {
-                        if (auto res = flow_transformers.transform(payload)) {
-                          const auto out_path =
-                              (flow_exports_dir / res->output_filename).string();
-                          (void)host_vfs->write_bytes(out_path,
-                                                      res->output_bytes);
-                          session.on_flow_item_received(res->output_filename,
-                                                        res->summary);
+                      if (tf->status() == protocol::TransferStatus::Ok) {
+                        const auto *raw = it->second.data();
+                        std::size_t len = 0;
+                        const bool is_text = meta.mime_type.starts_with("text/") ||
+                                             meta.mime_type == "application/json";
+                        if (is_text) {
+                          while (len < it->second.size() && raw[len] != '\0') {
+                            ++len;
+                          }
                         } else {
-                          session.on_flow_transfer_finished(tf->transfer_id(),
-                                                            meta.target_id);
+                          len = it->second.size();
+                          while (len > 0 && raw[len - 1] == '\0') {
+                            --len;
+                          }
+                        }
+                        objects::FlowPayload payload;
+                        payload.mime_type = meta.mime_type;
+                        payload.suggested_name = meta.suggested_name;
+                        payload.bytes.assign(raw, raw + len);
+
+                        auto sanitize_filename = [](std::string_view raw_name,
+                                                    std::uint64_t tid) {
+                          std::string base =
+                              std::filesystem::path(raw_name).filename().string();
+                          if (base.empty() || base == "." || base == "..") {
+                            return "object_" + std::to_string(tid) + ".txt";
+                          }
+                          for (char &ch : base) {
+                            if (ch == '/' || ch == '\\' || ch == '\0') ch = '_';
+                          }
+                          return base;
+                        };
+
+                        if (meta.target_id == "transformer-drop") {
+                          if (auto res = flow_transformers.transform(payload)) {
+                            const std::string safe_out = sanitize_filename(
+                                res->output_filename, tf->transfer_id());
+                            const auto out_path =
+                                (flow_exports_dir / safe_out).string();
+                            (void)host_vfs->write_bytes(out_path,
+                                                        res->output_bytes);
+                            session.on_flow_item_received(safe_out, res->summary);
+                          } else {
+                            session.on_flow_transfer_finished(tf->transfer_id(),
+                                                              meta.target_id);
+                          }
+                        } else {
+                          const std::string fname = sanitize_filename(
+                              meta.suggested_name, tf->transfer_id());
+                          const auto out_path =
+                              (flow_exports_dir / fname).string();
+                          if (!payload.bytes.empty()) {
+                            (void)host_vfs->write_bytes(out_path, payload.bytes);
+                          }
+                          session.on_flow_item_received(fname,
+                                                        "Shelf saved: " + fname);
                         }
                       } else {
-                        const std::string fname =
-                            meta.suggested_name.empty()
-                                ? ("object_" +
-                                   std::to_string(tf->transfer_id()) + ".txt")
-                                : meta.suggested_name;
-                        const auto out_path =
-                            (flow_exports_dir / fname).string();
-                        if (!payload.bytes.empty()) {
-                          (void)host_vfs->write_bytes(out_path, payload.bytes);
-                        }
-                        session.on_flow_item_received(fname,
-                                                      "Shelf saved: " + fname);
+                        session.set_status("Transfer cancelled or failed");
                       }
                       drop_shms.erase(it);
                       drop_meta.erase(tf->transfer_id());
@@ -1672,9 +1708,15 @@ int main(int argc, char **argv) {
     }
     if (auto wp = wallpaper_ctl.tick(now)) {
       std::lock_guard lock(state_mutex);
-      session.set_board_wallpaper("", *wp);
-      session.add_available_wallpaper(*wp);
-      refresh_shell_locked();
+      if (session.config().wallpaper_mode != "manual") {
+        wm_thread.post_command([uri = *wp](raster::RasterEngine &eng,
+                                           wm::WindowManager &) {
+          eng.scene().shared_resources().invalidate_uri(uri);
+        });
+        session.set_board_wallpaper("", *wp);
+        session.add_available_wallpaper(*wp);
+        refresh_shell_locked();
+      }
     }
     if (wallpaper_ctl.status() != wallpaper_status) {
       wallpaper_status = wallpaper_ctl.status();
@@ -1783,6 +1825,7 @@ int main(int argc, char **argv) {
     ipc_server->close();
   }
 #endif
+  shell.detach();
   wm_thread.stop();
   if (display_backend) {
     display_backend->shutdown();

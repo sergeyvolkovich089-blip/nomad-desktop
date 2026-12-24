@@ -336,13 +336,18 @@ SessionManager::build_shell_model() const {
   }
 
   if (m_MaximizedSurface != 0 && m_Config.merge_maximized_header) {
+    const auto *max_w = find_window(m_MaximizedSurface);
+    const bool on_active_board =
+        (max_w == nullptr) ||
+        (max_w->workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex));
+    if (on_active_board) {
     std::string title = "Window #" + std::to_string(m_MaximizedSurface);
     std::string app_id;
-    if (const auto *w = find_window(m_MaximizedSurface)) {
-      if (!w->title.empty()) {
-        title = w->title;
+    if (max_w != nullptr) {
+      if (!max_w->title.empty()) {
+        title = max_w->title;
       }
-      app_id = w->app_id;
+      app_id = max_w->app_id;
     }
     const auto &ac = m_Theme.tokens.colors_for_app(app_id);
     m->merged.active = true;
@@ -373,6 +378,7 @@ SessionManager::build_shell_model() const {
           tab_app, id == m_MaximizedSurface,
           color_or(m_Theme.tokens.colors_for_app(tab_app).primary_bg,
                    m->style.accent)});
+    }
     }
   }
 
@@ -943,13 +949,7 @@ SessionManager::handle_shell_click(std::string_view tid,
           std::remove_if(m_MorphedWidgets.begin(), m_MorphedWidgets.end(),
                          [id = *sid](const auto &p) { return p.first == id; }),
           m_MorphedWidgets.end());
-      const float col = static_cast<float>(m_BoardWidgetCount % 3);
-      const float row = static_cast<float>(m_BoardWidgetCount / 3);
-      ++m_BoardWidgetCount;
-      const raster::RectF br{24.0f + col * 240.0f,
-                             static_cast<float>(m_Config.panel_top_height) +
-                                 20.0f + row * 176.0f,
-                             224.0f, 160.0f};
+      const raster::RectF br = next_desktop_widget_rect(WidgetSize::Medium);
       m_DesktopWidgetRects[*sid] = br;
       m_StatusText = "Pinned widget to Project Board";
       actions.push_back(SessionActionPinWidgetToBoard{*sid, br});
@@ -1045,6 +1045,7 @@ SessionManager::handle_shell_click(std::string_view tid,
           g == tab_group_of(m_MaximizedSurface)) {
         m_MaximizedSurface = *sid;
       }
+      bool restore_maximized = false;
       for (auto &w : m_Windows) {
         if (w.id == *sid) {
           const bool here =
@@ -1054,6 +1055,10 @@ SessionManager::handle_shell_click(std::string_view tid,
                 ShellHookEvent{ShellHookKind::Minimize, *sid});
           }
           w.minimized = false;
+          if (w.was_maximized) {
+            restore_maximized = true;
+            w.was_maximized = false;
+          }
           if (!here && static_cast<std::size_t>(w.workspace) <
                            m_Config.boards.size()) {
             m_ActiveBoardIndex = static_cast<std::size_t>(w.workspace);
@@ -1064,6 +1069,18 @@ SessionManager::handle_shell_click(std::string_view tid,
         w.focused = (w.id == *sid);
       }
       actions.push_back(SessionActionFocusWindow{*sid});
+      if (restore_maximized) {
+        if (m_MaximizedSurface == 0 && m_Config.auto_collapse_widgets_on_max) {
+          m_RailCollapsedBeforeMax = m_RailCollapsed;
+          m_RailCollapsed = true;
+        }
+        m_MaximizedSurface = *sid;
+        const auto wa = compute_workarea();
+        actions.push_back(SessionActionSetWorkarea{wa});
+        actions.push_back(SessionActionSetWindowMaximized{
+            *sid, true, m_Config.merge_maximized_header, wa});
+        append_redock_actions(actions);
+      }
     }
     return actions;
   }
@@ -1292,10 +1309,12 @@ bool SessionManager::handle_rename_input(
     }
     if (ki->key == input::KeyCode::Backspace) {
       if (!m_RenameBuffer.empty()) {
-        m_RenameBuffer.pop_back();
         while (!m_RenameBuffer.empty() &&
                (static_cast<unsigned char>(m_RenameBuffer.back()) & 0xC0U) ==
                    0x80U) {
+          m_RenameBuffer.pop_back();
+        }
+        if (!m_RenameBuffer.empty()) {
           m_RenameBuffer.pop_back();
         }
       }
@@ -1344,14 +1363,16 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
   }
 
   if (ev.kind == ShellHookKind::Minimize) {
+    const bool was_max = (m_MaximizedSurface == sid);
     for (auto &w : m_Windows) {
       if (w.id == sid) {
         w.minimized = true;
         w.focused = false;
+        w.was_maximized = was_max;
         break;
       }
     }
-    if (m_MaximizedSurface == sid) {
+    if (was_max) {
       m_MaximizedSurface = 0;
       if (m_Config.auto_collapse_widgets_on_max) {
         m_RailCollapsed = m_RailCollapsedBeforeMax;
@@ -1364,7 +1385,22 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     return actions;
   }
 
+  if (ev.kind == ShellHookKind::MaximizedCleared) {
+    if (m_MaximizedSurface == sid) {
+      m_MaximizedSurface = 0;
+      if (m_Config.auto_collapse_widgets_on_max) {
+        m_RailCollapsed = m_RailCollapsedBeforeMax;
+      }
+      actions.push_back(SessionActionSetWorkarea{compute_workarea()});
+      append_redock_actions(actions);
+    }
+    return actions;
+  }
+
   if (ev.kind == ShellHookKind::MorphToWidget) {
+    if (m_MaximizedSurface == sid) {
+      m_MaximizedSurface = 0;
+    }
     std::string title = "Surface #" + std::to_string(sid);
     if (const auto *w = find_window(sid); w && !w->title.empty()) {
       title = w->title;
@@ -1407,7 +1443,10 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
       }
     }
     if (m_MaximizedSurface != 0) {
-      m_MaximizedSurface = sid;
+      const auto *mg = tab_group_of(m_MaximizedSurface);
+      if (mg != nullptr && mg == tab_group_of(sid)) {
+        m_MaximizedSurface = sid;
+      }
     }
     return actions;
   }
@@ -1735,7 +1774,12 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
                             ? raster::WindowButtonsPosition::Right
                             : raster::WindowButtonsPosition::Left;
   actions.push_back(SessionActionSetWindowTheme{std::move(wt)});
-  actions.push_back(SessionActionSetWorkarea{compute_workarea()});
+  const auto wa = compute_workarea();
+  actions.push_back(SessionActionSetWorkarea{wa});
+  if (m_MaximizedSurface != 0) {
+    actions.push_back(SessionActionSetWindowMaximized{
+        m_MaximizedSurface, true, m_Config.merge_maximized_header, wa});
+  }
   m_StatusText = "Settings applied";
   return actions;
 }
@@ -1993,6 +2037,12 @@ raster::RectF SessionManager::next_desktop_widget_rect(WidgetSize size) const {
           wa.y + 18.0f, sz.width, sz.height};
 }
 
+void SessionManager::cancel_pending_widget_launch(std::string_view app_id) {
+  if (!app_id.empty()) {
+    m_PendingWidgetLaunches.erase(std::string(app_id));
+  }
+}
+
 bool SessionManager::is_on_desktop(std::string_view app_id) const noexcept {
   if (app_id.empty()) {
     return false;
@@ -2000,7 +2050,8 @@ bool SessionManager::is_on_desktop(std::string_view app_id) const noexcept {
   if (is_widget_placed(app_id, WidgetSlot::Desktop)) {
     return true;
   }
-  if (is_widget_active(app_id)) {
+  if (const auto it = m_PendingWidgetLaunches.find(std::string(app_id));
+      it != m_PendingWidgetLaunches.end() && it->second == WidgetSlot::Desktop) {
     return true;
   }
   return std::any_of(m_DesktopPins.begin(), m_DesktopPins.end(),
@@ -2281,7 +2332,7 @@ bool SessionManager::handle_global_input(
     return std::erase(m_ConsumedKeys, key->key) > 0;
   }
   const bool consumed = handle_shell_input(ev, out_actions);
-  if (key != nullptr && consumed &&
+  if (key != nullptr && key->action == input::KeyAction::Pressed && consumed &&
       std::find(m_ConsumedKeys.begin(), m_ConsumedKeys.end(), key->key) ==
           m_ConsumedKeys.end()) {
     m_ConsumedKeys.push_back(key->key);
@@ -2331,10 +2382,12 @@ bool SessionManager::handle_shell_input(
     }
     if (ki->key == input::KeyCode::Backspace) {
       if (!m_SearchQuery.empty()) {
-        m_SearchQuery.pop_back();
         while (!m_SearchQuery.empty() &&
                (static_cast<unsigned char>(m_SearchQuery.back()) & 0xC0U) ==
                    0x80U) {
+          m_SearchQuery.pop_back();
+        }
+        if (!m_SearchQuery.empty()) {
           m_SearchQuery.pop_back();
         }
         m_SearchSelected = 0;
@@ -2644,10 +2697,9 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
                                             SessionActionSetWindowMaximized>) {
           if (a.maximized) {
             wm.save_floating_rect(a.surface_id);
-            if (a.merge_header) {
-              engine.scene().set_window_decoration(
-                  a.surface_id, protocol::DecorationMode::Custom);
-            }
+            engine.scene().set_window_decoration(
+                a.surface_id, a.merge_header ? protocol::DecorationMode::Custom
+                                             : protocol::DecorationMode::Themed);
             engine.scene().set_window_maximized(a.surface_id, true);
             engine.scene().set_window_geometry(a.surface_id, a.workarea);
             wm.sync_window_visual(a.surface_id, /*snap=*/false,
@@ -2667,6 +2719,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           }
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionCloseWindow>) {
+          engine.notify_surface_closed(a.surface_id);
           wm.request_close_window(a.surface_id);
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionMinimizeWindow>) {
@@ -2685,6 +2738,9 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionDockWidget>) {
           if (auto *w = engine.scene().find_window(a.surface_id)) {
+            if (wm.is_window_grouped(a.surface_id)) {
+              (void)wm.detach_tab(a.surface_id);
+            }
             w->morphed_widget = true;
             w->maximized = false;
             engine.scene().set_window_decoration(
@@ -2701,6 +2757,11 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionUndockWidget>) {
           if (auto *w = engine.scene().find_window(a.surface_id)) {
+            const auto cur_ws = wm.workspaces().active_id();
+            if (const auto ws = wm.workspaces().workspace_of(a.surface_id);
+                ws && *ws != cur_ws && !wm.workspaces().is_locked(cur_ws)) {
+              (void)wm.move_window_to_workspace(a.surface_id, cur_ws);
+            }
             w->morphed_widget = false;
             engine.scene().set_window_decoration(
                 a.surface_id, protocol::DecorationMode::Themed);
@@ -2712,10 +2773,16 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
             engine.scene().set_window_focused(a.surface_id);
             wm.sync_window_visual(a.surface_id, /*snap=*/true,
                                   /*update_saved_floating=*/true);
+            wm.sync_workspace_interactivity();
           }
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionPinWidgetToBoard>) {
           if (auto *w = engine.scene().find_window(a.surface_id)) {
+            const auto cur_ws = wm.workspaces().active_id();
+            if (const auto ws = wm.workspaces().workspace_of(a.surface_id);
+                ws && *ws != cur_ws && !wm.workspaces().is_locked(cur_ws)) {
+              (void)wm.move_window_to_workspace(a.surface_id, cur_ws);
+            }
             w->morphed_widget = false;
             engine.scene().set_window_decoration(
                 a.surface_id, protocol::DecorationMode::Custom);
@@ -2724,6 +2791,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
             w->interactive = true;
             wm.sync_window_visual(a.surface_id, /*snap=*/true,
                                   /*update_saved_floating=*/false);
+            wm.sync_workspace_interactivity();
           }
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionResizeDesktop>) {
@@ -2743,6 +2811,7 @@ bool apply_wm_action(const SessionAction &action, raster::RasterEngine &engine,
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionConfigureBoards>) {
           wm.workspaces().configure_boards(a.boards);
+          wm.sync_workspace_interactivity();
           return true;
         } else if constexpr (std::is_same_v<T, SessionActionToggleOverview>) {
           wm.toggle_overview();

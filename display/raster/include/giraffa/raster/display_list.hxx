@@ -21,6 +21,18 @@ struct CmdConcatTransform {
 struct CmdMultiplyOpacity {
   float alpha = 1.0f;
 };
+struct CmdPushLayer {
+  RectF bounds;
+  float opacity = 1.0f;
+  Radii clip_radius;
+};
+struct CmdPopLayer {};
+struct CmdBackdropBlur {
+  BackdropBlur blur;
+};
+struct CmdSetPostProcess {
+  PostProcessParams params;
+};
 struct CmdFillRect {
   RectF rect;
   Radii radius;
@@ -84,7 +96,8 @@ struct CmdDrawComboboxChevron {
 
 using DrawCommand =
     std::variant<CmdSave, CmdRestore, CmdClipRect, CmdConcatTransform,
-                 CmdMultiplyOpacity, CmdFillRect, CmdFillLinearGradient,
+                 CmdMultiplyOpacity, CmdPushLayer, CmdPopLayer, CmdBackdropBlur,
+                 CmdSetPostProcess, CmdFillRect, CmdFillLinearGradient,
                  CmdFillRadialGradient, CmdDrawBorders, CmdDrawGradientBorder,
                  CmdFillInvertedCorner, CmdDrawBoxShadow, CmdDrawText,
                  CmdDrawImage, CmdDrawScrollbar, CmdDrawCheckboxMark,
@@ -104,6 +117,9 @@ public:
   [[nodiscard]] const std::vector<DrawCommand> &commands() const noexcept {
     return m_Commands;
   }
+  [[nodiscard]] const PostProcessParams &post_process() const noexcept {
+    return m_PostProcess;
+  }
 
   /// Uploads all recorded bitmaps to `target` (call BEFORE Vulkan command buffer recording).
   void upload_images(ICanvas2D &target) const;
@@ -120,6 +136,11 @@ public:
   void clip_rect(RectF rect, Radii radius = {}) override;
   void concat_transform(Transform2D matrix) override;
   void multiply_opacity(float alpha) override;
+  void push_layer(RectF bounds, float opacity = 1.0f,
+                  Radii clip_radius = {}) override;
+  void pop_layer() override;
+  void draw_backdrop_blur(const BackdropBlur &blur) override;
+  void set_post_process(const PostProcessParams &params) override;
   void fill_rect(RectF rect, Radii radius, Color color) override;
   void fill_linear_gradient(RectF rect, Radii radius,
                             const LinearGradient &gradient) override;
@@ -148,6 +169,7 @@ public:
 private:
   std::vector<DrawCommand> m_Commands;
   std::unordered_map<ImageId, ImageBitmap> m_Images;
+  PostProcessParams m_PostProcess;
 };
 
 } // namespace giraffa::raster

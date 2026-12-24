@@ -170,6 +170,7 @@ private:
 
   std::uint32_t m_ViewportW = 800;
   std::uint32_t m_ViewportH = 600;
+  std::uint64_t m_InstanceId = 0;
   float m_ScaleFactor = 1.0f;
   float m_ScrollX = 0.0f;
   float m_ScrollY = 0.0f;

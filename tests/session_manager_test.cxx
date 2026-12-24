@@ -4,6 +4,7 @@
 #include <giraffa/objects/datatype_registry.hxx>
 #include <giraffa/objects/flow_transformer.hxx>
 #include <giraffa/objects/library_loader.hxx>
+#include <giraffa/protocol/codec.hxx>
 #include <giraffa/raster/image_decoder.hxx>
 #include <giraffa/raster/raster_engine.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
@@ -1634,6 +1635,72 @@ void test_powerbox_file_pick() {
   std::cout << "  [PASS]\n";
 }
 
+void test_shell_bugfix_regressions() {
+  std::cout << "25) Regressions: UTF-8 backspace, minimize+restore maximized, SurfaceClosed, locked board...\n";
+  auto sm = make_test_session();
+
+  // UTF-8 Cyrillic backspace in Ctrl+K search
+  sm.open_search();
+  std::vector<wm::SessionAction> out;
+  CHECK_W(sm.handle_global_input(input::TextInputEvent{"\xD0\x9F\xD1\x80", 0}, out)); // "Пр"
+  CHECK_W(sm.build_shell_model()->search_query == "\xD0\x9F\xD1\x80");
+  CHECK_W(sm.handle_global_input(
+      input::KeyInputEvent{input::KeyCode::Backspace, 0, 0,
+                           input::KeyAction::Pressed, 0, 0},
+      out));
+  CHECK_W(sm.build_shell_model()->search_query == "\xD0\x9F"); // whole char removed
+  sm.close_search();
+
+  // Minimize a maximized window and restore it via dock -> restores maximized & merged header
+  (void)sm.on_window_created(301, "Editor", "giraffa-demo-editor");
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::ToggleMaximize, 301});
+  CHECK_W(sm.maximized_surface() == 301);
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::Minimize, 301});
+  CHECK_W(sm.maximized_surface() == 0);
+  const auto restore_acts = sm.handle_shell_click("dock-win-301");
+  CHECK_W(sm.maximized_surface() == 301);
+  CHECK_W(sm.build_shell_model()->merged.active);
+  bool saw_max = false;
+  for (const auto &a : restore_acts) {
+    if (const auto *mx = std::get_if<wm::SessionActionSetWindowMaximized>(&a);
+        mx && mx->surface_id == 301 && mx->maximized) {
+      saw_max = true;
+    }
+  }
+  CHECK_W(saw_max);
+
+  // apply_wm_action(SessionActionCloseWindow) queues ServerMessage::SurfaceClosed
+  raster::RasterEngine engine(ipc::create_in_memory_shm_allocator());
+  wm::WindowManager wm_inst(engine.scene(), sm.compute_workarea());
+  raster::WindowCreateParams wp;
+  wp.id = 401;
+  wp.origin = raster::ClientOrigin::Giraffa;
+  wp.title = "CloseMe";
+  wp.geometry = raster::RectF{40, 60, 300, 200};
+  CHECK_W(engine.scene().create_window(wp, nullptr) != nullptr);
+  wm_inst.manage_window(401);
+  (void)wm::apply_wm_action(wm::SessionActionCloseWindow{401}, engine, wm_inst, 9000);
+  std::vector<raster::RoutedPacket> pkts;
+  engine.drain_pending_outgoing(pkts);
+  bool got_closed = false;
+  for (const auto &rp : pkts) {
+    if (const auto *env = protocol::decode_server_envelope(rp.packet.payload);
+        env && env->payload_type() == protocol::ServerMessage::SurfaceClosed &&
+        env->payload_as_SurfaceClosed()->surface_id() == 401) {
+      got_closed = true;
+    }
+  }
+  CHECK_W(got_closed);
+
+  // Moving a user window onto a locked OS board is refused
+  wm_inst.workspaces().configure_boards(
+      {config::BoardConfig{"sys", "System", true, "#7798BD", {}},
+       config::BoardConfig{"w1", "Work", false, "#EAD39C", {}}});
+  wm_inst.workspaces().add_window(401, 1);
+  CHECK_W(!wm_inst.move_window_to_workspace(401, 0));
+  std::cout << "  [PASS]\n";
+}
+
 int main() {
   test_powerbox_file_pick();
   test_wallpaper_source_wins_over_workspace();
@@ -1659,6 +1726,7 @@ int main() {
   test_apps_window_args_recents_and_shell_uris();
   test_widget_registry_slots_and_builtins();
   test_maximized_tab_handoff_keeps_merged_header();
+  test_shell_bugfix_regressions();
   std::cout << "[session_manager_test] All checks passed!\n";
   return 0;
 }

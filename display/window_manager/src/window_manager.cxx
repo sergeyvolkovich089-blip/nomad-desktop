@@ -258,11 +258,17 @@ void WindowManager::minimize_window(raster::SurfaceId id) {
     if (auto *ws = m_Workspaces.active()) {
       for (auto it = ws->windows.rbegin(); it != ws->windows.rend(); ++it) {
         if (*it == id) continue;
+        const auto vit = m_Visuals.find(*it);
+        if (vit != m_Visuals.end() && vit->second.closing) continue;
         if (const auto *other = m_Scene.find_window(*it);
             other && other->visible && !other->minimized &&
-            !other->morphed_widget) {
+            !other->morphed_widget &&
+            other->role != protocol::SurfaceRole::Widget &&
+            other->role != protocol::SurfaceRole::Desktop) {
           m_Scene.raise_window(*it);
           m_Scene.set_window_focused(*it);
+          m_PendingShellHooks.push_back(
+              ShellHookEvent{ShellHookKind::FocusChanged, *it});
           break;
         }
       }
@@ -370,6 +376,22 @@ void WindowManager::unmanage_window(raster::SurfaceId id) {
   if (m_OverviewDrag && m_OverviewDrag->window == id) {
     m_OverviewDrag.reset();
   }
+  if (m_TrackedMoveWin == id) {
+    m_TrackedMoveWin = 0;
+  }
+  if (m_GroupDropTarget == id) {
+    m_GroupDropTarget = 0;
+  }
+  if (m_SnapMenu.window == id) {
+    m_SnapMenu = {};
+  }
+  std::erase(m_SwitcherOrder, id);
+  if (m_SwitcherOrder.empty()) {
+    m_SwitcherActive = false;
+    m_SwitcherIndex = 0;
+  } else if (m_SwitcherIndex >= m_SwitcherOrder.size()) {
+    m_SwitcherIndex = m_SwitcherOrder.size() - 1;
+  }
   remove_from_tab_group(id);
   const auto ws_opt = m_Workspaces.workspace_of(id);
   m_Workspaces.remove_window(id);
@@ -404,7 +426,12 @@ void WindowManager::toggle_tiling() {
   if (ws == nullptr) {
     return;
   }
-  m_OverviewActive = false;
+  if (m_OverviewActive) {
+    end_overview_drag();
+    m_OverviewActive = false;
+    m_PendingShellHooks.push_back(
+        ShellHookEvent{ShellHookKind::OverviewChanged, 0});
+  }
   const LayoutMode next = (ws->layout_mode == LayoutMode::TilingMasterStack)
                               ? LayoutMode::Floating
                               : LayoutMode::TilingMasterStack;
@@ -544,6 +571,7 @@ void WindowManager::render_group_drop_target(raster::ICanvas2D &canvas) {
   fspec.weight = 700;
   const auto fid = m_Scene.fonts().resolve_font(fspec);
   const auto draw_fid = m_Scene.fonts().face_id(fid);
+  m_Scene.fonts().release_font(fid);
   const raster::RectF pill{r.x + r.width * 0.5f - 52.0f, r.y + 40.0f, 104.0f, 24.0f};
   canvas.fill_rect(pill, raster::Radii{12, 12, 12, 12}, st.accent);
   raster::TextDrawParams tp;
@@ -558,6 +586,9 @@ void WindowManager::render_group_drop_target(raster::ICanvas2D &canvas) {
 
 bool WindowManager::move_window_to_workspace(raster::SurfaceId id,
                                              WorkspaceId ws_id) {
+  if (m_Workspaces.is_locked(ws_id)) {
+    return false;
+  }
   const auto old_ws = m_Workspaces.workspace_of(id);
   // A tab group moves as one window: every tab goes, not just the visible one.
   auto members = group_members_of(id);
@@ -628,6 +659,18 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
   }
 
   if (m_OverviewActive && ws_id == m_Workspaces.active_id()) {
+    std::vector<raster::SurfaceId> overview_wins;
+    overview_wins.reserve(live_wins.size());
+    for (const auto wid : live_wins) {
+      if (const auto *w = m_Scene.find_window(wid);
+          w != nullptr && !w->minimized && !w->morphed_widget &&
+          w->role != protocol::SurfaceRole::Widget) {
+        overview_wins.push_back(wid);
+      }
+    }
+    if (overview_wins.empty()) {
+      return;
+    }
     const float kStripReserve =
         overview_strip_metrics(m_Workarea, m_Workspaces.all().size()).reserve();
     raster::RectF expose_area = m_Workarea;
@@ -639,16 +682,16 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
         compute_overview_layout(
             [&] {
               std::vector<raster::RectF> sizes;
-              sizes.reserve(live_wins.size());
-              for (const auto wid : live_wins) {
+              sizes.reserve(overview_wins.size());
+              for (const auto wid : overview_wins) {
                 const auto *w = m_Scene.find_window(wid);
                 sizes.push_back(w != nullptr ? w->geometry : raster::RectF{});
               }
               return sizes;
             }(),
             expose_area, m_LayoutCfg);
-    for (std::size_t i = 0; i < live_wins.size(); ++i) {
-      auto &vis = m_Visuals[live_wins[i]];
+    for (std::size_t i = 0; i < overview_wins.size(); ++i) {
+      auto &vis = m_Visuals[overview_wins[i]];
       vis.rect.set_target(rects[i]);
       vis.scale.set_target(1.0f);
       vis.opacity.set_target(1.0f);
@@ -658,11 +701,31 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
   }
 
   if (ws->layout_mode == LayoutMode::TilingMasterStack) {
+    std::vector<raster::SurfaceId> tile_wins;
+    tile_wins.reserve(live_wins.size());
+    for (const auto wid : live_wins) {
+      if (const auto *w = m_Scene.find_window(wid);
+          w != nullptr && !w->minimized && !w->morphed_widget &&
+          w->role != protocol::SurfaceRole::Widget) {
+        tile_wins.push_back(wid);
+      }
+    }
+    if (tile_wins.empty()) {
+      return;
+    }
     const auto rects =
-        compute_master_stack_layout(live_wins.size(), m_Workarea, m_LayoutCfg);
-    for (std::size_t i = 0; i < live_wins.size(); ++i) {
-      const auto wid = live_wins[i];
-      m_Scene.set_window_maximized(wid, false);
+        compute_master_stack_layout(tile_wins.size(), m_Workarea, m_LayoutCfg);
+    for (std::size_t i = 0; i < tile_wins.size(); ++i) {
+      const auto wid = tile_wins[i];
+      if (const auto *w = m_Scene.find_window(wid); w != nullptr && w->maximized) {
+        m_Scene.set_window_maximized(wid, false);
+        if (w->role == protocol::SurfaceRole::Toplevel && !w->morphed_widget &&
+            w->decoration == protocol::DecorationMode::Custom) {
+          m_Scene.set_window_decoration(wid, protocol::DecorationMode::Themed);
+        }
+        m_PendingShellHooks.push_back(
+            ShellHookEvent{ShellHookKind::MaximizedCleared, wid});
+      }
       m_Scene.set_window_geometry(wid, rects[i]);
       m_Visuals[wid].rect.set_target(rects[i]);
     }
@@ -711,7 +774,17 @@ void WindowManager::apply_snap(raster::SurfaceId id, SnapZone zone) {
   if (target.empty()) {
     return;
   }
-  m_Scene.set_window_maximized(id, zone == SnapZone::Maximize);
+  const bool was_max = w->maximized;
+  const bool now_max = (zone == SnapZone::Maximize);
+  m_Scene.set_window_maximized(id, now_max);
+  if (was_max && !now_max) {
+    if (w->role == protocol::SurfaceRole::Toplevel && !w->morphed_widget &&
+        w->decoration == protocol::DecorationMode::Custom) {
+      m_Scene.set_window_decoration(id, protocol::DecorationMode::Themed);
+    }
+    m_PendingShellHooks.push_back(
+        ShellHookEvent{ShellHookKind::MaximizedCleared, id});
+  }
   m_Scene.set_window_geometry(id, target);
   if (auto it = m_Visuals.find(id); it != m_Visuals.end()) {
     it->second.rect.set_target(target);
@@ -834,6 +907,8 @@ bool WindowManager::handle_wm_shortcut(
       (super && key.key == input::KeyCode::Q)) {
     if (has_focused_toplevel) {
       request_close_window(focused);
+      out_events.emplace_back(
+          raster::SceneWindowAction{focused, raster::WindowChromeAction::Close});
     }
     return true;
   }
@@ -940,6 +1015,8 @@ bool WindowManager::handle_wm_shortcut(
         sync_window_visual(focused);
       } else {
         minimize_window(focused);
+        m_PendingShellHooks.push_back(
+            ShellHookEvent{ShellHookKind::Minimize, focused});
       }
     }
     return true;
@@ -1361,6 +1438,16 @@ WindowManager::route_overlay_input(const input::InputEvent &event) {
   if (!m_OverlayCaptures) {
     return std::nullopt;
   }
+  if (std::holds_alternative<input::PointerLeaveEvent>(event)) {
+    m_OverlayPress = false;
+    if (m_OverlayHover) {
+      m_OverlayHover = false;
+      if (auto *win = m_Scene.find_window(m_OverlaySurface); win && win->content) {
+        (void)win->content->on_pointer_leave();
+      }
+    }
+    return std::nullopt;
+  }
   const auto *pm = std::get_if<input::PointerMoveEvent>(&event);
   const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
   const auto *ps = std::get_if<input::PointerScrollEvent>(&event);
@@ -1407,8 +1494,17 @@ WindowManager::route_overlay_input(const input::InputEvent &event) {
 std::vector<raster::SceneEvent>
 WindowManager::process_input(const input::InputEvent &event) {
   if (const auto *key = std::get_if<input::KeyInputEvent>(&event)) {
+    if (key->action == input::KeyAction::Released &&
+        std::erase(m_ConsumedShortcutKeys, key->key) > 0) {
+      return {};
+    }
     std::vector<raster::SceneEvent> shortcut_events;
     if (handle_wm_shortcut(*key, shortcut_events)) {
+      if (key->action == input::KeyAction::Pressed &&
+          std::find(m_ConsumedShortcutKeys.begin(), m_ConsumedShortcutKeys.end(),
+                    key->key) == m_ConsumedShortcutKeys.end()) {
+        m_ConsumedShortcutKeys.push_back(key->key);
+      }
       return shortcut_events;
     }
   }
@@ -1547,7 +1643,8 @@ WindowManager::process_input(const input::InputEvent &event) {
       }
       (void)move_window_to_workspace(moved_id, *drop_ws);
     } else if (is_release &&
-               m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f) {
+               m_LastPointerX > m_Workarea.x + m_Workarea.width + 4.0f &&
+               m_LastPointerY >= m_Workarea.y) {
       // Dropped outside workarea onto right ┐-panel -> Responsive Window morphs into a live widget!
       scene_events.emplace_back(raster::SceneWindowAction{
           moved_id, raster::WindowChromeAction::MorphToWidget});
@@ -1605,7 +1702,10 @@ WindowManager::process_input(const input::InputEvent &event) {
       } else if (act->action == raster::WindowChromeAction::ToggleMaximize) {
         if (auto *w = m_Scene.find_window(act->surface_id)) {
           if (!w->maximized) {
-            m_SavedFloatingRects[w->id] = w->geometry;
+            if (!m_SnappedZones.contains(w->id)) {
+              m_SavedFloatingRects[w->id] = w->geometry;
+            }
+            m_SnappedZones.erase(w->id);
             m_Scene.set_window_maximized(w->id, true);
             m_Scene.set_window_geometry(w->id, m_Workarea);
           } else {
@@ -1695,7 +1795,10 @@ bool WindowManager::tick(float dt_sec) {
 
   // 0) Layout menu: opens once the pointer has rested on a maximize button
   if (m_SnapMenu.window != 0) {
-    if (m_Scene.find_window(m_SnapMenu.window) == nullptr) {
+    const auto *sw = m_Scene.find_window(m_SnapMenu.window);
+    const auto sw_ws = m_Workspaces.workspace_of(m_SnapMenu.window);
+    if (sw == nullptr || !sw->visible || sw->minimized || sw->morphed_widget ||
+        m_OverviewActive || !sw_ws || *sw_ws != m_Workspaces.active_id()) {
       m_SnapMenu = {};
     } else if (!m_SnapMenu.open) {
       m_SnapMenu.rest += dt_sec;
@@ -2113,7 +2216,16 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   }
 
   // 8) Native Live-Object RMB context menu (always topmost)
-  m_Scene.paint_context_menu(canvas);
+  raster::RectF menu_bounds = m_Workarea;
+  for (const auto sid : m_Scene.z_order()) {
+    if (const auto *dw = m_Scene.find_window(sid);
+        dw != nullptr && dw->role == protocol::SurfaceRole::Desktop &&
+        !dw->geometry.empty()) {
+      menu_bounds = dw->geometry;
+      break;
+    }
+  }
+  m_Scene.paint_context_menu(canvas, menu_bounds);
 
   // 9) Visual Alt+Tab window switcher HUD
   if (m_SwitcherActive && !m_SwitcherOrder.empty()) {
@@ -2169,6 +2281,7 @@ void WindowManager::render_overview_strip(raster::ICanvas2D &canvas) {
   fspec.weight = 700;
   const auto fid = m_Scene.fonts().resolve_font(fspec);
   const auto draw_fid = m_Scene.fonts().face_id(fid);
+  m_Scene.fonts().release_font(fid);
 
   const auto drag_win = overview_drag_window();
   const auto drop_ws = overview_drop_target();
@@ -2326,6 +2439,7 @@ void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
   fspec.weight = 700;
   const auto fid = m_Scene.fonts().resolve_font(fspec);
   const auto draw_fid = m_Scene.fonts().face_id(fid);
+  m_Scene.fonts().release_font(fid);
   const float wr = static_cast<float>(m_Scene.window_theme().tokens.window_radius);
 
   float cx = hx + pad;

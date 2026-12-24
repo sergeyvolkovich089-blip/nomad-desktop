@@ -43,6 +43,7 @@ struct SessionWindowInfo {
   bool focused = false;
   WorkspaceId workspace = 0;
   bool attention = false; // asked the user to look, not looked at yet
+  bool was_maximized = false;
 };
 
 /// Filer: the file manager, also the system's Powerbox file picker.
@@ -531,6 +532,8 @@ public:
   [[nodiscard]] bool widget_picker_open() const noexcept {
     return m_WidgetPickerOpen;
   }
+  /// Rolls back a pending widget launch if the app failed to start.
+  void cancel_pending_widget_launch(std::string_view app_id);
   /// Returns true if a widget with `app_id` is currently active or being launched.
   [[nodiscard]] bool is_widget_active(std::string_view app_id) const noexcept;
   void set_status(std::string text) { m_StatusText = std::move(text); }

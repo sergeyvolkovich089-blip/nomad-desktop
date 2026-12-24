@@ -252,6 +252,7 @@ class ShellSurfaceContent final : public ISurfaceContent {
 public:
   explicit ShellSurfaceContent(FontEngine &fonts,
                                ResourceStore *shared_resources = nullptr);
+  ~ShellSurfaceContent() override;
 
   void set_model(std::shared_ptr<const ShellModel> model);
 
@@ -309,6 +310,7 @@ private:
 
   FontEngine &m_Fonts;
   ResourceStore *m_SharedResources = nullptr;
+  std::unordered_map<int, FontId> m_FontCache;
   mutable std::mutex m_ModelMutex;
   std::shared_ptr<const ShellModel> m_Model;
   float m_W = 1280.0f, m_H = 720.0f;

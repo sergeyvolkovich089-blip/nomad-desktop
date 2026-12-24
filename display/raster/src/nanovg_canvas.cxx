@@ -11,11 +11,106 @@ NVGcolor to_nvg_color(Color c) noexcept {
   return nvgRGBA(c.r, c.g, c.b, c.a);
 }
 
+Transform2D read_nvg_transform(NVGcontext *ctx) noexcept {
+  float xf[6]{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  if (ctx != nullptr) {
+    nvgCurrentTransform(ctx, xf);
+  }
+  return Transform2D{xf[0], xf[1], xf[2], xf[3], xf[4], xf[5]};
+}
+
+RectF transform_aabb(const Transform2D &m, RectF r) noexcept {
+  const float xs[4] = {r.x, r.x + r.width, r.x + r.width, r.x};
+  const float ys[4] = {r.y, r.y, r.y + r.height, r.y + r.height};
+  float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+  for (int i = 0; i < 4; ++i) {
+    const float tx = m.xx * xs[i] + m.xy * ys[i] + m.x0;
+    const float ty = m.yx * xs[i] + m.yy * ys[i] + m.y0;
+    min_x = std::min(min_x, tx);
+    min_y = std::min(min_y, ty);
+    max_x = std::max(max_x, tx);
+    max_y = std::max(max_y, ty);
+  }
+  return RectF{min_x, min_y, std::max(0.0f, max_x - min_x),
+               std::max(0.0f, max_y - min_y)};
+}
+
 } // namespace
 
 NanoVGCanvas::NanoVGCanvas(NVGcontext *ctx) noexcept : m_Ctx(ctx) {}
 
 NanoVGCanvas::~NanoVGCanvas() { clear_cached_images(); }
+
+void NanoVGCanvas::sync_rounded_clips() noexcept {
+  if (m_Hooks.set_rounded_clips != nullptr) {
+    const auto &rc = m_StateStack.back().rounded_clips;
+    // Keep the 2 innermost active rounded clips for the shader's 2 analytical slots.
+    if (rc.size() <= 2) {
+      m_Hooks.set_rounded_clips(m_Hooks.user_data, rc);
+    } else {
+      m_Hooks.set_rounded_clips(
+          m_Hooks.user_data,
+          std::span<const RoundedClipState>(rc.data() + (rc.size() - 2), 2));
+    }
+  }
+}
+
+void NanoVGCanvas::reset_frame_state() noexcept {
+  m_StateStack.clear();
+  m_StateStack.push_back(CanvasState{});
+  sync_rounded_clips();
+}
+
+void NanoVGCanvas::reapply_state() noexcept {
+  if (m_Ctx == nullptr) {
+    return;
+  }
+  const CanvasState &st = m_StateStack.back();
+  nvgResetTransform(m_Ctx);
+  nvgResetScissor(m_Ctx);
+  for (const auto &op : st.clips) {
+    nvgResetTransform(m_Ctx);
+    nvgTransform(m_Ctx, op.transform.xx, op.transform.yx, op.transform.xy,
+                 op.transform.yy, op.transform.x0, op.transform.y0);
+    nvgIntersectScissor(m_Ctx, op.rect.x, op.rect.y,
+                        std::max(0.0f, op.rect.width),
+                        std::max(0.0f, op.rect.height));
+  }
+  nvgResetTransform(m_Ctx);
+  nvgTransform(m_Ctx, st.transform.xx, st.transform.yx, st.transform.xy,
+               st.transform.yy, st.transform.x0, st.transform.y0);
+  nvgGlobalAlpha(m_Ctx, st.opacity);
+  sync_rounded_clips();
+}
+
+void NanoVGCanvas::begin_offscreen_layer_state() noexcept {
+  m_StateStack.push_back(m_StateStack.back());
+  m_StateStack.back().opacity = 1.0f;
+}
+
+void NanoVGCanvas::end_offscreen_layer_state() noexcept {
+  if (m_StateStack.size() > 1) {
+    m_StateStack.pop_back();
+  }
+  sync_rounded_clips();
+}
+
+std::optional<RectF> NanoVGCanvas::screen_scissor_bounds() const noexcept {
+  const auto &clips = m_StateStack.back().clips;
+  if (clips.empty()) {
+    return std::nullopt;
+  }
+  RectF out = transform_aabb(clips.front().transform, clips.front().rect);
+  for (std::size_t i = 1; i < clips.size(); ++i) {
+    const RectF b = transform_aabb(clips[i].transform, clips[i].rect);
+    const float x0 = std::max(out.x, b.x);
+    const float y0 = std::max(out.y, b.y);
+    const float x1 = std::min(out.x + out.width, b.x + b.width);
+    const float y1 = std::min(out.y + out.height, b.y + b.height);
+    out = RectF{x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+  }
+  return out;
+}
 
 bool NanoVGCanvas::register_font(FontId font_id, std::string_view name,
                                  std::span<const std::uint8_t> font_bytes) {
@@ -37,8 +132,32 @@ bool NanoVGCanvas::register_font(FontId font_id, std::string_view name,
   if (m_DefaultNvgFont < 0) {
     m_DefaultNvgFont = entry.nvg_font;
   }
-  m_Fonts[font_id] = std::move(entry);
+  if (auto it = m_Fonts.find(font_id); it != m_Fonts.end()) {
+    // NanoVG keeps a raw pointer to the previous font bytes until nvgDelete*.
+    m_RetiredFontData.push_back(std::move(it->second.data));
+    it->second = std::move(entry);
+  } else {
+    m_Fonts.emplace(font_id, std::move(entry));
+  }
   return true;
+}
+
+void NanoVGCanvas::sweep_unused_images(std::uint64_t max_unused_frames) noexcept {
+  ++m_FrameIndex;
+  if (m_Ctx == nullptr) {
+    return;
+  }
+  for (auto it = m_Images.begin(); it != m_Images.end();) {
+    if (m_FrameIndex > it->second.last_used_frame &&
+        (m_FrameIndex - it->second.last_used_frame) > max_unused_frames) {
+      if (it->second.nvg_handle != 0) {
+        nvgDeleteImage(m_Ctx, it->second.nvg_handle);
+      }
+      it = m_Images.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void NanoVGCanvas::clear_cached_images() noexcept {
@@ -67,7 +186,7 @@ void NanoVGCanvas::save() {
     return;
   }
   nvgSave(m_Ctx);
-  m_OpacityStack.push_back(m_OpacityStack.back());
+  m_StateStack.push_back(m_StateStack.back());
 }
 
 void NanoVGCanvas::restore() {
@@ -75,17 +194,27 @@ void NanoVGCanvas::restore() {
     return;
   }
   nvgRestore(m_Ctx);
-  if (m_OpacityStack.size() > 1) {
-    m_OpacityStack.pop_back();
+  if (m_StateStack.size() > 1) {
+    m_StateStack.pop_back();
   }
+  sync_rounded_clips();
 }
 
-void NanoVGCanvas::clip_rect(RectF rect, Radii /*radius*/) {
+void NanoVGCanvas::clip_rect(RectF rect, Radii radius) {
   if (m_Ctx == nullptr) {
     return;
   }
-  nvgIntersectScissor(m_Ctx, rect.x, rect.y, std::max(0.0f, rect.width),
-                      std::max(0.0f, rect.height));
+  const RectF clamped{rect.x, rect.y, std::max(0.0f, rect.width),
+                      std::max(0.0f, rect.height)};
+  nvgIntersectScissor(m_Ctx, clamped.x, clamped.y, clamped.width, clamped.height);
+  const Transform2D xf = read_nvg_transform(m_Ctx);
+  m_StateStack.back().transform = xf;
+  m_StateStack.back().clips.push_back(ClipOp{xf, clamped});
+  if (!radius.is_zero()) {
+    m_StateStack.back().rounded_clips.push_back(
+        RoundedClipState{xf, clamped, radius});
+    sync_rounded_clips();
+  }
 }
 
 void NanoVGCanvas::concat_transform(Transform2D m) {
@@ -95,6 +224,7 @@ void NanoVGCanvas::concat_transform(Transform2D m) {
   // NanoVG affine order: (a, b, c, d, e, f) where
   // x' = a*x + c*y + e, y' = b*x + d*y + f
   nvgTransform(m_Ctx, m.xx, m.yx, m.xy, m.yy, m.x0, m.y0);
+  m_StateStack.back().transform = read_nvg_transform(m_Ctx);
 }
 
 void NanoVGCanvas::multiply_opacity(float alpha) {
@@ -102,8 +232,47 @@ void NanoVGCanvas::multiply_opacity(float alpha) {
     return;
   }
   const float clamped = std::clamp(alpha, 0.0f, 1.0f);
-  m_OpacityStack.back() *= clamped;
-  nvgGlobalAlpha(m_Ctx, m_OpacityStack.back());
+  m_StateStack.back().opacity *= clamped;
+  nvgGlobalAlpha(m_Ctx, m_StateStack.back().opacity);
+}
+
+void NanoVGCanvas::push_layer(RectF bounds, float opacity, Radii clip_radius) {
+  if (m_Ctx == nullptr) {
+    return;
+  }
+  if (m_Hooks.on_push_layer != nullptr) {
+    m_Hooks.on_push_layer(m_Hooks.user_data, bounds, opacity, clip_radius);
+    return;
+  }
+  ICanvas2D::push_layer(bounds, opacity, clip_radius);
+}
+
+void NanoVGCanvas::pop_layer() {
+  if (m_Ctx == nullptr) {
+    return;
+  }
+  if (m_Hooks.on_pop_layer != nullptr) {
+    m_Hooks.on_pop_layer(m_Hooks.user_data);
+    return;
+  }
+  ICanvas2D::pop_layer();
+}
+
+void NanoVGCanvas::draw_backdrop_blur(const BackdropBlur &blur) {
+  if (m_Ctx == nullptr || blur.rect.empty()) {
+    return;
+  }
+  if (m_Hooks.on_backdrop_blur != nullptr) {
+    m_Hooks.on_backdrop_blur(m_Hooks.user_data, blur);
+    return;
+  }
+  ICanvas2D::draw_backdrop_blur(blur);
+}
+
+void NanoVGCanvas::set_post_process(const PostProcessParams &params) {
+  if (m_Hooks.on_post_process != nullptr) {
+    m_Hooks.on_post_process(m_Hooks.user_data, params);
+  }
 }
 
 void NanoVGCanvas::fill_rect(RectF rect, Radii radius, Color color) {
@@ -126,15 +295,112 @@ void NanoVGCanvas::fill_linear_gradient(RectF rect, Radii radius,
     return;
   }
 
-  const Color c0 = gradient.stops.front().color;
-  const Color c1 = gradient.stops.back().color;
-  NVGpaint paint =
-      nvgLinearGradient(m_Ctx, gradient.x0, gradient.y0, gradient.x1,
-                        gradient.y1, to_nvg_color(c0), to_nvg_color(c1));
-  nvgBeginPath(m_Ctx);
-  add_rounded_rect_path(rect, radius);
-  nvgFillPaint(m_Ctx, paint);
-  nvgFill(m_Ctx);
+  if (gradient.stops.size() == 2) {
+    const Color c0 = gradient.stops.front().color;
+    const Color c1 = gradient.stops.back().color;
+    NVGpaint paint =
+        nvgLinearGradient(m_Ctx, gradient.x0, gradient.y0, gradient.x1,
+                          gradient.y1, to_nvg_color(c0), to_nvg_color(c1));
+    nvgBeginPath(m_Ctx);
+    add_rounded_rect_path(rect, radius);
+    nvgFillPaint(m_Ctx, paint);
+    nvgFill(m_Ctx);
+    return;
+  }
+
+  // Multi-stop linear gradient: clip to `rect` and paint contiguous bands.
+  const float dx = gradient.x1 - gradient.x0;
+  const float dy = gradient.y1 - gradient.y0;
+  const float len = std::hypot(dx, dy);
+  if (len < 1e-4f) {
+    fill_rect(rect, radius, gradient.stops.back().color);
+    return;
+  }
+  const float ux = dx / len;
+  const float uy = dy / len;
+  const float px = -uy;
+  const float py = ux;
+  const float diag = std::hypot(rect.width, rect.height) + 4.0f;
+  const float cx = rect.x + rect.width * 0.5f;
+  const float cy = rect.y + rect.height * 0.5f;
+  const float proj_center = (cx - gradient.x0) * ux + (cy - gradient.y0) * uy;
+
+  // For axis-aligned rects we can scissor cleanly; for rounded rects clip via
+  // bounding scissor and draw full-width bands only when radius is zero, or
+  // paint the base shape with the middle stop and blend sub-bands cleanly.
+  const bool no_radius = (radius.top_left <= 0.01f && radius.top_right <= 0.01f &&
+                          radius.bottom_right <= 0.01f && radius.bottom_left <= 0.01f);
+  if (no_radius) {
+    nvgSave(m_Ctx);
+    nvgIntersectScissor(m_Ctx, rect.x, rect.y, rect.width, rect.height);
+    for (std::size_t i = 0; i + 1 < gradient.stops.size(); ++i) {
+      const float t0 = std::clamp(gradient.stops[i].offset, 0.0f, 1.0f);
+      const float t1 = std::clamp(gradient.stops[i + 1].offset, t0, 1.0f);
+      const float ax = gradient.x0 + dx * t0;
+      const float ay = gradient.y0 + dy * t0;
+      const float bx = gradient.x0 + dx * t1;
+      const float by = gradient.y0 + dy * t1;
+      const float s0 = (i == 0) ? std::min(t0 * len, proj_center - diag) : t0 * len;
+      const float s1 = (i + 2 == gradient.stops.size())
+                           ? std::max(t1 * len, proj_center + diag)
+                           : t1 * len;
+      const float mx0 = gradient.x0 + ux * s0;
+      const float my0 = gradient.y0 + uy * s0;
+      const float mx1 = gradient.x0 + ux * s1;
+      const float my1 = gradient.y0 + uy * s1;
+      NVGpaint paint = nvgLinearGradient(
+          m_Ctx, ax, ay, bx, by,
+          to_nvg_color(gradient.stops[i].color),
+          to_nvg_color(gradient.stops[i + 1].color));
+      nvgBeginPath(m_Ctx);
+      nvgMoveTo(m_Ctx, mx0 - px * diag, my0 - py * diag);
+      nvgLineTo(m_Ctx, mx1 - px * diag, my1 - py * diag);
+      nvgLineTo(m_Ctx, mx1 + px * diag, my1 + py * diag);
+      nvgLineTo(m_Ctx, mx0 + px * diag, my0 + py * diag);
+      nvgClosePath(m_Ctx);
+      nvgFillPaint(m_Ctx, paint);
+      nvgFill(m_Ctx);
+    }
+    nvgRestore(m_Ctx);
+    return;
+  }
+
+  // Rounded-rect multi-stop gradient (common for vertical gloss & Aqua gems):
+  // split along vertical axis when vertical, otherwise average middle color
+  // via two-half scissor passes so rounded corners stay crisp.
+  nvgSave(m_Ctx);
+  for (std::size_t i = 0; i + 1 < gradient.stops.size(); ++i) {
+    const float t0 = std::clamp(gradient.stops[i].offset, 0.0f, 1.0f);
+    const float t1 = std::clamp(gradient.stops[i + 1].offset, t0, 1.0f);
+    const float ax = gradient.x0 + dx * t0;
+    const float ay = gradient.y0 + dy * t0;
+    const float bx = gradient.x0 + dx * t1;
+    const float by = gradient.y0 + dy * t1;
+    nvgSave(m_Ctx);
+    if (std::abs(dx) <= std::abs(dy)) {
+      const float y_lo = (i == 0) ? rect.y : std::min(ay, by);
+      const float y_hi = (i + 2 == gradient.stops.size())
+                             ? (rect.y + rect.height)
+                             : std::max(ay, by);
+      nvgIntersectScissor(m_Ctx, rect.x, y_lo, rect.width, std::max(0.0f, y_hi - y_lo));
+    } else {
+      const float x_lo = (i == 0) ? rect.x : std::min(ax, bx);
+      const float x_hi = (i + 2 == gradient.stops.size())
+                             ? (rect.x + rect.width)
+                             : std::max(ax, bx);
+      nvgIntersectScissor(m_Ctx, x_lo, rect.y, std::max(0.0f, x_hi - x_lo), rect.height);
+    }
+    NVGpaint paint = nvgLinearGradient(
+        m_Ctx, ax, ay, bx, by,
+        to_nvg_color(gradient.stops[i].color),
+        to_nvg_color(gradient.stops[i + 1].color));
+    nvgBeginPath(m_Ctx);
+    add_rounded_rect_path(rect, radius);
+    nvgFillPaint(m_Ctx, paint);
+    nvgFill(m_Ctx);
+    nvgRestore(m_Ctx);
+  }
+  nvgRestore(m_Ctx);
 }
 
 void NanoVGCanvas::fill_radial_gradient(RectF rect, Radii radius,
@@ -261,11 +527,12 @@ void NanoVGCanvas::fill_inverted_corner(RectF corner_box, Corner corner,
 
 void NanoVGCanvas::draw_image_inverted_corner(ImageId image_id, RectF image_rect,
                                               RectF corner_box, Corner corner) {
-  const auto it = m_Images.find(image_id);
+  auto it = m_Images.find(image_id);
   if (m_Ctx == nullptr || corner_box.empty() || image_rect.empty() ||
       it == m_Images.end() || it->second.nvg_handle == 0) {
     return;
   }
+  it->second.last_used_frame = m_FrameIndex;
   inverted_corner_path(corner_box, corner);
   nvgFillPaint(m_Ctx, nvgImagePattern(m_Ctx, image_rect.x, image_rect.y, image_rect.width,
                                       image_rect.height, 0.0f, it->second.nvg_handle, 1.0f));
@@ -318,32 +585,52 @@ void NanoVGCanvas::draw_box_shadow(const BoxShadow &shadow) {
        shadow.radius.bottom_right + shadow.radius.bottom_left) *
       0.25f;
   const float feather = std::max(1.0f, shadow.blur);
-  const float sx = shadow.box.x + shadow.offset_x - shadow.spread;
-  const float sy = shadow.box.y + shadow.offset_y - shadow.spread;
-  const float sw = std::max(0.0f, shadow.box.width + shadow.spread * 2.0f);
-  const float sh = std::max(0.0f, shadow.box.height + shadow.spread * 2.0f);
+  const float delta = shadow.inset ? shadow.spread : -shadow.spread;
+  const float sx = shadow.box.x + shadow.offset_x + delta;
+  const float sy = shadow.box.y + shadow.offset_y + delta;
+  const float sw = std::max(0.0f, shadow.box.width - delta * 2.0f);
+  const float sh = std::max(0.0f, shadow.box.height - delta * 2.0f);
 
-  NVGcolor transparent = to_nvg_color(shadow.color);
+  NVGcolor col = to_nvg_color(shadow.color);
+  NVGcolor transparent = col;
   transparent.a = 0.0f;
 
+  const bool use_sdf = (m_Hooks.set_shadow_mode != nullptr);
+  const float spread_adj = shadow.inset ? -shadow.spread : shadow.spread;
+  const Radii sdf_radii{
+      std::max(0.0f, shadow.radius.top_left + spread_adj),
+      std::max(0.0f, shadow.radius.top_right + spread_adj),
+      std::max(0.0f, shadow.radius.bottom_right + spread_adj),
+      std::max(0.0f, shadow.radius.bottom_left + spread_adj),
+  };
+
+  const float outer_r = std::max(0.0f, avg_radius + shadow.spread);
+  const float inner_r = std::max(0.0f, avg_radius - shadow.spread);
   NVGpaint paint =
       shadow.inset
-          ? nvgBoxGradient(m_Ctx, sx, sy, sw, sh, avg_radius, feather,
-                           transparent, to_nvg_color(shadow.color))
-          : nvgBoxGradient(m_Ctx, sx, sy, sw, sh, avg_radius + shadow.spread,
-                           feather, to_nvg_color(shadow.color), transparent);
+          ? nvgBoxGradient(m_Ctx, sx, sy, sw, sh, inner_r, feather,
+                           use_sdf ? col : transparent,
+                           use_sdf ? transparent : col)
+          : nvgBoxGradient(m_Ctx, sx, sy, sw, sh, outer_r, feather, col,
+                           transparent);
 
+  const float pad = use_sdf ? std::max(feather * 1.6f, 2.0f) : feather;
   nvgBeginPath(m_Ctx);
   if (shadow.inset) {
     add_rounded_rect_path(shadow.box, shadow.radius);
   } else {
-    nvgRect(m_Ctx, sx - feather, sy - feather, sw + feather * 2.0f,
-            sh + feather * 2.0f);
+    nvgRect(m_Ctx, sx - pad, sy - pad, sw + pad * 2.0f, sh + pad * 2.0f);
     add_rounded_rect_path(shadow.box, shadow.radius);
     nvgPathWinding(m_Ctx, NVG_HOLE);
   }
   nvgFillPaint(m_Ctx, paint);
+  if (use_sdf) {
+    m_Hooks.set_shadow_mode(m_Hooks.user_data, shadow.inset ? 2 : 1, sdf_radii);
+  }
   nvgFill(m_Ctx);
+  if (use_sdf) {
+    m_Hooks.set_shadow_mode(m_Hooks.user_data, 0, {});
+  }
 }
 
 void NanoVGCanvas::draw_text(const TextDrawParams &params) {
@@ -395,6 +682,7 @@ void NanoVGCanvas::upload_image(ImageId image_id, const ImageBitmap &bitmap) {
 
   auto it = m_Images.find(image_id);
   if (it != m_Images.end()) {
+    it->second.last_used_frame = m_FrameIndex;
     if (it->second.generation == bitmap.generation &&
         it->second.width == bitmap.width &&
         it->second.height == bitmap.height) {
@@ -409,6 +697,7 @@ void NanoVGCanvas::upload_image(ImageId image_id, const ImageBitmap &bitmap) {
     if (it->second.nvg_handle != 0) {
       nvgDeleteImage(m_Ctx, it->second.nvg_handle);
     }
+    m_Images.erase(it);
   }
 
   const int handle = nvgCreateImageRGBA(
@@ -416,7 +705,8 @@ void NanoVGCanvas::upload_image(ImageId image_id, const ImageBitmap &bitmap) {
       bitmap.rgba.data());
   if (handle != 0) {
     m_Images[image_id] =
-        CachedImage{handle, bitmap.width, bitmap.height, bitmap.generation};
+        CachedImage{handle, bitmap.width, bitmap.height, bitmap.generation,
+                    m_FrameIndex};
   }
 }
 
@@ -439,6 +729,7 @@ void NanoVGCanvas::draw_image(ImageId image_id, RectF dst_rect,
   if (it == m_Images.end() || it->second.nvg_handle == 0) {
     return;
   }
+  it->second.last_used_frame = m_FrameIndex;
 
   NVGpaint paint =
       nvgImagePattern(m_Ctx, dst_rect.x, dst_rect.y, dst_rect.width,
@@ -451,11 +742,12 @@ void NanoVGCanvas::draw_image(ImageId image_id, RectF dst_rect,
 
 void NanoVGCanvas::draw_image_region(ImageId image_id, RectF image_rect, RectF dst,
                                      Radii radii) {
-  const auto it = m_Images.find(image_id);
+  auto it = m_Images.find(image_id);
   if (m_Ctx == nullptr || dst.empty() || image_rect.empty() || it == m_Images.end() ||
       it->second.nvg_handle == 0) {
     return;
   }
+  it->second.last_used_frame = m_FrameIndex;
   nvgBeginPath(m_Ctx);
   add_rounded_rect_path(dst, radii);
   nvgFillPaint(m_Ctx, nvgImagePattern(m_Ctx, image_rect.x, image_rect.y, image_rect.width,

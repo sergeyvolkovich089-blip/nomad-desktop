@@ -112,6 +112,35 @@ struct BoxShadow {
   bool inset = false;
 };
 
+struct BackdropBlur {
+  RectF rect;
+  Radii radius;
+  float blur_radius = 18.0f;
+  Color tint;
+  float saturation = 1.18f;
+  float rim_alpha = 0.14f;
+  /// Optional pre-blurred fallback image (e.g. Glass wallpaper pane) used when
+  /// the active canvas backend does not perform live GPU framebuffer blur.
+  ImageId fallback_image = 0;
+  RectF fallback_image_rect{};
+};
+
+struct PostProcessParams {
+  float warmth = 0.0f;           // 0.0 = neutral 6500K, 1.0 = warm ~3600K Night Light
+  float brightness = 1.0f;       // 0.15..1.0 perceptual linear dimming
+  float contrast = 1.0f;         // 1.0 = neutral
+  float saturation = 1.0f;       // 1.0 = neutral
+  float vignette = 0.0f;         // 0.0 = off
+  float dither = 0.5f / 255.0f;  // subtle triangular 8-bit debanding
+
+  [[nodiscard]] bool is_identity() const noexcept {
+    return warmth <= 1e-4f && brightness >= 0.9999f && brightness <= 1.0001f &&
+           contrast >= 0.9999f && contrast <= 1.0001f &&
+           saturation >= 0.9999f && saturation <= 1.0001f &&
+           vignette <= 1e-4f;
+  }
+};
+
 struct ImageBitmap {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -152,6 +181,42 @@ public:
   virtual void clip_rect(RectF rect, Radii radius = {}) = 0;
   virtual void concat_transform(Transform2D matrix) = 0;
   virtual void multiply_opacity(float alpha) = 0;
+
+  /// Begins an offscreen compositing layer (for true group opacity and/or
+  /// rounded masking). Default falls back to save() + clip_rect() + opacity.
+  virtual void push_layer(RectF bounds, float opacity = 1.0f,
+                          Radii clip_radius = {}) {
+    save();
+    if (!bounds.empty()) {
+      clip_rect(bounds, clip_radius);
+    }
+    if (opacity < 1.0f) {
+      multiply_opacity(opacity);
+    }
+  }
+  /// Finishes and composites the most recent offscreen layer onto its parent.
+  virtual void pop_layer() { restore(); }
+
+  /// Renders a live frosted-glass backdrop blur of everything already painted
+  /// behind `blur.rect`, tinted with `blur.tint` and masked to `blur.radius`.
+  /// Default falls back to `fallback_image` (if set) or solid `tint`.
+  virtual void draw_backdrop_blur(const BackdropBlur &blur) {
+    if (blur.rect.empty()) {
+      return;
+    }
+    if (blur.fallback_image != 0 && !blur.fallback_image_rect.empty()) {
+      draw_image_region(blur.fallback_image, blur.fallback_image_rect,
+                        blur.rect, blur.radius);
+    } else if (!blur.tint.is_transparent()) {
+      fill_rect(blur.rect, blur.radius, blur.tint);
+    }
+  }
+
+  /// Configures full-frame GPU post-processing (Night Light warmth, brightness,
+  /// contrast, saturation, vignette) applied on final swapchain presentation.
+  virtual void set_post_process(const PostProcessParams &params) {
+    (void)params;
+  }
 
   virtual void fill_rect(RectF rect, Radii radius, Color color) = 0;
   virtual void fill_linear_gradient(RectF rect, Radii radius,

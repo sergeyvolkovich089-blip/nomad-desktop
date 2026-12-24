@@ -2,6 +2,8 @@
 #include <giraffa/raster/raster_engine.hxx>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 
 namespace giraffa::raster {
@@ -301,16 +303,14 @@ bool references_only_own_surfaces(const protocol::ClientEnvelope &env,
     GIRAFFA_OWN_SURFACE(SetTitlebarWidgets)
     GIRAFFA_OWN_SURFACE(RequestAttention)
     GIRAFFA_OWN_SURFACE(SubmitStateSnapshot)
+    GIRAFFA_OWN_SURFACE(RegisterResource)
+    GIRAFFA_OWN_SURFACE(UnregisterResource)
 #undef GIRAFFA_OWN_SURFACE
-#define GIRAFFA_OWN_SURFACE_OR_NONE(Type)                                      \
-  case protocol::ClientMessage::Type: {                                        \
-    const auto *m = env.payload_as_##Type();                                   \
-    return m && own_or_none(m->surface_id());                                  \
+  case protocol::ClientMessage::SetInputExpectation: {
+    const auto *m = env.payload_as_SetInputExpectation();
+    return m && (m->expectation_id() == 0 ? own_or_none(m->surface_id())
+                                          : own(m->surface_id()));
   }
-    GIRAFFA_OWN_SURFACE_OR_NONE(RegisterResource)
-    GIRAFFA_OWN_SURFACE_OR_NONE(UnregisterResource)
-    GIRAFFA_OWN_SURFACE_OR_NONE(SetInputExpectation)
-#undef GIRAFFA_OWN_SURFACE_OR_NONE
   default:
     // Hello, Ping, RegisterObjectActions, UpdatePresentationState carry no
     // surface; Accept/CompleteTransfer are checked against the transfer itself.
@@ -505,11 +505,7 @@ bool RasterEngine::handle_client_packet_impl(
     if (req == nullptr) {
       return false;
     }
-    m_Bindings.erase(req->surface_id());
-    std::erase_if(m_OutstandingSnapshots, [&](const auto &o) {
-      return o.second == req->surface_id();
-    });
-    m_Scene.destroy_window(req->surface_id());
+    destroy_surface_host(req->surface_id());
     return true;
   }
 
@@ -608,6 +604,12 @@ bool RasterEngine::handle_client_packet_impl(
       return false;
     }
     if (req->expectation_id() == 0) {
+      if (client != 0 && m_Scene.active_expectation().active() &&
+          client_of_surface(m_Scene.active_expectation().surface_id) != client) {
+        push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+                   "Cannot clear another client's input expectation");
+        return false;
+      }
       m_Scene.clear_input_expectation();
       return true;
     }
@@ -684,6 +686,11 @@ bool RasterEngine::handle_client_packet_impl(
                  "AcceptTransfer from a client that is not the drop target");
       return false;
     }
+    if (it->second.accepted) {
+      push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidSurface,
+                 "Duplicate AcceptTransfer");
+      return false;
+    }
 
     if (!req->accepted()) {
       m_ActiveTransfers.erase(it);
@@ -696,6 +703,7 @@ bool RasterEngine::handle_client_packet_impl(
                            fin.Union());
       return true;
     }
+    it->second.accepted = true;
 
     std::vector<ipc::OsHandle> fwd_handles;
     std::int32_t fwd_idx = -1;
@@ -778,24 +786,34 @@ bool RasterEngine::handle_client_packet_impl(
       }
     } else if (desc->kind() == protocol::BufferKind::Shm) {
       const std::int32_t hidx = desc->handle_index();
-      if (hidx >= 0 &&
+      const std::uint64_t row_min = static_cast<std::uint64_t>(w) * 4ULL;
+      const std::uint64_t px_bytes =
+          static_cast<std::uint64_t>(stride) * static_cast<std::uint64_t>(h);
+      const bool dims_ok = w > 0 && h > 0 && w <= 16384 && h <= 16384 &&
+                           static_cast<std::uint64_t>(stride) >= row_min &&
+                           px_bytes <= 256ULL * 1024ULL * 1024ULL &&
+                           desc->offset() <=
+                               std::numeric_limits<std::uint64_t>::max() - px_bytes;
+      if (dims_ok && hidx >= 0 &&
           static_cast<std::size_t>(hidx) < packet.handles.size() &&
           m_ShmAllocator != nullptr) {
-        const std::size_t map_len =
-            static_cast<std::size_t>(desc->offset()) +
-            static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
-        auto mapped = m_ShmAllocator->map(
-            std::move(packet.handles[static_cast<std::size_t>(hidx)]), map_len,
-            /*writable=*/false);
-        if (mapped.valid() && mapped.size() >= map_len) {
-          raw_bytes.assign(mapped.data() + desc->offset(),
-                           mapped.data() + map_len);
-          ok = true;
+        const std::uint64_t map_len64 = desc->offset() + px_bytes;
+        if (map_len64 <= std::numeric_limits<std::size_t>::max()) {
+          const auto map_len = static_cast<std::size_t>(map_len64);
+          auto mapped = m_ShmAllocator->map(
+              std::move(packet.handles[static_cast<std::size_t>(hidx)]), map_len,
+              /*writable=*/false);
+          if (mapped.valid() && mapped.size() >= map_len) {
+            raw_bytes.assign(mapped.data() + desc->offset(),
+                             mapped.data() + map_len);
+            ok = true;
+          }
         }
       }
     }
 
-    if (!ok || w == 0 || h == 0 || stride < w * 4U) {
+    if (!ok || w == 0 || h == 0 ||
+        static_cast<std::uint64_t>(stride) < static_cast<std::uint64_t>(w) * 4ULL) {
       push_error(out_routed, seq, protocol::ProtocolErrorCode::InvalidBuffer,
                  "Failed to read attached pixel buffer");
       return false;
@@ -835,18 +853,33 @@ bool RasterEngine::handle_client_packet_impl(
                    "Invalid SHM handle in RegisterResource");
         return false;
       }
-      const std::size_t map_len =
-          static_cast<std::size_t>(req->shm_offset() + req->shm_size());
+      constexpr std::uint64_t kMaxResourceShmBytes = 64ULL * 1024ULL * 1024ULL;
+      if (req->shm_size() > kMaxResourceShmBytes ||
+          req->shm_offset() >
+              std::numeric_limits<std::uint64_t>::max() - req->shm_size()) {
+        push_error(out_routed, seq,
+                   protocol::ProtocolErrorCode::ResourceNotFound,
+                   "Invalid SHM range in RegisterResource");
+        return false;
+      }
+      const std::uint64_t map_len64 = req->shm_offset() + req->shm_size();
+      if (map_len64 > std::numeric_limits<std::size_t>::max()) {
+        push_error(out_routed, seq,
+                   protocol::ProtocolErrorCode::ResourceNotFound,
+                   "Resource SHM range too large");
+        return false;
+      }
+      const auto map_len = static_cast<std::size_t>(map_len64);
       auto mapped =
           m_ShmAllocator->map(std::move(packet.handles[hidx]), map_len, false);
-      if (!mapped.valid()) {
+      if (!mapped.valid() || mapped.size() < map_len) {
         push_error(out_routed, seq,
                    protocol::ProtocolErrorCode::ResourceNotFound,
                    "Failed to map resource SHM");
         return false;
       }
       data.assign(mapped.data() + req->shm_offset(),
-                  mapped.data() + req->shm_offset() + req->shm_size());
+                  mapped.data() + map_len);
     } else if (req->inline_data() != nullptr) {
       data.assign(req->inline_data()->begin(), req->inline_data()->end());
     }
@@ -966,26 +999,20 @@ bool RasterEngine::handle_client_packet_impl(
 
     // Commit Mode 1 native pixel frame (without forcing eager CPU swizzle)
     if (bind.has_pending_pixels && bind.pixel_content) {
-      const BufferId old_buf = bind.committed_buffer_id;
+      const BufferId committed_id = bind.pending_buffer_id;
       (void)bind.pixel_content->commit_pixels(
           bind.pending_px_w, bind.pending_px_h, bind.pending_px_stride,
           bind.pending_px_fmt, bind.pending_px_bytes);
-      bind.committed_buffer_id = bind.pending_buffer_id;
       bind.has_pending_pixels = false;
       bind.pending_buffer_id = 0;
+      bind.committed_buffer_id = 0;
       bind.pending_px_bytes.clear();
 
-      if (old_buf != 0) {
+      // Pixels were copied into PixelSurfaceContent, so the client buffer can
+      // be released once immediately.
+      if (committed_id != 0) {
         flatbuffers::FlatBufferBuilder b(64);
-        const auto rel = protocol::CreateBufferRelease(b, sid, old_buf);
-        push_server_envelope(out_routed, sid, b,
-                             protocol::ServerMessage::BufferRelease,
-                             rel.Union());
-      }
-      if (bind.committed_buffer_id != 0) {
-        flatbuffers::FlatBufferBuilder b(64);
-        const auto rel =
-            protocol::CreateBufferRelease(b, sid, bind.committed_buffer_id);
+        const auto rel = protocol::CreateBufferRelease(b, sid, committed_id);
         push_server_envelope(out_routed, sid, b,
                              protocol::ServerMessage::BufferRelease,
                              rel.Union());
@@ -1084,7 +1111,8 @@ bool RasterEngine::handle_client_packet_impl(
         auto region = m_ShmAllocator->map(
             std::move(packet.handles[hidx]),
             static_cast<std::size_t>(req->state_size()), false);
-        if (region.valid()) {
+        if (region.valid() &&
+            region.size() >= static_cast<std::size_t>(req->state_size())) {
           sub.state_bytes.assign(
               region.data(),
               region.data() + static_cast<std::size_t>(req->state_size()));
@@ -1290,6 +1318,81 @@ bool RasterEngine::notify_app_status(SurfaceId id,
   return true;
 }
 
+void RasterEngine::destroy_surface_host(SurfaceId id) {
+  m_Bindings.erase(id);
+  std::erase_if(m_OutstandingSnapshots, [&](const auto &o) {
+    return o.second == id;
+  });
+  for (auto it = m_ActiveTransfers.begin(); it != m_ActiveTransfers.end();) {
+    if (it->second.source_surface_id == id ||
+        it->second.target_surface_id == id) {
+      it = m_ActiveTransfers.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  m_Scene.destroy_window(id);
+}
+
+void RasterEngine::notify_surface_closed(SurfaceId id) {
+  auto *win = m_Scene.find_window(id);
+  if (win == nullptr || win->origin != ClientOrigin::Giraffa) {
+    return;
+  }
+  flatbuffers::FlatBufferBuilder b(64);
+  const auto cl = protocol::CreateSurfaceClosed(b, id);
+  push_server_envelope(m_PendingOut, id, b,
+                       protocol::ServerMessage::SurfaceClosed, cl.Union());
+}
+
+void RasterEngine::sync_native_configures(std::vector<RoutedPacket> &out_routed) {
+  for (auto &[sid, bind] : m_Bindings) {
+    const auto *w = m_Scene.find_window(sid);
+    if (w == nullptr || w->origin != ClientOrigin::Giraffa ||
+        w->role == protocol::SurfaceRole::Desktop) {
+      continue;
+    }
+    const RectF cr = w->content_rect_local();
+    const auto cw = static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width)));
+    const auto ch = static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height)));
+    if (!bind.has_last_cfg) {
+      // Establish baseline from initial creation; only emit on subsequent WM changes.
+      bind.has_last_cfg = true;
+      bind.last_cfg_w = cw;
+      bind.last_cfg_h = ch;
+      bind.last_cfg_focused = w->focused;
+      bind.last_cfg_maximized = w->maximized;
+      continue;
+    }
+    if (bind.last_cfg_w == cw && bind.last_cfg_h == ch &&
+        bind.last_cfg_focused == w->focused &&
+        bind.last_cfg_maximized == w->maximized) {
+      continue;
+    }
+    bind.last_cfg_w = cw;
+    bind.last_cfg_h = ch;
+    bind.last_cfg_focused = w->focused;
+    bind.last_cfg_maximized = w->maximized;
+
+    flatbuffers::FlatBufferBuilder b(128);
+    const protocol::Size sz(cw, ch);
+    std::uint32_t states = 0;
+    if (w->focused) {
+      states |= static_cast<std::uint32_t>(
+          protocol::SurfaceStateFlag::Activated);
+    }
+    if (w->maximized) {
+      states |= static_cast<std::uint32_t>(
+          protocol::SurfaceStateFlag::Maximized);
+    }
+    const auto cfg = protocol::CreateConfigureSurface(
+        b, sid, m_NextServerSeq, &sz, w->scale_factor, states);
+    push_server_envelope(out_routed, sid, b,
+                         protocol::ServerMessage::ConfigureSurface,
+                         cfg.Union());
+  }
+}
+
 std::vector<ShellItemUpdate> RasterEngine::take_shell_item_updates() {
   std::vector<ShellItemUpdate> out;
   out.swap(m_ShellItemUpdates);
@@ -1402,6 +1505,13 @@ void RasterEngine::serialize_scene_events(
                                  protocol::ServerMessage::PresentationDropped,
                                  msg.Union());
           } else if constexpr (std::is_same_v<T, SceneWindowConfigured>) {
+            if (auto it = m_Bindings.find(e.surface_id); it != m_Bindings.end()) {
+              it->second.has_last_cfg = true;
+              it->second.last_cfg_w = e.content_width;
+              it->second.last_cfg_h = e.content_height;
+              it->second.last_cfg_focused = e.focused;
+              it->second.last_cfg_maximized = e.maximized;
+            }
             flatbuffers::FlatBufferBuilder b(128);
             const protocol::Size sz(e.content_width, e.content_height);
             std::uint32_t states = 0;

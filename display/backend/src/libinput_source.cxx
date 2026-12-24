@@ -131,6 +131,12 @@ void LibinputSource::close() noexcept {
     m_Impl->udev_ctx = nullptr;
   }
 #endif
+  if (m_Impl->keymap) {
+    m_Impl->keymap->release_all_keys();
+    m_Impl->modifiers = m_Impl->keymap->modifiers();
+  } else {
+    m_Impl->modifiers = 0;
+  }
 }
 
 bool LibinputSource::is_open() const noexcept {

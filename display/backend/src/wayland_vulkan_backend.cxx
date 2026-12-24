@@ -1,11 +1,9 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
 
-#include <nanovg_vk.h>
-
 #include <giraffa/backend/evdev_keymap.hxx>
+#include <giraffa/backend/vulkan_compositor.hxx>
 #include <giraffa/backend/wayland_vulkan_backend.hxx>
-#include <giraffa/raster/nanovg_canvas.hxx>
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -15,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <poll.h>
@@ -47,19 +46,6 @@ const char *cursor_name_for_shape(input::CursorShape shape) noexcept {
   case input::CursorShape::Default:
   default:                             return "left_ptr";
   }
-}
-
-std::uint32_t find_memory_type(VkPhysicalDevice gpu, std::uint32_t type_filter,
-                               VkMemoryPropertyFlags properties) {
-  VkPhysicalDeviceMemoryProperties mem_props{};
-  vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
-  for (std::uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-    if ((type_filter & (1U << i)) != 0 &&
-        (mem_props.memoryTypes[i].propertyFlags & properties) == properties) {
-      return i;
-    }
-  }
-  return UINT32_MAX;
 }
 
 VkFormat find_depth_stencil_format(VkPhysicalDevice gpu) {
@@ -136,11 +122,6 @@ struct WaylandVulkanBackend::Impl {
   std::vector<VkImageView> swapchain_views;
   std::vector<VkFramebuffer> framebuffers;
 
-  VkImage depth_image = VK_NULL_HANDLE;
-  VkDeviceMemory depth_memory = VK_NULL_HANDLE;
-  VkImageView depth_view = VK_NULL_HANDLE;
-
-  VkRenderPass render_pass = VK_NULL_HANDLE;
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   std::vector<VkCommandBuffer> cmd_buffers;
   /// Separate buffer for NanoVG texture uploads, which can happen mid-frame
@@ -148,13 +129,12 @@ struct WaylandVulkanBackend::Impl {
   VkCommandBuffer upload_cmd = VK_NULL_HANDLE;
 
   VkSemaphore image_available_sem = VK_NULL_HANDLE;
-  VkSemaphore render_finished_sem = VK_NULL_HANDLE;
+  std::vector<VkSemaphore> render_finished_sems;
   VkFence in_flight_fence = VK_NULL_HANDLE;
   std::uint32_t current_frame = 0;
 
-  // NanoVG Vulkan context & canvas
-  NVGcontext *nvg = nullptr;
-  std::unique_ptr<raster::NanoVGCanvas> canvas;
+  // Multi-pass Vulkan 2D compositor (offscreen layers, Kawase blur, post-process)
+  VulkanCompositor vk_compositor;
 
   struct SavedFont {
     raster::FontId id;
@@ -282,6 +262,10 @@ struct WaylandVulkanBackend::Impl {
       xkb_keymap_unref(self->xkb_km);
       self->xkb_km = nullptr;
     }
+    if (self->xkb_ctx == nullptr) {
+      ::munmap(map, size);
+      return;
+    }
     self->xkb_km = xkb_keymap_new_from_string(
         self->xkb_ctx, static_cast<const char *>(map),
         XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
@@ -328,12 +312,18 @@ struct WaylandVulkanBackend::Impl {
       const xkb_keycode_t xkb_code = key + 8;
       sym = static_cast<std::uint32_t>(
           xkb_state_key_get_one_sym(self->xkb_st, xkb_code));
-      if (act == input::KeyAction::Pressed) {
+      group = xkb_state_serialize_layout(self->xkb_st, XKB_STATE_LAYOUT_EFFECTIVE);
+      if (act == input::KeyAction::Pressed &&
+          (self->modifiers &
+           (input::ModControl | input::ModAlt | input::ModSuper)) == 0) {
         char buf[32]{};
         const int n =
             xkb_state_key_get_utf8(self->xkb_st, xkb_code, buf, sizeof(buf));
-        if (n > 0 && static_cast<unsigned char>(buf[0]) >= 0x20U) {
-          utf8.assign(buf, static_cast<std::size_t>(n));
+        if (n > 0 && static_cast<unsigned char>(buf[0]) >= 0x20U &&
+            buf[0] != 0x7F) {
+          const std::size_t len =
+              std::min(static_cast<std::size_t>(n), sizeof(buf) - 1);
+          utf8.assign(buf, len);
         }
       }
     } else {
@@ -402,11 +392,19 @@ struct WaylandVulkanBackend::Impl {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0 && self->pointer == nullptr) {
       self->pointer = wl_seat_get_pointer(st);
       wl_pointer_add_listener(self->pointer, &kPointerListener, self);
+    } else if ((caps & WL_SEAT_CAPABILITY_POINTER) == 0 &&
+               self->pointer != nullptr) {
+      wl_pointer_destroy(self->pointer);
+      self->pointer = nullptr;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 &&
         self->keyboard == nullptr) {
       self->keyboard = wl_seat_get_keyboard(st);
       wl_keyboard_add_listener(self->keyboard, &kKeyboardListener, self);
+    } else if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) == 0 &&
+               self->keyboard != nullptr) {
+      wl_keyboard_destroy(self->keyboard);
+      self->keyboard = nullptr;
     }
   }
 
@@ -419,18 +417,22 @@ struct WaylandVulkanBackend::Impl {
     static const wl_seat_listener kSeatListener = {&on_seat_capabilities,
                                                    &on_seat_name};
 
-    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+    if (std::strcmp(iface, wl_compositor_interface.name) == 0 &&
+        self->compositor == nullptr) {
       self->compositor = static_cast<wl_compositor *>(
           wl_registry_bind(reg, id, &wl_compositor_interface,
                            std::min<std::uint32_t>(version, 4)));
-    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+    } else if (std::strcmp(iface, wl_shm_interface.name) == 0 &&
+               self->shm == nullptr) {
       self->shm = static_cast<wl_shm *>(
           wl_registry_bind(reg, id, &wl_shm_interface, 1));
-    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0 &&
+               self->xdg_wm == nullptr) {
       self->xdg_wm = static_cast<xdg_wm_base *>(
           wl_registry_bind(reg, id, &xdg_wm_base_interface, 1));
       xdg_wm_base_add_listener(self->xdg_wm, &kXdgWmListener, self);
-    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+    } else if (std::strcmp(iface, wl_seat_interface.name) == 0 &&
+               self->seat == nullptr) {
       self->seat = static_cast<wl_seat *>(
           wl_registry_bind(reg, id, &wl_seat_interface,
                            std::min<std::uint32_t>(version, 5)));
@@ -566,8 +568,6 @@ struct WaylandVulkanBackend::Impl {
     fence_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateSemaphore(vk_device, &sem_ci, nullptr, &image_available_sem) !=
             VK_SUCCESS ||
-        vkCreateSemaphore(vk_device, &sem_ci, nullptr, &render_finished_sem) !=
-            VK_SUCCESS ||
         vkCreateFence(vk_device, &fence_ci, nullptr, &in_flight_fence) !=
             VK_SUCCESS) {
       return false;
@@ -583,11 +583,17 @@ struct WaylandVulkanBackend::Impl {
     }
     vkDeviceWaitIdle(vk_device);
 
-    canvas.reset();
-    if (nvg != nullptr) {
-      nvgDeleteVk(nvg);
-      nvg = nullptr;
+    for (VkFramebuffer fb : framebuffers) {
+      vkDestroyFramebuffer(vk_device, fb, nullptr);
     }
+    framebuffers.clear();
+    vk_compositor.shutdown();
+    for (VkSemaphore sem : render_finished_sems) {
+      if (sem != VK_NULL_HANDLE) {
+        vkDestroySemaphore(vk_device, sem, nullptr);
+      }
+    }
+    render_finished_sems.clear();
     if (!cmd_buffers.empty()) {
       vkFreeCommandBuffers(vk_device, cmd_pool,
                            static_cast<std::uint32_t>(cmd_buffers.size()),
@@ -598,31 +604,11 @@ struct WaylandVulkanBackend::Impl {
       vkFreeCommandBuffers(vk_device, cmd_pool, 1, &upload_cmd);
       upload_cmd = VK_NULL_HANDLE;
     }
-    for (VkFramebuffer fb : framebuffers) {
-      vkDestroyFramebuffer(vk_device, fb, nullptr);
-    }
-    framebuffers.clear();
-    if (depth_view != VK_NULL_HANDLE) {
-      vkDestroyImageView(vk_device, depth_view, nullptr);
-      depth_view = VK_NULL_HANDLE;
-    }
-    if (depth_image != VK_NULL_HANDLE) {
-      vkDestroyImage(vk_device, depth_image, nullptr);
-      depth_image = VK_NULL_HANDLE;
-    }
-    if (depth_memory != VK_NULL_HANDLE) {
-      vkFreeMemory(vk_device, depth_memory, nullptr);
-      depth_memory = VK_NULL_HANDLE;
-    }
     for (VkImageView iv : swapchain_views) {
       vkDestroyImageView(vk_device, iv, nullptr);
     }
     swapchain_views.clear();
     swapchain_images.clear();
-    if (render_pass != VK_NULL_HANDLE) {
-      vkDestroyRenderPass(vk_device, render_pass, nullptr);
-      render_pass = VK_NULL_HANDLE;
-    }
     if (swapchain != VK_NULL_HANDLE) {
       vkDestroySwapchainKHR(vk_device, swapchain, nullptr);
       swapchain = VK_NULL_HANDLE;
@@ -661,12 +647,27 @@ struct WaylandVulkanBackend::Impl {
       swapchain_extent.height = std::clamp(height, caps.minImageExtent.height,
                                            caps.maxImageExtent.height);
     }
-    width = std::max<std::uint32_t>(1, swapchain_extent.width);
-    height = std::max<std::uint32_t>(1, swapchain_extent.height);
+    swapchain_extent.width = std::max<std::uint32_t>(1, swapchain_extent.width);
+    swapchain_extent.height = std::max<std::uint32_t>(1, swapchain_extent.height);
+    width = swapchain_extent.width;
+    height = swapchain_extent.height;
 
     std::uint32_t img_count = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) {
       img_count = caps.maxImageCount;
+    }
+
+    VkCompositeAlphaFlagBitsKHR composite_alpha =
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    for (VkCompositeAlphaFlagBitsKHR cand :
+         {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+          VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+          VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+          VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR}) {
+      if ((caps.supportedCompositeAlpha & cand) != 0) {
+        composite_alpha = cand;
+        break;
+      }
     }
 
     VkSwapchainCreateInfoKHR sc_ci{};
@@ -680,7 +681,7 @@ struct WaylandVulkanBackend::Impl {
     sc_ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sc_ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sc_ci.preTransform = caps.currentTransform;
-    sc_ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sc_ci.compositeAlpha = composite_alpha;
     sc_ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     sc_ci.clipped = VK_TRUE;
 
@@ -711,121 +712,6 @@ struct WaylandVulkanBackend::Impl {
       }
     }
 
-    // Depth + Stencil attachment required by nanovg_vulkan for stencil fills/strokes
-    VkImageCreateInfo di{};
-    di.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    di.imageType = VK_IMAGE_TYPE_2D;
-    di.format = depth_format;
-    di.extent = {swapchain_extent.width, swapchain_extent.height, 1};
-    di.mipLevels = 1;
-    di.arrayLayers = 1;
-    di.samples = VK_SAMPLE_COUNT_1_BIT;
-    di.tiling = VK_IMAGE_TILING_OPTIMAL;
-    di.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (vkCreateImage(vk_device, &di, nullptr, &depth_image) != VK_SUCCESS) {
-      return false;
-    }
-    VkMemoryRequirements mem_req{};
-    vkGetImageMemoryRequirements(vk_device, depth_image, &mem_req);
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = mem_req.size;
-    mai.memoryTypeIndex = find_memory_type(vk_gpu, mem_req.memoryTypeBits,
-                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX ||
-        vkAllocateMemory(vk_device, &mai, nullptr, &depth_memory) !=
-            VK_SUCCESS ||
-        vkBindImageMemory(vk_device, depth_image, depth_memory, 0) !=
-            VK_SUCCESS) {
-      return false;
-    }
-
-    VkImageViewCreateInfo div{};
-    div.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    div.image = depth_image;
-    div.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    div.format = depth_format;
-    div.subresourceRange.aspectMask =
-        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    div.subresourceRange.levelCount = 1;
-    div.subresourceRange.layerCount = 1;
-    if (vkCreateImageView(vk_device, &div, nullptr, &depth_view) !=
-        VK_SUCCESS) {
-      return false;
-    }
-
-    // Render pass (color + depth/stencil)
-    std::array<VkAttachmentDescription, 2> attachments{};
-    attachments[0].format = swapchain_format;
-    attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-
-    attachments[1].format = depth_format;
-    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachments[1].finalLayout =
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-    VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference depth_ref{
-        1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &color_ref;
-    subpass.pDepthStencilAttachment = &depth_ref;
-
-    VkSubpassDependency dep{};
-    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dep.dstSubpass = 0;
-    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dep.srcAccessMask = 0;
-    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-    VkRenderPassCreateInfo rpci{};
-    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rpci.attachmentCount = static_cast<std::uint32_t>(attachments.size());
-    rpci.pAttachments = attachments.data();
-    rpci.subpassCount = 1;
-    rpci.pSubpasses = &subpass;
-    rpci.dependencyCount = 1;
-    rpci.pDependencies = &dep;
-    if (vkCreateRenderPass(vk_device, &rpci, nullptr, &render_pass) !=
-        VK_SUCCESS) {
-      return false;
-    }
-
-    framebuffers.resize(actual_count);
-    for (std::uint32_t i = 0; i < actual_count; ++i) {
-      std::array<VkImageView, 2> views = {swapchain_views[i], depth_view};
-      VkFramebufferCreateInfo fbci{};
-      fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-      fbci.renderPass = render_pass;
-      fbci.attachmentCount = static_cast<std::uint32_t>(views.size());
-      fbci.pAttachments = views.data();
-      fbci.width = swapchain_extent.width;
-      fbci.height = swapchain_extent.height;
-      fbci.layers = 1;
-      if (vkCreateFramebuffer(vk_device, &fbci, nullptr, &framebuffers[i]) !=
-          VK_SUCCESS) {
-        return false;
-      }
-    }
-
     cmd_buffers.resize(actual_count);
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -846,25 +732,54 @@ struct WaylandVulkanBackend::Impl {
       return false;
     }
 
-    current_frame = 0;
-    VKNVGCreateInfo nvg_ci{};
-    nvg_ci.gpu = vk_gpu;
-    nvg_ci.device = vk_device;
-    nvg_ci.renderpass = render_pass;
-    nvg_ci.cmdBuffer = cmd_buffers.data();
-    nvg_ci.swapchainImageCount = actual_count;
-    nvg_ci.currentFrame = &current_frame;
-    nvg_ci.uploadCmdBuffer = upload_cmd;
+    render_finished_sems.resize(actual_count, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo sem_ci{};
+    sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (std::uint32_t i = 0; i < actual_count; ++i) {
+      if (vkCreateSemaphore(vk_device, &sem_ci, nullptr,
+                            &render_finished_sems[i]) != VK_SUCCESS) {
+        return false;
+      }
+    }
 
-    nvg = nvgCreateVk(nvg_ci, NVG_ANTIALIAS | NVG_STENCIL_STROKES, vk_queue);
-    if (nvg == nullptr) {
+    current_frame = 0;
+    VulkanCompositorCreateInfo comp_ci{};
+    comp_ci.gpu = vk_gpu;
+    comp_ci.device = vk_device;
+    comp_ci.queue = vk_queue;
+    comp_ci.cmd_buffers = cmd_buffers.data();
+    comp_ci.upload_cmd = upload_cmd;
+    comp_ci.frame_count = actual_count;
+    comp_ci.current_frame = &current_frame;
+    comp_ci.width = swapchain_extent.width;
+    comp_ci.height = swapchain_extent.height;
+    comp_ci.output_format = swapchain_format;
+    comp_ci.output_final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    comp_ci.depth_format = depth_format;
+    if (!vk_compositor.initialize(comp_ci)) {
       return false;
     }
-    canvas = std::make_unique<raster::NanoVGCanvas>(nvg);
 
-    // Re-register any previously loaded fonts into the fresh NanoVG context
+    // Color-only swapchain framebuffers for the final post-process output pass
+    framebuffers.resize(actual_count);
+    for (std::uint32_t i = 0; i < actual_count; ++i) {
+      VkFramebufferCreateInfo fbci{};
+      fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+      fbci.renderPass = vk_compositor.output_render_pass();
+      fbci.attachmentCount = 1;
+      fbci.pAttachments = &swapchain_views[i];
+      fbci.width = swapchain_extent.width;
+      fbci.height = swapchain_extent.height;
+      fbci.layers = 1;
+      if (vkCreateFramebuffer(vk_device, &fbci, nullptr, &framebuffers[i]) !=
+          VK_SUCCESS) {
+        return false;
+      }
+    }
+
+    // Re-register any previously loaded fonts into the fresh compositor canvas
     for (const auto &f : registered_fonts) {
-      canvas->register_font(f.id, f.name, f.bytes);
+      vk_compositor.register_font(f.id, f.name, f.bytes);
     }
     return true;
   }
@@ -929,6 +844,10 @@ bool WaylandVulkanBackend::initialize(std::uint32_t width, std::uint32_t height,
       return false;
     }
   }
+  if (m_Impl->closed) {
+    shutdown();
+    return false;
+  }
 
   if (!m_Impl->init_vulkan()) {
     shutdown();
@@ -952,11 +871,6 @@ void WaylandVulkanBackend::shutdown() {
       vkDestroySemaphore(m_Impl->vk_device, m_Impl->image_available_sem,
                          nullptr);
       m_Impl->image_available_sem = VK_NULL_HANDLE;
-    }
-    if (m_Impl->render_finished_sem != VK_NULL_HANDLE) {
-      vkDestroySemaphore(m_Impl->vk_device, m_Impl->render_finished_sem,
-                         nullptr);
-      m_Impl->render_finished_sem = VK_NULL_HANDLE;
     }
     if (m_Impl->cmd_pool != VK_NULL_HANDLE) {
       vkDestroyCommandPool(m_Impl->vk_device, m_Impl->cmd_pool, nullptr);
@@ -1039,6 +953,13 @@ void WaylandVulkanBackend::shutdown() {
     wl_display_disconnect(m_Impl->display);
     m_Impl->display = nullptr;
   }
+  m_Impl->configured = false;
+  m_Impl->resize_pending = false;
+  m_Impl->closed = false;
+  m_Impl->last_enter_serial = 0;
+  m_Impl->modifiers = 0;
+  m_Impl->staged_events.clear();
+  m_Impl->registered_fonts.clear();
 }
 
 void WaylandVulkanBackend::poll_events(input::InputQueue &out_queue) {
@@ -1046,16 +967,32 @@ void WaylandVulkanBackend::poll_events(input::InputQueue &out_queue) {
     return;
   }
 
-  wl_display_dispatch_pending(m_Impl->display);
-  wl_display_flush(m_Impl->display);
+  while (wl_display_prepare_read(m_Impl->display) != 0) {
+    if (wl_display_dispatch_pending(m_Impl->display) < 0) {
+      m_Impl->closed = true;
+      return;
+    }
+  }
+  if (wl_display_flush(m_Impl->display) < 0 && errno != EAGAIN) {
+    wl_display_cancel_read(m_Impl->display);
+    m_Impl->closed = true;
+    return;
+  }
 
   struct pollfd pfd {};
   pfd.fd = wl_display_get_fd(m_Impl->display);
   pfd.events = POLLIN;
   if (::poll(&pfd, 1, 0) > 0) {
-    if (wl_display_dispatch(m_Impl->display) < 0) {
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      wl_display_cancel_read(m_Impl->display);
+      m_Impl->closed = true;
+    } else if (wl_display_read_events(m_Impl->display) < 0) {
+      m_Impl->closed = true;
+    } else if (wl_display_dispatch_pending(m_Impl->display) < 0) {
       m_Impl->closed = true;
     }
+  } else {
+    wl_display_cancel_read(m_Impl->display);
   }
 
   for (auto &ev : m_Impl->staged_events) {
@@ -1072,8 +1009,8 @@ bool WaylandVulkanBackend::register_font(
   sf.name = std::string(name);
   sf.bytes.assign(font_bytes.begin(), font_bytes.end());
   m_Impl->registered_fonts.push_back(std::move(sf));
-  if (m_Impl->canvas) {
-    return m_Impl->canvas->register_font(font_id, name, font_bytes);
+  if (m_Impl->vk_compositor.initialized()) {
+    return m_Impl->vk_compositor.register_font(font_id, name, font_bytes);
   }
   return true;
 }
@@ -1091,8 +1028,8 @@ void WaylandVulkanBackend::set_cursor(input::CursorShape shape) {
 
 bool WaylandVulkanBackend::present_display_list(
     const raster::DisplayList &display_list) {
-  if (m_Impl->vk_device == VK_NULL_HANDLE || m_Impl->nvg == nullptr ||
-      !m_Impl->canvas) {
+  if (m_Impl->vk_device == VK_NULL_HANDLE ||
+      !m_Impl->vk_compositor.initialized()) {
     return false;
   }
 
@@ -1121,59 +1058,14 @@ bool WaylandVulkanBackend::present_display_list(
 
   m_Impl->current_frame = img_idx;
 
-  // CRITICAL for nanovg_vulkan: upload/create textures OUTSIDE vkBeginCommandBuffer!
-  display_list.upload_images(*m_Impl->canvas);
+  if (!m_Impl->vk_compositor.record_frame(display_list,
+                                          m_Impl->framebuffers[img_idx])) {
+    return false;
+  }
 
-  vkResetFences(m_Impl->vk_device, 1, &m_Impl->in_flight_fence);
   VkCommandBuffer cmd = m_Impl->cmd_buffers[img_idx];
-  vkResetCommandBuffer(cmd, 0);
 
-  VkCommandBufferBeginInfo cbi{};
-  cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (vkBeginCommandBuffer(cmd, &cbi) != VK_SUCCESS) {
-    return false;
-  }
-
-  std::array<VkClearValue, 2> clears{};
-  clears[0].color = {{0.043f, 0.067f, 0.125f, 1.0f}}; // Deep Giraffa slate
-  clears[1].depthStencil = {1.0f, 0};
-
-  VkRenderPassBeginInfo rpbi{};
-  rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-  rpbi.renderPass = m_Impl->render_pass;
-  rpbi.framebuffer = m_Impl->framebuffers[img_idx];
-  rpbi.renderArea.extent = m_Impl->swapchain_extent;
-  rpbi.clearValueCount = static_cast<std::uint32_t>(clears.size());
-  rpbi.pClearValues = clears.data();
-
-  vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-  // nanovg_vulkan enables VK_DYNAMIC_STATE_VIEWPORT and VK_DYNAMIC_STATE_SCISSOR
-  VkViewport viewport{};
-  viewport.x = 0.0f;
-  viewport.y = 0.0f;
-  viewport.width = static_cast<float>(m_Impl->swapchain_extent.width);
-  viewport.height = static_cast<float>(m_Impl->swapchain_extent.height);
-  viewport.minDepth = 0.0f;
-  viewport.maxDepth = 1.0f;
-  vkCmdSetViewport(cmd, 0, 1, &viewport);
-
-  VkRect2D scissor{};
-  scissor.offset = {0, 0};
-  scissor.extent = m_Impl->swapchain_extent;
-  vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-  nvgBeginFrame(m_Impl->nvg, static_cast<float>(m_Impl->width),
-                static_cast<float>(m_Impl->height), 1.0f);
-  display_list.replay_commands(*m_Impl->canvas);
-  nvgEndFrame(m_Impl->nvg);
-
-  vkCmdEndRenderPass(cmd);
-  if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-    return false;
-  }
-
+  VkSemaphore render_finished_sem = m_Impl->render_finished_sems[img_idx];
   VkPipelineStageFlags wait_stage =
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkSubmitInfo si{};
@@ -1184,17 +1076,25 @@ bool WaylandVulkanBackend::present_display_list(
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd;
   si.signalSemaphoreCount = 1;
-  si.pSignalSemaphores = &m_Impl->render_finished_sem;
+  si.pSignalSemaphores = &render_finished_sem;
 
+  vkResetFences(m_Impl->vk_device, 1, &m_Impl->in_flight_fence);
   if (vkQueueSubmit(m_Impl->vk_queue, 1, &si, m_Impl->in_flight_fence) !=
       VK_SUCCESS) {
+    // Re-create fence in signaled state so the next frame does not deadlock.
+    vkDestroyFence(m_Impl->vk_device, m_Impl->in_flight_fence, nullptr);
+    VkFenceCreateInfo fence_ci{};
+    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    (void)vkCreateFence(m_Impl->vk_device, &fence_ci, nullptr,
+                        &m_Impl->in_flight_fence);
     return false;
   }
 
   VkPresentInfoKHR pi{};
   pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   pi.waitSemaphoreCount = 1;
-  pi.pWaitSemaphores = &m_Impl->render_finished_sem;
+  pi.pWaitSemaphores = &render_finished_sem;
   pi.swapchainCount = 1;
   pi.pSwapchains = &m_Impl->swapchain;
   pi.pImageIndices = &img_idx;

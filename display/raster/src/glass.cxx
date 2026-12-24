@@ -183,7 +183,7 @@ void Glass::prepare(const ShellStyle &st, float w, float h, const ImageBitmap *w
                     ImageId key, RectF rect) {
   m_On = st.glass && w >= 1.0f && h >= 1.0f;
   if (!m_On) return;
-  if (wallpaper == nullptr || rect.empty()) {
+  if (wallpaper == nullptr || !wallpaper->valid() || rect.empty()) {
     wallpaper = nullptr;
     key = 0;
     rect = {};
@@ -242,7 +242,21 @@ void Glass::upload(ICanvas2D &canvas) const {
 void Glass::pane(ICanvas2D &canvas, RectF r, Radii radii, GlassTint t,
                  std::optional<RectF> screen) const {
   if (!m_On || r.empty()) return;
-  canvas.draw_image_region(pane_id(t), screen.value_or(RectF{0, 0, m_W, m_H}), r, radii);
+  const RectF scr = screen.value_or(RectF{0, 0, m_W, m_H});
+  if (t == GlassTint::Pop) {
+    BackdropBlur blur;
+    blur.rect = r;
+    blur.radius = radii;
+    blur.blur_radius = 22.0f;
+    blur.tint = m_Tints[static_cast<std::size_t>(t)];
+    blur.saturation = 1.22f;
+    blur.rim_alpha = 0.16f;
+    blur.fallback_image = pane_id(t);
+    blur.fallback_image_rect = scr;
+    canvas.draw_backdrop_blur(blur);
+    return;
+  }
+  canvas.draw_image_region(pane_id(t), scr, r, radii);
 }
 
 void Glass::inverted_corner(ICanvas2D &canvas, RectF box, Corner corner, GlassTint t) const {

@@ -326,6 +326,7 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
   const std::string v = value_of(*ps, f);
 
   if (verb == "toggle" && f.kind == SettingFieldKind::Bool) {
+    st.editing.reset();
     return change(model, st, f, v == "true" ? "false" : "true");
   }
   if (verb == "dd" && f.kind == SettingFieldKind::Choice) {
@@ -334,12 +335,14 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
     return {CommandKind::Redraw, st.page};
   }
   if (verb.starts_with("opt-") && f.kind == SettingFieldKind::Choice) {
+    st.editing.reset();
     const auto k = parse_index(verb.substr(4));
     if (!k || *k >= f.choices.size()) return {};
     if (f.choices[*k] == v) return {};
     return change(model, st, f, f.choices[*k]);
   }
   if ((verb == "inc" || verb == "dec") && f.kind == SettingFieldKind::Int) {
+    st.editing.reset();
     const auto cur = to_int(v, f.min_val);
     const auto next = std::clamp(cur + (verb == "inc" ? f.step : -f.step), f.min_val, f.max_val);
     if (next == cur) return {};
@@ -409,7 +412,8 @@ Command handle_key(SettingsModel &model, ViewState &st, Key key) {
 Command handle_text(SettingsModel &, ViewState &st, std::string_view utf8) {
   if (!st.editing || utf8.empty()) return {};
   for (const char c : utf8) {
-    if (static_cast<unsigned char>(c) < 0x20) return {}; // control characters
+    const auto uc = static_cast<unsigned char>(c);
+    if (uc < 0x20U || uc == 0x7FU) return {}; // control characters & DEL
   }
   if (st.edit_buffer.size() + utf8.size() > 2048) return {};
   st.edit_buffer += utf8;

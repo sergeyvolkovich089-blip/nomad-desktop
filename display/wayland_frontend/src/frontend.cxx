@@ -19,6 +19,8 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -47,21 +49,7 @@ std::uint32_t evdev_button(std::uint32_t button) {
   case input::MouseButton::Back: return BTN_SIDE;
   case input::MouseButton::Forward: return BTN_EXTRA;
   }
-  return BTN_LEFT;
-}
-
-std::uint32_t modifier_bit_of(input::KeyCode kc) {
-  switch (kc) {
-  case input::KeyCode::LeftShift:
-  case input::KeyCode::RightShift: return input::ModShift;
-  case input::KeyCode::LeftControl:
-  case input::KeyCode::RightControl: return input::ModControl;
-  case input::KeyCode::LeftAlt:
-  case input::KeyCode::RightAlt: return input::ModAlt;
-  case input::KeyCode::LeftSuper:
-  case input::KeyCode::RightSuper: return input::ModSuper;
-  default: return 0;
-  }
+  return button >= BTN_MOUSE ? button : 0;
 }
 
 class Frontend;
@@ -94,6 +82,8 @@ struct XdgSurface {
   std::int32_t geo_x = 0;
   std::int32_t geo_y = 0;
   bool initial_configure_sent = false;
+  std::uint32_t pending_size_serial = 0;
+  bool pending_wm_size = false;
 };
 
 /// xdg_positioner state (all in parent window-geometry coordinates).
@@ -111,6 +101,7 @@ struct Popup {
   XdgSurface *xdg = nullptr;
   raster::SurfaceId id = 0;
   raster::SurfaceId parent = 0;
+  std::int32_t rel_x = 0, rel_y = 0;                // relative to parent window geometry
   std::int32_t x = 0, y = 0, width = 1, height = 1; // relative to parent surface
   std::int32_t parent_geo_x = 0, parent_geo_y = 0;  // parent window-geometry origin
   bool mapped = false;
@@ -167,6 +158,7 @@ struct Toplevel {
   Frontend *fe = nullptr;
   wl_resource *res = nullptr;
   XdgSurface *xdg = nullptr;
+  wl_resource *decoration_res = nullptr;
   raster::SurfaceId id = 0;
   std::string title;
   std::string app_id;
@@ -196,6 +188,7 @@ public:
 
   ~Frontend() override {
     if (m_Display != nullptr) {
+      wl_list_remove(&m_ClientCreatedListener.link);
       wl_display_destroy_clients(m_Display);
       // The event loop does not free the sources that are still in it.
       if (m_WakeSource != nullptr) wl_event_source_remove(m_WakeSource);
@@ -222,6 +215,8 @@ public:
     m_FrameTimer = wl_event_loop_add_timer(m_Loop, &Frontend::on_frame_timer, this);
     if (m_FrameTimer == nullptr) return false;
     wl_event_source_timer_update(m_FrameTimer, kFrameIntervalMs);
+    m_ClientCreatedListener.notify = &Frontend::on_client_created;
+    wl_display_add_client_created_listener(m_Display, &m_ClientCreatedListener);
     setup_keymap();
     return wl_global_create(m_Display, &wl_compositor_interface, kCompositorVersion,
                             this, &Frontend::bind_compositor) != nullptr &&
@@ -252,7 +247,11 @@ public:
   }
 
   bool add_client_fd(int fd) override {
-    return wl_client_create(m_Display, fd) != nullptr;
+    if (wl_client_create(m_Display, fd) == nullptr) {
+      if (fd >= 0) ::close(fd);
+      return false;
+    }
+    return true;
   }
 
   void dispatch(int timeout_ms) override {
@@ -279,11 +278,7 @@ public:
   }
 
   std::size_t client_count() const override {
-    std::size_t n = 0;
-    wl_client *c = nullptr;
-    wl_list *list = wl_display_get_client_list(m_Display);
-    wl_client_for_each(c, list) { ++n; }
-    return n;
+    return m_ClientCount.load(std::memory_order_acquire);
   }
 
 private:
@@ -312,13 +307,44 @@ private:
     return it == m_Toplevels.end() ? nullptr : it->second;
   }
 
+  struct ClientTrack {
+    Frontend *fe = nullptr;
+    wl_listener destroy{};
+  };
+
+  static void on_client_created(wl_listener *l, void *data) {
+    Frontend *fe = wl_container_of(l, fe, m_ClientCreatedListener);
+    auto *client = static_cast<wl_client *>(data);
+    fe->m_ClientCount.fetch_add(1, std::memory_order_relaxed);
+    auto *tr = new ClientTrack;
+    tr->fe = fe;
+    tr->destroy.notify = [](wl_listener *dl, void *) {
+      ClientTrack *ct = wl_container_of(dl, ct, destroy);
+      ct->fe->m_ClientCount.fetch_sub(1, std::memory_order_release);
+      wl_list_remove(&ct->destroy.link);
+      delete ct;
+    };
+    wl_client_add_destroy_listener(client, &tr->destroy);
+  }
+
   void handle(const ConfigureToplevel &req) {
     if (auto *t = find_toplevel(req.id)) {
       send_configure(*t, req.width, req.height, req.activated, req.maximized);
       wl_resource *surface = surface_of(*t);
       if (!m_PopupGrabs.empty()) {
-        // A menu is open: it keeps the keyboard; restore to this window later.
-        if (req.activated) m_FocusBeforeGrab = surface;
+        // Switching activation to a different client/window dismisses open menus.
+        const Popup *top = m_PopupGrabs.back();
+        wl_client *grab_client =
+            (top->xdg != nullptr && top->xdg->surface != nullptr)
+                ? wl_resource_get_client(top->xdg->surface->res)
+                : nullptr;
+        if (req.activated && surface != nullptr &&
+            wl_resource_get_client(surface) != grab_client) {
+          m_FocusBeforeGrab = surface;
+          dismiss_popups();
+        } else if (req.activated) {
+          m_FocusBeforeGrab = surface;
+        }
       } else if (req.activated) {
         set_keyboard_focus(surface);
       } else if (surface != nullptr && m_KeyboardFocus == surface) {
@@ -360,7 +386,17 @@ private:
     const int fd = ::memfd_create("giraffa-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return;
     const std::size_t size = m_KeymapString.size() + 1;
-    if (::write(fd, m_KeymapString.c_str(), size) == static_cast<ssize_t>(size)) {
+    std::size_t written = 0;
+    while (written < size) {
+      const ssize_t n = ::write(fd, m_KeymapString.c_str() + written, size - written);
+      if (n > 0) {
+        written += static_cast<std::size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+    if (written == size) {
       (void)::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
       wl_keyboard_send_keymap(kb, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
                               static_cast<std::uint32_t>(size));
@@ -488,6 +524,8 @@ private:
   }
 
   void on_input(wl_resource *surface, const input::PointerButtonEvent &ev) {
+    const std::uint32_t btn = evdev_button(ev.button);
+    if (btn == 0) return;
     set_pointer_focus(surface, ev.x, ev.y);
     const std::uint32_t serial = wl_display_next_serial(m_Display);
     const std::uint32_t t = time_of(ev.timestamp_ns);
@@ -495,7 +533,7 @@ private:
                            ? WL_POINTER_BUTTON_STATE_PRESSED
                            : WL_POINTER_BUTTON_STATE_RELEASED;
     for_client_resources(m_Pointers, surface, [&](wl_resource *p) {
-      wl_pointer_send_button(p, serial, t, evdev_button(ev.button), state);
+      wl_pointer_send_button(p, serial, t, btn, state);
     });
     pointer_frame(surface);
   }
@@ -537,11 +575,8 @@ private:
       }
     }
     set_keyboard_focus(surface);
-    // Held modifiers: the HAL's mask, corrected for the key being pressed now.
+    // Held modifiers come already updated from the system keymap service.
     m_ModMask = ev.modifiers;
-    if (const auto bit = modifier_bit_of(ev.key)) {
-      m_ModMask = down ? (m_ModMask | bit) : (m_ModMask & ~bit);
-    }
     m_Group = ev.layout_group;
     const std::uint32_t serial = wl_display_next_serial(m_Display);
     const std::uint32_t t = time_of(ev.timestamp_ns);
@@ -558,11 +593,21 @@ private:
   void handle(const CloseToplevel &req) {
     if (auto *t = find_toplevel(req.id)) {
       xdg_toplevel_send_close(t->res);
+      return;
+    }
+    if (const auto it = m_Roles.find(req.id);
+        it != m_Roles.end() && it->second != nullptr && it->second->popup != nullptr) {
+      Popup *p = it->second->popup;
+      popup_released(*p);
+      xdg_popup_send_popup_done(p->res);
     }
   }
 
   void send_configure(Toplevel &t, std::uint32_t w, std::uint32_t h, bool activated,
                       bool maximized) {
+    if (t.xdg == nullptr) {
+      return;
+    }
     wl_array states;
     wl_array_init(&states);
     auto add = [&states](std::uint32_t s) {
@@ -575,8 +620,13 @@ private:
     xdg_toplevel_send_configure(t.res, static_cast<std::int32_t>(w),
                                 static_cast<std::int32_t>(h), &states);
     wl_array_release(&states);
-    xdg_surface_send_configure(t.xdg->res, wl_display_next_serial(m_Display));
+    const std::uint32_t serial = wl_display_next_serial(m_Display);
+    xdg_surface_send_configure(t.xdg->res, serial);
     t.xdg->initial_configure_sent = true;
+    if (w > 0 && h > 0) {
+      t.xdg->pending_size_serial = serial;
+      t.xdg->pending_wm_size = true;
+    }
   }
 
   void emit(FrontendEvent ev) {
@@ -693,6 +743,10 @@ private:
     }
     if (s->xdg != nullptr) {
       s->fe->unmap(s->xdg->toplevel);
+      if (s->xdg->popup != nullptr) {
+        s->fe->popup_released(*s->xdg->popup);
+        s->fe->unmap(s->xdg->popup);
+      }
       s->xdg->surface = nullptr;
     }
     delete s;
@@ -740,9 +794,13 @@ private:
     const std::int32_t w = wl_shm_buffer_get_width(shm);
     const std::int32_t h = wl_shm_buffer_get_height(shm);
     const std::int32_t stride = wl_shm_buffer_get_stride(shm);
-    if (w <= 0 || h <= 0 || stride < w * 4 ||
+    if (w <= 0 || h <= 0 ||
         static_cast<std::uint32_t>(w) > m_Opts.max_buffer_side ||
         static_cast<std::uint32_t>(h) > m_Opts.max_buffer_side) {
+      return std::nullopt;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(w) * 4U;
+    if (stride < 0 || static_cast<std::size_t>(stride) < row_bytes) {
       return std::nullopt;
     }
     switch (wl_shm_buffer_get_format(shm)) {
@@ -752,12 +810,21 @@ private:
     }
     px.width = static_cast<std::uint32_t>(w);
     px.height = static_cast<std::uint32_t>(h);
-    px.stride = static_cast<std::uint32_t>(stride);
-    px.bytes.resize(static_cast<std::size_t>(stride) * static_cast<std::size_t>(h));
+    px.stride = static_cast<std::uint32_t>(row_bytes);
+    px.bytes.resize(row_bytes * static_cast<std::size_t>(h));
     // begin/end_access turn a SIGBUS from a client that shrank its pool
     // into a client error instead of a compositor crash.
     wl_shm_buffer_begin_access(shm);
-    std::memcpy(px.bytes.data(), wl_shm_buffer_get_data(shm), px.bytes.size());
+    const auto *src = static_cast<const std::uint8_t *>(wl_shm_buffer_get_data(shm));
+    if (static_cast<std::size_t>(stride) == row_bytes) {
+      std::memcpy(px.bytes.data(), src, px.bytes.size());
+    } else {
+      for (std::int32_t y = 0; y < h; ++y) {
+        std::memcpy(px.bytes.data() + static_cast<std::size_t>(y) * row_bytes,
+                    src + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride),
+                    row_bytes);
+      }
+    }
     wl_shm_buffer_end_access(shm);
     return px;
   }
@@ -778,6 +845,7 @@ private:
       }
     }
     for (auto *cb : s.pending_frames) {
+      m_FrameOwner.erase(cb);
       m_ReadyFrames.push_back(cb);
     }
     s.pending_frames.clear();
@@ -807,7 +875,7 @@ private:
       t.mapped = true;
       emit(ToplevelMapped{t.id, t.title, t.app_id, std::move(*pixels)});
     } else {
-      emit(ToplevelCommitted{t.id, std::move(*pixels)});
+      emit(ToplevelCommitted{t.id, std::move(*pixels), xdg->pending_wm_size});
     }
   }
 
@@ -820,7 +888,7 @@ private:
 
   void commit_popup(Popup &p, std::optional<PixelCopy> pixels, bool null_buffer) {
     if (!p.xdg->initial_configure_sent) {
-      xdg_popup_send_configure(p.res, p.x, p.y, p.width, p.height);
+      xdg_popup_send_configure(p.res, p.rel_x, p.rel_y, p.width, p.height);
       xdg_surface_send_configure(p.xdg->res, wl_display_next_serial(m_Display));
       p.xdg->initial_configure_sent = true;
       return;
@@ -874,10 +942,13 @@ private:
   }
 
   void dismiss_popups() {
-    // Top-most first, as the protocol requires.
+    // Top-most first, as the protocol requires. Release grabs immediately so a
+    // slow or hung client cannot keep keyboard focus hostage.
     auto grabs = m_PopupGrabs;
     for (auto it = grabs.rbegin(); it != grabs.rend(); ++it) {
-      xdg_popup_send_popup_done((*it)->res);
+      Popup *p = *it;
+      popup_released(*p);
+      xdg_popup_send_popup_done(p->res);
     }
   }
 
@@ -1007,10 +1078,13 @@ private:
           }
         },
         .get_touch = [](wl_client *c, wl_resource *res, std::uint32_t tid) {
-          if (auto *r = wl_resource_create(c, &wl_touch_interface,
-                                           wl_resource_get_version(res), tid)) {
-            wl_resource_set_implementation(r, &touch_impl, nullptr, nullptr);
+          wl_resource *r = wl_resource_create(c, &wl_touch_interface,
+                                              wl_resource_get_version(res), tid);
+          if (r == nullptr) {
+            wl_client_post_no_memory(c);
+            return;
           }
+          wl_resource_set_implementation(r, &touch_impl, nullptr, nullptr);
         },
         .release = destroy_resource,
     };
@@ -1059,11 +1133,16 @@ private:
         },
         .set_anchor_rect = [](wl_client *, wl_resource *r, std::int32_t x, std::int32_t y,
                               std::int32_t w, std::int32_t h) {
+          if (w < 0 || h < 0) {
+            wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                                   "negative anchor rect size");
+            return;
+          }
           auto *p = data_of<Positioner>(r);
           p->ax = x;
           p->ay = y;
-          p->aw = std::max(1, w);
-          p->ah = std::max(1, h);
+          p->aw = w;
+          p->ah = h;
         },
         .set_anchor = [](wl_client *, wl_resource *r, std::uint32_t a) {
           data_of<Positioner>(r)->anchor = a;
@@ -1105,7 +1184,13 @@ private:
           xs->geo_x = x;
           xs->geo_y = y;
         },
-        .ack_configure = [](wl_client *, wl_resource *, std::uint32_t) {},
+        .ack_configure = [](wl_client *, wl_resource *r, std::uint32_t serial) {
+          auto *xs = data_of<XdgSurface>(r);
+          if (xs != nullptr && xs->pending_wm_size &&
+              serial == xs->pending_size_serial) {
+            xs->pending_wm_size = false;
+          }
+        },
     };
     auto *s = data_of<Surface>(surface);
     if (s->xdg != nullptr) {
@@ -1192,7 +1277,15 @@ private:
       auto *tl = data_of<Toplevel>(rr);
       tl->fe->unmap(tl);
       tl->fe->m_Toplevels.erase(tl->id);
-      if (tl->xdg != nullptr) tl->xdg->toplevel = nullptr;
+      tl->fe->m_Roles.erase(tl->id);
+      if (tl->decoration_res != nullptr) {
+        wl_resource_set_user_data(tl->decoration_res, nullptr);
+        tl->decoration_res = nullptr;
+      }
+      if (tl->xdg != nullptr) {
+        if (tl->xdg->role_id == tl->id) tl->xdg->role_id = 0;
+        tl->xdg->toplevel = nullptr;
+      }
       delete tl;
     });
   }
@@ -1211,12 +1304,14 @@ private:
           auto *p = data_of<Popup>(r);
           const auto &pp = *data_of<Positioner>(pos);
           const auto [rx, ry] = place(pp);
+          p->rel_x = rx;
+          p->rel_y = ry;
           p->x = rx + p->parent_geo_x;
           p->y = ry + p->parent_geo_y;
           p->width = pp.width;
           p->height = pp.height;
           xdg_popup_send_repositioned(r, token);
-          xdg_popup_send_configure(r, p->x, p->y, p->width, p->height);
+          xdg_popup_send_configure(r, p->rel_x, p->rel_y, p->width, p->height);
           if (p->xdg != nullptr) {
             xdg_surface_send_configure(p->xdg->res, wl_display_next_serial(p->fe->m_Display));
           }
@@ -1247,6 +1342,8 @@ private:
     // Positioner coordinates are relative to the parent's window geometry.
     p->parent_geo_x = px ? px->geo_x : 0;
     p->parent_geo_y = px ? px->geo_y : 0;
+    p->rel_x = rx;
+    p->rel_y = ry;
     p->x = rx + p->parent_geo_x;
     p->y = ry + p->parent_geo_y;
     p->width = pos.width;
@@ -1258,7 +1355,11 @@ private:
       auto *pp = data_of<Popup>(rr);
       pp->fe->popup_released(*pp);
       pp->fe->unmap(pp);
-      if (pp->xdg != nullptr) pp->xdg->popup = nullptr;
+      pp->fe->m_Roles.erase(pp->id);
+      if (pp->xdg != nullptr) {
+        if (pp->xdg->role_id == pp->id) pp->xdg->role_id = 0;
+        pp->xdg->popup = nullptr;
+      }
       delete pp;
     });
     if (p->parent == 0) {
@@ -1279,13 +1380,24 @@ private:
         .destroy = destroy_resource,
         .get_toplevel_decoration = [](wl_client *c, wl_resource *res, std::uint32_t did,
                                       wl_resource *toplevel) {
+          auto *tl = data_of<Toplevel>(toplevel);
+          if (tl != nullptr && tl->decoration_res != nullptr) {
+            wl_resource_post_error(res, ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED,
+                                   "toplevel already has a decoration object");
+            return;
+          }
           wl_resource *r = wl_resource_create(c, &zxdg_toplevel_decoration_v1_interface,
                                               wl_resource_get_version(res), did);
           if (r == nullptr) {
             wl_client_post_no_memory(c);
             return;
           }
-          wl_resource_set_implementation(r, &deco_impl, data_of<Toplevel>(toplevel), nullptr);
+          if (tl != nullptr) tl->decoration_res = r;
+          wl_resource_set_implementation(r, &deco_impl, tl, [](wl_resource *dr) {
+            if (auto *t = data_of<Toplevel>(dr); t != nullptr && t->decoration_res == dr) {
+              t->decoration_res = nullptr;
+            }
+          });
           send_server_side(r);
         },
     };
@@ -1322,17 +1434,23 @@ private:
     static const struct wp_cursor_shape_manager_v1_interface impl = {
         .destroy = destroy_resource,
         .get_pointer = [](wl_client *c, wl_resource *res, std::uint32_t did, wl_resource *) {
-          if (auto *r = wl_resource_create(c, &wp_cursor_shape_device_v1_interface,
-                                           wl_resource_get_version(res), did)) {
-            wl_resource_set_implementation(r, &dev_impl, data_of<Frontend>(res), nullptr);
+          wl_resource *r = wl_resource_create(c, &wp_cursor_shape_device_v1_interface,
+                                              wl_resource_get_version(res), did);
+          if (r == nullptr) {
+            wl_client_post_no_memory(c);
+            return;
           }
+          wl_resource_set_implementation(r, &dev_impl, data_of<Frontend>(res), nullptr);
         },
         .get_tablet_tool_v2 = [](wl_client *c, wl_resource *res, std::uint32_t did,
                                  wl_resource *) {
-          if (auto *r = wl_resource_create(c, &wp_cursor_shape_device_v1_interface,
-                                           wl_resource_get_version(res), did)) {
-            wl_resource_set_implementation(r, &dev_impl, data_of<Frontend>(res), nullptr);
+          wl_resource *r = wl_resource_create(c, &wp_cursor_shape_device_v1_interface,
+                                              wl_resource_get_version(res), did);
+          if (r == nullptr) {
+            wl_client_post_no_memory(c);
+            return;
           }
+          wl_resource_set_implementation(r, &dev_impl, data_of<Frontend>(res), nullptr);
         },
     };
     wl_resource *r = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface,
@@ -1444,17 +1562,23 @@ private:
     };
     static const struct wl_data_device_manager_interface impl = {
         .create_data_source = [](wl_client *c, wl_resource *res, std::uint32_t sid) {
-          if (auto *r = wl_resource_create(c, &wl_data_source_interface,
-                                           wl_resource_get_version(res), sid)) {
-            wl_resource_set_implementation(r, &source_impl, nullptr, nullptr);
+          wl_resource *r = wl_resource_create(c, &wl_data_source_interface,
+                                              wl_resource_get_version(res), sid);
+          if (r == nullptr) {
+            wl_client_post_no_memory(c);
+            return;
           }
+          wl_resource_set_implementation(r, &source_impl, nullptr, nullptr);
         },
         .get_data_device = [](wl_client *c, wl_resource *res, std::uint32_t did,
                               wl_resource *) {
-          if (auto *r = wl_resource_create(c, &wl_data_device_interface,
-                                           wl_resource_get_version(res), did)) {
-            wl_resource_set_implementation(r, &device_impl, nullptr, nullptr);
+          wl_resource *r = wl_resource_create(c, &wl_data_device_interface,
+                                              wl_resource_get_version(res), did);
+          if (r == nullptr) {
+            wl_client_post_no_memory(c);
+            return;
           }
+          wl_resource_set_implementation(r, &device_impl, nullptr, nullptr);
         },
     };
     wl_resource *r = wl_resource_create(client, &wl_data_device_manager_interface,
@@ -1471,6 +1595,8 @@ private:
   wl_event_loop *m_Loop = nullptr;
   wl_event_source *m_FrameTimer = nullptr;
   wl_event_source *m_WakeSource = nullptr;
+  wl_listener m_ClientCreatedListener{};
+  std::atomic<std::size_t> m_ClientCount{0};
   int m_WakeFd = -1;
 
   std::uint64_t m_NextSurfaceSeq = 0;

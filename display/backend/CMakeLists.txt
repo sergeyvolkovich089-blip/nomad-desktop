@@ -24,6 +24,17 @@ if(PkgConfig_FOUND)
 endif()
 
 # ---------------------------------------------------------------------------
+# Vulkan 2D Compositor Engine (available whenever nanovg::vk is enabled)
+# ---------------------------------------------------------------------------
+set(GIRAFFA_VULKAN_COMPOSITOR_ENABLED OFF)
+if(TARGET nanovg::vk)
+    set(GIRAFFA_VULKAN_COMPOSITOR_ENABLED ON)
+    list(APPEND BACKEND_SOURCES src/vulkan_compositor.cxx)
+    list(APPEND BACKEND_DEPENDS nanovg::vk)
+    message(STATUS "backend: VulkanCompositor enabled (layers, Dual-Kawase blur, post-process)")
+endif()
+
+# ---------------------------------------------------------------------------
 # Nested Wayland + Vulkan (nanovg::vk) host backend
 # ---------------------------------------------------------------------------
 set(GIRAFFA_WAYLAND_VK_ENABLED OFF)
@@ -76,6 +87,10 @@ giraffa_add_module(backend
 
 if(GIRAFFA_LIBINPUT_ENABLED)
     target_compile_definitions(backend PUBLIC GIRAFFA_HAS_LIBINPUT=1)
+endif()
+
+if(GIRAFFA_VULKAN_COMPOSITOR_ENABLED)
+    target_compile_definitions(backend PUBLIC GIRAFFA_HAS_VULKAN_COMPOSITOR=1)
 endif()
 
 if(GIRAFFA_WAYLAND_VK_ENABLED)

@@ -8,6 +8,8 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <vector>
@@ -46,12 +48,24 @@ OsHandle::NativeValue dup_posix_fd(OsHandle::NativeValue raw) noexcept {
 int create_memfd_fd(std::string_view debug_name) {
   std::string name(debug_name.empty() ? "giraffa-shm" : debug_name);
 #if defined(__linux__)
-  int fd = ::memfd_create(name.c_str(), MFD_CLOEXEC);
+  int fd = ::memfd_create(name.c_str(), MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (fd >= 0) {
+    return fd;
+  }
+  fd = ::memfd_create(name.c_str(), MFD_CLOEXEC);
   if (fd >= 0) {
     return fd;
   }
 #endif
   return -1;
+}
+
+void set_channel_timeouts(int fd) noexcept {
+  struct timeval tv {};
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
 TransportStatus wait_readable(int fd, std::int32_t timeout_ms) {
@@ -115,7 +129,11 @@ TransportStatus recv_exact_plain(int fd, std::uint8_t *data, std::size_t size) {
 
 class PosixUnixChannel final : public ITransportChannel {
 public:
-  explicit PosixUnixChannel(int fd) noexcept : m_Fd(fd) {}
+  explicit PosixUnixChannel(int fd) noexcept : m_Fd(fd) {
+    if (m_Fd >= 0) {
+      set_channel_timeouts(m_Fd);
+    }
+  }
 
   ~PosixUnixChannel() override { close(); }
 
@@ -182,16 +200,20 @@ public:
         continue;
       }
       if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+        close();
         return TransportStatus::Closed;
+      }
+      if (header_sent > 0) {
+        close();
       }
       return TransportStatus::Error;
     }
 
     if (!packet.payload.empty()) {
       if (!send_all_plain(m_Fd, packet.payload.data(), packet.payload.size())) {
-        return (errno == EPIPE || errno == ECONNRESET)
-                   ? TransportStatus::Closed
-                   : TransportStatus::Error;
+        const bool closed_err = (errno == EPIPE || errno == ECONNRESET);
+        close();
+        return closed_err ? TransportStatus::Closed : TransportStatus::Error;
       }
     }
 
@@ -232,11 +254,19 @@ public:
 
       const ssize_t n = ::recvmsg(m_Fd, &msg, MSG_CMSG_CLOEXEC);
       if (n == 0) {
+        close();
         return TransportStatus::Closed;
       }
       if (n < 0) {
         if (errno == EINTR) {
           continue;
+        }
+        if (errno == ECONNRESET) {
+          close();
+          return TransportStatus::Closed;
+        }
+        if (header_read > 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+          close();
         }
         return TransportStatus::Error;
       }
@@ -245,7 +275,8 @@ public:
 
       for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
            cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= CMSG_LEN(0)) {
           const std::size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
           const std::size_t fd_count = data_len / sizeof(int);
           const auto *fd_ptr = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
@@ -254,11 +285,17 @@ public:
           }
         }
       }
+
+      if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+        close();
+        return TransportStatus::Error;
+      }
     }
 
     if (header.payload_size > protocol::kMaxPacketBytes ||
         header.handle_count > protocol::kMaxHandlesPerPacket ||
         received_handles.size() != header.handle_count) {
+      close();
       return TransportStatus::Error;
     }
 
@@ -268,6 +305,7 @@ public:
           recv_exact_plain(m_Fd, out_packet.payload.data(), header.payload_size);
       if (body_st != TransportStatus::Ok) {
         out_packet.payload.clear();
+        close();
         return body_st;
       }
     }
@@ -356,12 +394,20 @@ public:
     if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
       return {};
     }
+#if defined(__linux__) && defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK)
+    (void)::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
+#endif
     return map(std::move(handle), size, /*writable=*/true);
   }
 
   SharedMemoryRegion map(OsHandle handle, std::size_t size,
                          bool writable) override {
     if (!handle.valid() || size == 0) {
+      return {};
+    }
+    struct stat st {};
+    if (::fstat(static_cast<int>(handle.raw()), &st) != 0 || st.st_size < 0 ||
+        static_cast<std::uint64_t>(st.st_size) < static_cast<std::uint64_t>(size)) {
       return {};
     }
     const int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
@@ -392,7 +438,7 @@ create_unix_server(std::string_view socket_path) {
     return nullptr;
   }
 
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) {
     return nullptr;
   }
@@ -424,7 +470,7 @@ connect_unix_socket(std::string_view socket_path) {
     return nullptr;
   }
 
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) {
     return nullptr;
   }

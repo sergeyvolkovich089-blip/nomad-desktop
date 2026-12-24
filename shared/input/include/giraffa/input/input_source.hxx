@@ -87,6 +87,7 @@ public:
 private:
   mutable std::mutex m_Mutex;
   std::uint32_t m_Modifiers = 0;
+  std::uint8_t m_HeldModKeys = 0;
 };
 
 /// XKB layout names (RMLVO). Empty fields take libxkbcommon defaults.

@@ -84,8 +84,13 @@ bool parse_settings_schema(const ConfigDocument &doc,
     f.restart_required = doc.get_bool_or(sec, "restart", false);
     if (const auto cond = doc.get_string_or(sec, "show_if", ""); !cond.empty()) {
       if (const auto eq = cond.find('='); eq != std::string::npos) {
-        f.show_if_key = cond.substr(0, eq);
-        f.show_if_value = cond.substr(eq + 1);
+        auto trim_sv = [](std::string_view sv) {
+          while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+          while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+          return std::string(sv);
+        };
+        f.show_if_key = trim_sv(std::string_view(cond).substr(0, eq));
+        f.show_if_value = trim_sv(std::string_view(cond).substr(eq + 1));
       }
     }
     f.choice_labels = doc.get_string_list(sec, "labels");

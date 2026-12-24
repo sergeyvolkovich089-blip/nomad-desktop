@@ -14,6 +14,7 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <span>
 #include <string>
@@ -417,6 +418,56 @@ int main() {
            std::string::npos);
     assert(css_override != css_default);
     assert(scene.set_window_color_override(42, custom_col));
+  }
+
+  // 8) Regression checks: symlink shred refusal, dir read safety, theme traversal,
+  // ConfigDocument escaped string lists, huge native_window_count cap.
+  {
+    auto local_vfs = vfs::create_local_fs_vfs();
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "giraffa_vfs_regression_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    // read_bytes on a directory must return nullopt (no std::bad_alloc)
+    assert(!local_vfs->read_bytes(tmp_dir.string()).has_value());
+    // shred_file on a symlink must fail and leave target file untouched
+    const auto target = tmp_dir / "precious.txt";
+    const auto link = tmp_dir / "link.txt";
+    const std::string payload = "keep-me";
+    assert(local_vfs->write_bytes(
+        target.string(),
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t *>(payload.data()),
+            payload.size())));
+    std::filesystem::create_symlink(target, link, ec);
+    if (!ec) {
+      assert(!local_vfs->shred_file(link.string(), 2));
+      const auto still_there = local_vfs->read_bytes(target.string());
+      assert(still_there.has_value());
+      assert(std::string(still_there->begin(), still_there->end()) == payload);
+    }
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // ThemePack::load rejects path traversal
+    config::ThemePack bad_pack;
+    assert(!config::ThemePack::load(
+        std::string(GIRAFFA_PROJECT_ROOT) + "/themes", "../config", bad_pack));
+    assert(!config::ThemePack::load(
+        std::string(GIRAFFA_PROJECT_ROOT) + "/themes", "/tmp", bad_pack));
+
+    // ConfigDocument escaped quotes/commas round-trip
+    config::ConfigDocument list_doc;
+    const std::vector<std::string> orig{"a\"b,c", "dir\\", "plain"};
+    list_doc.set_string_list("s", "k", orig);
+    config::ConfigDocument reparsed;
+    assert(reparsed.parse(list_doc.serialize()));
+    assert(reparsed.get_string_list("s", "k") == orig);
+
+    // Untrusted huge native_window_count does not hang
+    const auto huge = vfs::ProjectSnapshot::parse(
+        "[project]\nname = \"evil\"\nnative_window_count = 9223372036854775807\n");
+    assert(huge.has_value() && huge->native_windows.empty());
   }
   std::cout << "   [PASS] Isolated IThumbnailBackend & window color-flow tokens\n";
 

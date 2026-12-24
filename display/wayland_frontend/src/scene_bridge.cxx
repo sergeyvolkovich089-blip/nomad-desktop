@@ -114,7 +114,8 @@ BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &
           const bool size_differs =
               std::abs(c.width - static_cast<float>(e.pixels.width)) >= 1.0f ||
               std::abs(c.height - static_cast<float>(e.pixels.height)) >= 1.0f;
-          if (size_differs && !w->maximized && scene.resizing_window() != e.id) {
+          if (size_differs && !w->maximized && !e.configure_pending &&
+              scene.resizing_window() != e.id) {
             fit_content(scene, *w, e.pixels.width, e.pixels.height);
           }
         } else if constexpr (std::is_same_v<T, ToplevelTitleChanged>) {

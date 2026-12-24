@@ -8,7 +8,10 @@
 #include <unordered_set>
 
 #if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 #endif
 
 namespace giraffa::vfs {
@@ -368,18 +371,46 @@ public:
 
   std::optional<std::vector<std::uint8_t>>
   read_bytes(std::string_view path) const override {
-    std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
+    std::filesystem::path p(path);
+    std::error_code ec;
+    const auto st = std::filesystem::status(p, ec);
+    if (ec || std::filesystem::is_directory(st)) {
+      return std::nullopt;
+    }
+    std::ifstream ifs(p, std::ios::binary);
     if (!ifs) {
       return std::nullopt;
     }
-    const auto sz = ifs.tellg();
-    if (sz < 0) {
-      return std::nullopt;
+    std::vector<std::uint8_t> buf;
+    if (std::filesystem::is_regular_file(st)) {
+      const auto fsz = std::filesystem::file_size(p, ec);
+      if (!ec && fsz > 0) {
+        if (fsz > 512ULL * 1024ULL * 1024ULL) {
+          return std::nullopt;
+        }
+        buf.resize(static_cast<std::size_t>(fsz));
+        ifs.read(reinterpret_cast<char *>(buf.data()),
+                 static_cast<std::streamsize>(fsz));
+        if (ifs.bad() || static_cast<std::uint64_t>(ifs.gcount()) != fsz) {
+          return std::nullopt;
+        }
+        return buf;
+      }
+      if (!ec && fsz == 0) {
+        return buf;
+      }
     }
-    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
-    ifs.seekg(0, std::ios::beg);
-    if (sz > 0) {
-      ifs.read(reinterpret_cast<char *>(buf.data()), sz);
+    char chunk[8192];
+    while (ifs.read(chunk, sizeof(chunk)) || ifs.gcount() > 0) {
+      const auto got = static_cast<std::size_t>(ifs.gcount());
+      buf.insert(buf.end(), reinterpret_cast<const std::uint8_t *>(chunk),
+                 reinterpret_cast<const std::uint8_t *>(chunk) + got);
+      if (ifs.eof()) {
+        break;
+      }
+    }
+    if (ifs.bad()) {
+      return std::nullopt;
     }
     return buf;
   }
@@ -427,31 +458,87 @@ public:
   bool shred_file(std::string_view path, std::uint32_t passes) override {
     std::filesystem::path p(path);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec)) {
+    // Never follow symlinks: shredding a symlink must not overwrite its target.
+    const auto lst = std::filesystem::symlink_status(p, ec);
+    if (ec || std::filesystem::is_symlink(lst) ||
+        !std::filesystem::is_regular_file(lst)) {
       return false;
     }
     const auto sz = std::filesystem::file_size(p, ec);
-    if (!ec && sz > 0) {
+    if (ec) {
+      return false;
+    }
+    if (sz > 0) {
       const std::uint32_t n = std::max<std::uint32_t>(1, passes);
-      std::vector<char> chunk(std::min<std::size_t>(sz, 65536));
-      for (std::uint32_t pass = 0; pass < n; ++pass) {
-        const char fill = (pass + 1 == n)
-                              ? '\0'
-                              : static_cast<char>(0x5AU ^ (pass * 41U));
+      std::vector<std::uint8_t> chunk(
+          static_cast<std::size_t>(std::min<std::uint64_t>(sz, 65536)));
+#if defined(__linux__)
+      const std::string pstr = p.string();
+      const int fd = ::open(pstr.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0) {
+        return false;
+      }
+      bool wiped = true;
+      for (std::uint32_t pass = 0; pass < n && wiped; ++pass) {
+        const std::uint8_t fill =
+            (pass + 1 == n) ? 0U : static_cast<std::uint8_t>(0x5AU ^ (pass * 41U));
         std::fill(chunk.begin(), chunk.end(), fill);
-        std::fstream fs(p, std::ios::binary | std::ios::in | std::ios::out);
-        if (!fs) {
+        if (::lseek(fd, 0, SEEK_SET) != 0) {
+          wiped = false;
           break;
         }
         std::uint64_t rem = sz;
         while (rem > 0) {
           const std::size_t step =
               static_cast<std::size_t>(std::min<std::uint64_t>(rem, chunk.size()));
-          fs.write(chunk.data(), static_cast<std::streamsize>(step));
+          std::size_t written = 0;
+          while (written < step) {
+            const ssize_t w = ::write(fd, chunk.data() + written, step - written);
+            if (w > 0) {
+              written += static_cast<std::size_t>(w);
+              continue;
+            }
+            if (w < 0 && errno == EINTR) continue;
+            wiped = false;
+            break;
+          }
+          if (!wiped) break;
+          rem -= step;
+        }
+        if (wiped) {
+          (void)::fsync(fd);
+        }
+      }
+      ::close(fd);
+      if (!wiped) {
+        return false;
+      }
+#else
+      for (std::uint32_t pass = 0; pass < n; ++pass) {
+        const std::uint8_t fill =
+            (pass + 1 == n) ? 0U : static_cast<std::uint8_t>(0x5AU ^ (pass * 41U));
+        std::fill(chunk.begin(), chunk.end(), fill);
+        std::fstream fs(p, std::ios::binary | std::ios::in | std::ios::out);
+        if (!fs) {
+          return false;
+        }
+        std::uint64_t rem = sz;
+        while (rem > 0) {
+          const std::size_t step =
+              static_cast<std::size_t>(std::min<std::uint64_t>(rem, chunk.size()));
+          fs.write(reinterpret_cast<const char *>(chunk.data()),
+                   static_cast<std::streamsize>(step));
+          if (!fs) {
+            return false;
+          }
           rem -= step;
         }
         fs.flush();
+        if (!fs) {
+          return false;
+        }
       }
+#endif
     }
     return std::filesystem::remove(p, ec) && !ec;
   }

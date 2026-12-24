@@ -29,11 +29,27 @@ typedef struct VKNVGCreateInfo {
   // being recorded. Null keeps the old behaviour.
   VkCommandBuffer uploadCmdBuffer;
 } VKNVGCreateInfo;
+typedef struct VKNVGRoundedClip {
+  float xform[6];
+  float x, y, w, h;
+  float radii[4]; // top_left, top_right, bottom_right, bottom_left
+} VKNVGRoundedClip;
+
+enum VKNVGShadowMode {
+  VKNVG_SHADOW_NONE = 0,
+  VKNVG_SHADOW_EXTERIOR = 1,
+  VKNVG_SHADOW_INSET = 2,
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 NVGcontext *nvgCreateVk(VKNVGCreateInfo createInfo, int flags, VkQueue queue);
 void nvgDeleteVk(NVGcontext *ctx);
+void vknvgBeginHostFrame(NVGcontext *ctx);
+void vknvgEndHostFrame(NVGcontext *ctx);
+void vknvgSetRoundedClip(NVGcontext *ctx, int count, const VKNVGRoundedClip *clips);
+void vknvgSetShadowMode(NVGcontext *ctx, int mode, const float radii[4]);
 
 #ifdef __cplusplus
 }
@@ -66,7 +82,9 @@ enum VKNVGshaderType {
   NSVG_SHADER_FILLGRAD,
   NSVG_SHADER_FILLIMG,
   NSVG_SHADER_SIMPLE,
-  NSVG_SHADER_IMG
+  NSVG_SHADER_IMG,
+  NSVG_SHADER_SDF_SHADOW,
+  NSVG_SHADER_SDF_INSET_SHADOW,
 };
 
 typedef struct VKNVGtexture {
@@ -122,6 +140,16 @@ typedef struct VKNVGfragUniforms {
   float strokeThr;
   int texType;
   int type;
+  // Giraffa Phase 1 extensions (offset 176, 16-byte std140 aligned)
+  float clip1Mat[12];
+  float clip2Mat[12];
+  float clip1Radii[4];
+  float clip2Radii[4];
+  float clip1Ext[2];
+  float clip1Scale[2];
+  float clip2Ext[2];
+  float clip2Scale[2];
+  float shadowRadii[4];
 } VKNVGfragUniforms;
 
 typedef struct VKNVGBuffer {
@@ -173,6 +201,11 @@ typedef struct VKNVGcontext {
   int ntextures;
   int ctextures;
 
+  // Immortal 1x1 fallback texture bound when call->image == 0 (or if an
+  // image handle is stale), so deleting texture slot 1 (font atlas growth or
+  // sweep_unused_images) never passes VK_NULL_HANDLE to vkUpdateDescriptorSets.
+  VKNVGtexture dummyTexture;
+
   // Giraffa: textures deleted while the current frame may still use them
   // (nvgEndFrame drops old font atlases after recording, before submit).
   // Destroyed at the next nvgBeginFrame, after the caller waited for the
@@ -180,6 +213,27 @@ typedef struct VKNVGcontext {
   VKNVGtexture *deferred;
   int ndeferred;
   int cdeferred;
+
+  // Giraffa Phase 1: deferred buffer/pool retirement for multi-pass host frames
+  VKNVGBuffer *deferredBuffers;
+  int ndeferredBuffers;
+  int cdeferredBuffers;
+  VkDescriptorPool *deferredDescPools;
+  int ndeferredDescPools;
+  int cdeferredDescPools;
+
+  int inHostFrame;
+  uint32_t frameVertBase;
+  uint32_t frameUniformBase;
+  uint32_t frameCallBase;
+  uint32_t batchVertBase;
+  uint32_t batchUniformBaseBytes;
+
+  // Giraffa Phase 1: analytical rounded clip + SDF box shadow state
+  VKNVGRoundedClip roundedClips[2];
+  int nRoundedClips;
+  int shadowMode;
+  float shadowRadii[4];
 
   VkDescriptorSetLayout descLayout;
   VkPipelineLayout pipelineLayout;
@@ -250,6 +304,10 @@ static VKNVGtexture *vknvg_findTexture(VKNVGcontext *vk, int id) {
     return nullptr;
   }
   VKNVGtexture *tex = vk->textures + id - 1;
+  if (tex->image == VK_NULL_HANDLE || tex->view == VK_NULL_HANDLE ||
+      tex->sampler == VK_NULL_HANDLE) {
+    return nullptr;
+  }
   return tex;
 }
 static VKNVGtexture *vknvg_allocTexture(VKNVGcontext *vk) {
@@ -449,12 +507,50 @@ static int vknvg_convertPaint(VKNVGcontext *vk, VKNVGfragUniforms *frag, NVGpain
 
   vknvg_xformToMat3x4(frag->paintMat, invxform);
 
+  // Giraffa Phase 1: analytical rounded-rect clips (up to 2 nested)
+  frag->clip1Ext[0] = -1.0f;
+  frag->clip1Ext[1] = -1.0f;
+  frag->clip2Ext[0] = -1.0f;
+  frag->clip2Ext[1] = -1.0f;
+  if (vk->nRoundedClips > 0) {
+    float cm[6], cinv[6];
+    const float safeFringe = (fringe > 1e-4f) ? fringe : 1.0f;
+    for (int ci = 0; ci < vk->nRoundedClips && ci < 2; ++ci) {
+      const VKNVGRoundedClip *rc = &vk->roundedClips[ci];
+      if (rc->w <= 0.0f || rc->h <= 0.0f) {
+        continue;
+      }
+      nvgTransformIdentity(cm);
+      cm[4] = rc->x + rc->w * 0.5f;
+      cm[5] = rc->y + rc->h * 0.5f;
+      nvgTransformMultiply(cm, rc->xform);
+      nvgTransformInverse(cinv, cm);
+      float *dstMat = (ci == 0) ? frag->clip1Mat : frag->clip2Mat;
+      float *dstExt = (ci == 0) ? frag->clip1Ext : frag->clip2Ext;
+      float *dstScale = (ci == 0) ? frag->clip1Scale : frag->clip2Scale;
+      float *dstRadii = (ci == 0) ? frag->clip1Radii : frag->clip2Radii;
+      vknvg_xformToMat3x4(dstMat, cinv);
+      dstExt[0] = rc->w * 0.5f;
+      dstExt[1] = rc->h * 0.5f;
+      dstScale[0] = sqrtf(cm[0] * cm[0] + cm[2] * cm[2]) / safeFringe;
+      dstScale[1] = sqrtf(cm[1] * cm[1] + cm[3] * cm[3]) / safeFringe;
+      memcpy(dstRadii, rc->radii, sizeof(float) * 4);
+    }
+  }
+
+  // Giraffa Phase 1: analytical Gaussian 4-corner SDF box shadow
+  if (vk->shadowMode != VKNVG_SHADOW_NONE && paint->image == 0) {
+    frag->type = (vk->shadowMode == VKNVG_SHADOW_INSET)
+                     ? NSVG_SHADER_SDF_INSET_SHADOW
+                     : NSVG_SHADER_SDF_SHADOW;
+    memcpy(frag->shadowRadii, vk->shadowRadii, sizeof(float) * 4);
+  }
+
   return 1;
 }
 
-static VKNVGBuffer vknvg_createBuffer(VkDevice device, VkPhysicalDeviceMemoryProperties memoryProperties, const VkAllocationCallbacks *allocator, VkBufferUsageFlags usage, VkFlags memory_type, void *data, uint32_t size) {
-
-  const VkBufferCreateInfo buf_createInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, usage};
+static VKNVGBuffer vknvg_createBufferWithCapacity(VkDevice device, VkPhysicalDeviceMemoryProperties memoryProperties, const VkAllocationCallbacks *allocator, VkBufferUsageFlags usage, VkFlags memory_type, uint32_t capacity) {
+  const VkBufferCreateInfo buf_createInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, capacity, usage};
 
   VkBuffer buffer;
   NVGVK_CHECK_RESULT(vkCreateBuffer(device, &buf_createInfo, allocator, &buffer));
@@ -475,9 +571,16 @@ static VKNVGBuffer vknvg_createBuffer(VkDevice device, VkPhysicalDeviceMemoryPro
 
   void *mapped;
   NVGVK_CHECK_RESULT(vkMapMemory(device, mem, 0, mem_alloc.allocationSize, 0, &mapped));
-  memcpy(mapped, data, size);
   NVGVK_CHECK_RESULT(vkBindBufferMemory(device, buffer, mem, 0));
   VKNVGBuffer buf = {buffer, mem, mem_alloc.allocationSize, mapped, true};
+  return buf;
+}
+
+static VKNVGBuffer vknvg_createBuffer(VkDevice device, VkPhysicalDeviceMemoryProperties memoryProperties, const VkAllocationCallbacks *allocator, VkBufferUsageFlags usage, VkFlags memory_type, void *data, uint32_t size) {
+  VKNVGBuffer buf = vknvg_createBufferWithCapacity(device, memoryProperties, allocator, usage, memory_type, size);
+  if (data != nullptr && size > 0) {
+    memcpy(buf.mapped, data, size);
+  }
   return buf;
 }
 
@@ -485,17 +588,105 @@ static void vknvg_destroyBuffer(VkDevice device, const VkAllocationCallbacks *al
   if (buffer->initialised) {
     vkUnmapMemory(device, buffer->mem);
   }
-  vkDestroyBuffer(device, buffer->buffer, allocator);
-  vkFreeMemory(device, buffer->mem, allocator);
+  if (buffer->buffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(device, buffer->buffer, allocator);
+  }
+  if (buffer->mem != VK_NULL_HANDLE) {
+    vkFreeMemory(device, buffer->mem, allocator);
+  }
+  memset(buffer, 0, sizeof(*buffer));
+}
+
+static void vknvg_deferBuffer(VKNVGcontext *vk, VKNVGBuffer buf) {
+  if (!buf.initialised) {
+    return;
+  }
+  if (vk->ndeferredBuffers + 1 > vk->cdeferredBuffers) {
+    int cap = vknvg_maxi(vk->ndeferredBuffers + 1, 8) * 2;
+    VKNVGBuffer *arr = (VKNVGBuffer *)realloc(vk->deferredBuffers, sizeof(VKNVGBuffer) * cap);
+    if (arr == nullptr) {
+      vknvg_destroyBuffer(vk->createInfo.device, vk->createInfo.allocator, &buf);
+      return;
+    }
+    vk->deferredBuffers = arr;
+    vk->cdeferredBuffers = cap;
+  }
+  vk->deferredBuffers[vk->ndeferredBuffers++] = buf;
+}
+
+static void vknvg_deferDescPool(VKNVGcontext *vk, VkDescriptorPool pool) {
+  if (pool == VK_NULL_HANDLE) {
+    return;
+  }
+  if (vk->ndeferredDescPools + 1 > vk->cdeferredDescPools) {
+    int cap = vknvg_maxi(vk->ndeferredDescPools + 1, 4) * 2;
+    VkDescriptorPool *arr = (VkDescriptorPool *)realloc(vk->deferredDescPools, sizeof(VkDescriptorPool) * cap);
+    if (arr == nullptr) {
+      vkDestroyDescriptorPool(vk->createInfo.device, pool, vk->createInfo.allocator);
+      return;
+    }
+    vk->deferredDescPools = arr;
+    vk->cdeferredDescPools = cap;
+  }
+  vk->deferredDescPools[vk->ndeferredDescPools++] = pool;
+}
+
+static void vknvg_flushDeferredResources(VKNVGcontext *vk) {
+  VkDevice device = vk->createInfo.device;
+  const VkAllocationCallbacks *allocator = vk->createInfo.allocator;
+  for (int i = 0; i < vk->ndeferredBuffers; ++i) {
+    vknvg_destroyBuffer(device, allocator, &vk->deferredBuffers[i]);
+  }
+  vk->ndeferredBuffers = 0;
+  for (int i = 0; i < vk->ndeferredDescPools; ++i) {
+    if (vk->deferredDescPools[i] != VK_NULL_HANDLE) {
+      vkDestroyDescriptorPool(device, vk->deferredDescPools[i], allocator);
+    }
+  }
+  vk->ndeferredDescPools = 0;
 }
 
 static void vknvg_UpdateBuffer(VkDevice device, const VkAllocationCallbacks *allocator, VKNVGBuffer *buffer, VkPhysicalDeviceMemoryProperties memoryProperties, VkBufferUsageFlags usage, VkFlags memory_type, void *data, uint32_t size) {
+  if (size == 0) {
+    return;
+  }
   if (buffer->size < size) {
     vknvg_destroyBuffer(device, allocator, buffer);
     *buffer = vknvg_createBuffer(device, memoryProperties, allocator, usage, memory_type, data, size);
   } else {
     memcpy(buffer->mapped, data, size);
   }
+}
+
+static void vknvg_AppendBuffer(VKNVGcontext *vk, VKNVGBuffer *buffer, VkBufferUsageFlags usage, VkFlags memory_type, const void *data, uint32_t bytes, uint32_t minInitialCapacity, uint32_t *baseCount, uint32_t elemStride) {
+  if (bytes == 0) {
+    return;
+  }
+  VkDevice device = vk->createInfo.device;
+  const VkAllocationCallbacks *allocator = vk->createInfo.allocator;
+  uint32_t byteOffset = (*baseCount) * elemStride;
+  if (!buffer->initialised || (uint64_t)byteOffset + (uint64_t)bytes > buffer->size) {
+    if (buffer->initialised) {
+      if (vk->inHostFrame) {
+        vknvg_deferBuffer(vk, *buffer);
+        memset(buffer, 0, sizeof(*buffer));
+      } else {
+        vknvg_destroyBuffer(device, allocator, buffer);
+      }
+    }
+    uint32_t desired = bytes;
+    if (desired < minInitialCapacity) {
+      desired = minInitialCapacity;
+    }
+    uint32_t doubled = (uint32_t)(byteOffset + bytes) * 2u;
+    if (doubled > desired) {
+      desired = doubled;
+    }
+    *buffer = vknvg_createBufferWithCapacity(device, vk->memoryProperties, allocator, usage, memory_type, desired);
+    *baseCount = 0;
+    byteOffset = 0;
+  }
+  memcpy((unsigned char *)buffer->mapped + byteOffset, data, bytes);
 }
 
 static VkShaderModule vknvg_createShaderModule(VkDevice device, const void *code, size_t size, const VkAllocationCallbacks *allocator) {
@@ -851,8 +1042,8 @@ static int vknvg_UpdateTexture(VkDevice device, VKNVGtexture *tex, int dx, int d
   NVGVK_CHECK_RESULT(vkMapMemory(device, tex->mem, 0, mem_reqs.size, 0, &bindptr));
   int comp_size = (tex->type == NVG_TEXTURE_RGBA) ? 4 : 1;
   for (int y = 0; y < h; ++y) {
-    char *src = (char *)data + ((dy + y) * (tex->width * comp_size)) + dx;
-    char *dest = (char *)bindptr + ((dy + y) * layout.rowPitch) + dx;
+    char *src = (char *)data + ((dy + y) * (tex->width * comp_size)) + (dx * comp_size);
+    char *dest = (char *)bindptr + ((dy + y) * layout.rowPitch) + (dx * comp_size);
     memcpy(dest, src, w * comp_size);
   }
   vkUnmapMemory(device, tex->mem);
@@ -930,7 +1121,9 @@ static int vknvg_maxVertCount(const NVGpath *paths, int npaths) {
 static int vknvg_maxVertCountList(const NVGpath *paths, int npaths) {
   int i, count = 0;
   for (i = 0; i < npaths; i++) {
-    count += (paths[i].nfill - 2) * 3;
+    if (paths[i].nfill > 2) {
+      count += (paths[i].nfill - 2) * 3;
+    }
     count += paths[i].nstroke;
   }
   return count;
@@ -1049,12 +1242,13 @@ static void vknvg_setUniforms(VKNVGcontext *vk, VkDescriptorSet descSet, int uni
   writes[1].dstBinding = 1;
 
   VkDescriptorImageInfo image_info;
-  
-  VKNVGtexture *tex = NULL;
+
+  VKNVGtexture *tex = nullptr;
   if (image != 0) {
     tex = vknvg_findTexture(vk, image);
-  } else {
-    tex = vknvg_findTexture(vk, 1);
+  }
+  if (tex == nullptr) {
+    tex = &vk->dummyTexture;
   }
 
   image_info.imageLayout = tex->imageLayout;
@@ -1094,16 +1288,17 @@ static void vknvg_fill(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_of
 
   vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
 
-  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset, call->image);
+  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset + (int)vk->batchUniformBaseBytes, call->image);
   vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
 
   for (int i = 0; i < npaths; i++) {
-    const VkDeviceSize offsets[1] = {paths[i].fillOffset * sizeof(NVGvertex)};
+    if (paths[i].fillCount <= 0) continue;
+    const VkDeviceSize offsets[1] = {(vk->batchVertBase + paths[i].fillOffset) * sizeof(NVGvertex)};
     vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
     vkCmdDraw(cmdBuffer, paths[i].fillCount, 1, 0, 0);
   }
 
-  vknvg_setUniforms(vk, vk->uniformDescriptorSet2[descriptor_offset], call->uniformOffset + vk->fragSize, call->image);
+  vknvg_setUniforms(vk, vk->uniformDescriptorSet2[descriptor_offset], call->uniformOffset + vk->fragSize + (int)vk->batchUniformBaseBytes, call->image);
   vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet2[descriptor_offset], 0, nullptr);
 
   if (vk->flags & NVG_ANTIALIAS) {
@@ -1116,7 +1311,8 @@ static void vknvg_fill(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_of
     vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
     // Draw fringes
     for (int i = 0; i < npaths; ++i) {
-      const VkDeviceSize offsets[1] = {paths[i].strokeOffset * sizeof(NVGvertex)};
+      if (paths[i].strokeCount <= 0) continue;
+      const VkDeviceSize offsets[1] = {(vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex)};
       vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
       vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
     }
@@ -1129,7 +1325,7 @@ static void vknvg_fill(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_of
   pipelinekey.edgeAA = false;
   vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
 
-  const VkDeviceSize offsets[1] = {call->triangleOffset * sizeof(NVGvertex)};
+  const VkDeviceSize offsets[1] = {(vk->batchVertBase + call->triangleOffset) * sizeof(NVGvertex)};
   vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
   vkCmdDraw(cmdBuffer, call->triangleCount, 1, 0, 0);
 }
@@ -1158,11 +1354,12 @@ static void vknvg_convexFill(VKNVGcontext *vk, VKNVGcall *call, uint32_t descrip
   vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
 
 
-  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset, call->image);
+  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset + (int)vk->batchUniformBaseBytes, call->image);
   vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
 
   for (int i = 0; i < npaths; ++i) {
-    const VkDeviceSize offsets[1] = {paths[i].fillOffset * sizeof(NVGvertex)};
+    if (paths[i].fillCount <= 0) continue;
+    const VkDeviceSize offsets[1] = {(vk->batchVertBase + paths[i].fillOffset) * sizeof(NVGvertex)};
     vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
     vkCmdDraw(cmdBuffer, paths[i].fillCount, 1, 0, 0);
   }
@@ -1172,7 +1369,8 @@ static void vknvg_convexFill(VKNVGcontext *vk, VKNVGcall *call, uint32_t descrip
 
     // Draw fringes
     for (int i = 0; i < npaths; ++i) {
-      const VkDeviceSize offsets[1] = {paths[i].strokeOffset * sizeof(NVGvertex)};
+      if (paths[i].strokeCount <= 0) continue;
+      const VkDeviceSize offsets[1] = {(vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex)};
       vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
       vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
     }
@@ -1188,8 +1386,8 @@ static void vknvg_stroke(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_
   int npaths = call->pathCount;
 
   if (vk->flags & NVG_STENCIL_STROKES) {
-    vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset, call->image);
-    vknvg_setUniforms(vk, vk->uniformDescriptorSet2[descriptor_offset], call->uniformOffset + vk->fragSize, call->image);
+    vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset + (int)vk->batchUniformBaseBytes, call->image);
+    vknvg_setUniforms(vk, vk->uniformDescriptorSet2[descriptor_offset], call->uniformOffset + vk->fragSize + (int)vk->batchUniformBaseBytes, call->image);
 
 #ifdef __cplusplus
     VKNVGCreatePipelineKey pipelinekey = {};
@@ -1210,7 +1408,8 @@ static void vknvg_stroke(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_
 
     VkDeviceSize offsets[] = {0};
     for (int i = 0; i < npaths; ++i) {
-      offsets[0] = paths[i].strokeOffset * sizeof(NVGvertex);
+      if (paths[i].strokeCount <= 0) continue;
+      offsets[0] = (vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex);
       vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
       vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
     }
@@ -1221,7 +1420,8 @@ static void vknvg_stroke(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_
      vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
 
      for (int i = 0; i < npaths; ++i) {
-       offsets[0] = paths[i].strokeOffset * sizeof(NVGvertex);
+       if (paths[i].strokeCount <= 0) continue;
+       offsets[0] = (vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex);
        vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
        vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
      }
@@ -1232,7 +1432,8 @@ static void vknvg_stroke(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_
      vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
 
      for (int i = 0; i < npaths; ++i) {
-       offsets[0] = paths[i].strokeOffset * sizeof(NVGvertex);
+       if (paths[i].strokeCount <= 0) continue;
+       offsets[0] = (vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex);
        vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
        vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
      }
@@ -1250,13 +1451,14 @@ static void vknvg_stroke(VKNVGcontext *vk, VKNVGcall *call, uint32_t descriptor_
     pipelinekey.edgeAAShader = vk->flags & NVG_ANTIALIAS;
 
     vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
-    vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset, call->image);
+    vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset + (int)vk->batchUniformBaseBytes, call->image);
     vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
     // Draw Strokes
 
     VkDeviceSize offsets[] = {0};
     for (int i = 0; i < npaths; ++i) {
-      offsets[0] = paths[i].strokeOffset * sizeof(NVGvertex);
+      if (paths[i].strokeCount <= 0) continue;
+      offsets[0] = (vk->batchVertBase + paths[i].strokeOffset) * sizeof(NVGvertex);
       vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
       vkCmdDraw(cmdBuffer, paths[i].strokeCount, 1, 0, 0);
     }
@@ -1282,15 +1484,17 @@ static void vknvg_triangles(VKNVGcontext *vk, VKNVGcall *call, uint32_t descript
   pipelinekey.edgeAAShader = vk->flags & NVG_ANTIALIAS;
 
   vknvg_bindPipeline(vk, cmdBuffer, &pipelinekey);
-  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset, call->image);
+  vknvg_setUniforms(vk, vk->uniformDescriptorSet1[descriptor_offset], call->uniformOffset + (int)vk->batchUniformBaseBytes, call->image);
   vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipelineLayout, 0, 1, &vk->uniformDescriptorSet1[descriptor_offset], 0, nullptr);
 
-  const VkDeviceSize offsets[1] = {call->triangleOffset * sizeof(NVGvertex)};
+  const VkDeviceSize offsets[1] = {(vk->batchVertBase + call->triangleOffset) * sizeof(NVGvertex)};
   vkCmdBindVertexBuffers(cmdBuffer, 0, 1, &vk->vertexBuffer[currentFrame].buffer, offsets);
 
   vkCmdDraw(cmdBuffer, call->triangleCount, 1, 0, 0);
 }
 ///==================================================================================================================
+static int vknvg_createTextureInto(VKNVGcontext *vk, VKNVGtexture *tex, int type, int w, int h, int imageFlags, const unsigned char *data);
+
 static int vknvg_renderCreate(void *uptr) {
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
   VkDevice device = vk->createInfo.device;
@@ -1320,16 +1524,16 @@ static int vknvg_renderCreate(void *uptr) {
 
   vk->descLayout = vknvg_createDescriptorSetLayout(device, allocator);
   vk->pipelineLayout = vknvg_createPipelineLayout(device, vk->descLayout, allocator);
+
+  const unsigned char white_px[4] = {0xff, 0xff, 0xff, 0xff};
+  memset(&vk->dummyTexture, 0, sizeof(vk->dummyTexture));
+  if (!vknvg_createTextureInto(vk, &vk->dummyTexture, NVG_TEXTURE_RGBA, 1, 1, 0, white_px)) {
+    return 0;
+  }
   return 1;
 }
 
-static int vknvg_renderCreateTexture(void *uptr, int type, int w, int h, int imageFlags, const unsigned char *data) {
-  VKNVGcontext *vk = (VKNVGcontext *)uptr;
-  VKNVGtexture *tex = vknvg_allocTexture(vk);
-  if (!tex) {
-    return 0;
-  }
-
+static int vknvg_createTextureInto(VKNVGcontext *vk, VKNVGtexture *tex, int type, int w, int h, int imageFlags, const unsigned char *data) {
   VkDevice device = vk->createInfo.device;
   const VkAllocationCallbacks *allocator = vk->createInfo.allocator;
 
@@ -1462,6 +1666,18 @@ static int vknvg_renderCreateTexture(void *uptr, int type, int w, int h, int ima
     vknvg_InitTexture(vk->createInfo.cmdBuffer[currentFrame], vk->queue, tex);
   }
 
+  return 1;
+}
+
+static int vknvg_renderCreateTexture(void *uptr, int type, int w, int h, int imageFlags, const unsigned char *data) {
+  VKNVGcontext *vk = (VKNVGcontext *)uptr;
+  VKNVGtexture *tex = vknvg_allocTexture(vk);
+  if (!tex) {
+    return 0;
+  }
+  if (!vknvg_createTextureInto(vk, tex, type, w, h, imageFlags, data)) {
+    return 0;
+  }
   return vknvg_textureId(vk, tex);
 }
 static void vknvg_flushDeferredTextures(VKNVGcontext *vk) {
@@ -1498,6 +1714,9 @@ static int vknvg_renderUpdateTexture(void *uptr, int image, int x, int y, int w,
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
 
   VKNVGtexture *tex = vknvg_findTexture(vk, image);
+  if (tex == nullptr) {
+    return 0;
+  }
   vknvg_UpdateTexture(vk->createInfo.device, tex, x, y, w, h, data);
   return 1;
 }
@@ -1513,8 +1732,15 @@ static int vknvg_renderGetTextureSize(void *uptr, int image, int *w, int *h) {
 }
 static void vknvg_renderViewport(void *uptr, float width, float height, float devicePixelRatio) {
   VKNVGcontext *vk = (VKNVGcontext *)uptr;
-  // nvgBeginFrame: the caller has waited for the previous frame.
-  vknvg_flushDeferredTextures(vk);
+  // When not inside an explicit multi-pass host frame, nvgBeginFrame marks a
+  // fresh Vulkan frame where the caller has waited on the previous fence.
+  if (!vk->inHostFrame) {
+    vknvg_flushDeferredTextures(vk);
+    vknvg_flushDeferredResources(vk);
+    vk->frameVertBase = 0;
+    vk->frameUniformBase = 0;
+    vk->frameCallBase = 0;
+  }
   vk->view[0] = width;
   vk->view[1] = height;
 }
@@ -1544,14 +1770,32 @@ static void vknvg_renderFlush(void *uptr) {
   int i;
   if (vk->ncalls > 0) {
     VkFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    vknvg_UpdateBuffer(device, allocator, &vk->vertexBuffer[currentFrame], memoryProperties, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, flags, vk->verts, vk->nverts * sizeof(vk->verts[0]));
-    vknvg_UpdateBuffer(device, allocator, &vk->fragUniformBuffer[currentFrame], memoryProperties, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,flags, vk->uniforms, vk->nuniforms * vk->fragSize);
-    vknvg_UpdateBuffer(device, allocator, &vk->vertUniformBuffer[currentFrame], memoryProperties, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, flags, vk->view, sizeof(vk->view));
+    uint32_t vertBase = vk->inHostFrame ? vk->frameVertBase : 0;
+    uint32_t uniformBase = vk->inHostFrame ? vk->frameUniformBase : 0;
+    uint32_t callBase = vk->inHostFrame ? vk->frameCallBase : 0;
+
+    vknvg_AppendBuffer(vk, &vk->vertexBuffer[currentFrame], VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, flags,
+                       vk->verts, (uint32_t)(vk->nverts * sizeof(vk->verts[0])),
+                       65536u * (uint32_t)sizeof(NVGvertex), &vertBase, (uint32_t)sizeof(NVGvertex));
+    vknvg_AppendBuffer(vk, &vk->fragUniformBuffer[currentFrame], VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, flags,
+                       vk->uniforms, (uint32_t)(vk->nuniforms * vk->fragSize),
+                       2048u * (uint32_t)vk->fragSize, &uniformBase, (uint32_t)vk->fragSize);
+    if (!vk->vertUniformBuffer[currentFrame].initialised || !vk->inHostFrame || vk->frameCallBase == 0) {
+      vknvg_UpdateBuffer(device, allocator, &vk->vertUniformBuffer[currentFrame], memoryProperties, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, flags, vk->view, sizeof(vk->view));
+    }
     vk->currentPipeline = nullptr;
 
-    if (vk->ncalls > vk->cdescPool) {
-      vkDestroyDescriptorPool(device, vk->descPool, allocator);
-      vk->descPool = vknvg_createDescriptorPool(device, vk->ncalls * vk->createInfo.swapchainImageCount, allocator);
+    if (callBase + vk->ncalls > vk->cdescPool) {
+      if (vk->descPool != VK_NULL_HANDLE) {
+        if (vk->inHostFrame) {
+          vknvg_deferDescPool(vk, vk->descPool);
+        } else {
+          vkDestroyDescriptorPool(device, vk->descPool, allocator);
+        }
+        vk->descPool = VK_NULL_HANDLE;
+      }
+      uint32_t newCap = (uint32_t)vknvg_maxi((int)(callBase + vk->ncalls), vknvg_maxi((int)(vk->cdescPool * 2), 512));
+      vk->descPool = vknvg_createDescriptorPool(device, newCap * vk->createInfo.swapchainImageCount, allocator);
 
       VkDescriptorSetAllocateInfo alloc_info[1] = {
               {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, vk->descPool, 1, &vk->descLayout},
@@ -1559,30 +1803,39 @@ static void vknvg_renderFlush(void *uptr) {
 
       free(vk->uniformDescriptorSet1);
       free(vk->uniformDescriptorSet2);
-      vk->uniformDescriptorSet1 = (VkDescriptorSet *) calloc(vk->ncalls * vk->createInfo.swapchainImageCount, sizeof(VkDescriptorSet));
-      vk->uniformDescriptorSet2 = (VkDescriptorSet *) calloc(vk->ncalls * vk->createInfo.swapchainImageCount, sizeof(VkDescriptorSet));
+      vk->uniformDescriptorSet1 = (VkDescriptorSet *) calloc(newCap * vk->createInfo.swapchainImageCount, sizeof(VkDescriptorSet));
+      vk->uniformDescriptorSet2 = (VkDescriptorSet *) calloc(newCap * vk->createInfo.swapchainImageCount, sizeof(VkDescriptorSet));
 
-      for (i = 0; i < vk->ncalls * vk->createInfo.swapchainImageCount; i++) {
+      for (i = 0; i < (int)(newCap * vk->createInfo.swapchainImageCount); i++) {
         NVGVK_CHECK_RESULT(vkAllocateDescriptorSets(device, alloc_info, &vk->uniformDescriptorSet1[i]))
         NVGVK_CHECK_RESULT(vkAllocateDescriptorSets(device, alloc_info, &vk->uniformDescriptorSet2[i]))
       }
 
-      vk->cdescPool = vk->ncalls;
+      vk->cdescPool = newCap;
+      callBase = 0;
     }
 
-      uint32_t descriptor_offset = vk->cdescPool * currentFrame; //ensure descriptor sets dont clash
-      for (i = 0; i < vk->ncalls; i++) {
-          VKNVGcall *call = &vk->calls[i];
-          if (call->type == VKNVG_FILL) {
-              vknvg_fill(vk, call, descriptor_offset + i);
-          } else if (call->type == VKNVG_CONVEXFILL) {
-              vknvg_convexFill(vk, call, descriptor_offset + i);
-          } else if (call->type == VKNVG_STROKE) {
-              vknvg_stroke(vk, call, descriptor_offset + i);
-          } else if (call->type == VKNVG_TRIANGLES) {
-              vknvg_triangles(vk, call, descriptor_offset + i);
-          }
+    vk->batchVertBase = vertBase;
+    vk->batchUniformBaseBytes = uniformBase * (uint32_t)vk->fragSize;
+    uint32_t descriptor_offset = vk->cdescPool * currentFrame + callBase; // ensure descriptor sets don't clash
+    for (i = 0; i < (int)vk->ncalls; i++) {
+      VKNVGcall *call = &vk->calls[i];
+      if (call->type == VKNVG_FILL) {
+        vknvg_fill(vk, call, descriptor_offset + (uint32_t)i);
+      } else if (call->type == VKNVG_CONVEXFILL) {
+        vknvg_convexFill(vk, call, descriptor_offset + (uint32_t)i);
+      } else if (call->type == VKNVG_STROKE) {
+        vknvg_stroke(vk, call, descriptor_offset + (uint32_t)i);
+      } else if (call->type == VKNVG_TRIANGLES) {
+        vknvg_triangles(vk, call, descriptor_offset + (uint32_t)i);
       }
+    }
+
+    if (vk->inHostFrame) {
+      vk->frameVertBase = vertBase + (uint32_t)vk->nverts;
+      vk->frameUniformBase = uniformBase + (uint32_t)vk->nuniforms;
+      vk->frameCallBase = callBase + vk->ncalls;
+    }
   }
   // Reset calls
   vk->nverts = 0;
@@ -1630,10 +1883,10 @@ static void vknvg_renderFill(void *uptr, NVGpaint *paint, NVGcompositeOperationS
     VKNVGpath *copy = &vk->paths[call->pathOffset + i];
     const NVGpath *path = &paths[i];
     memset(copy, 0, sizeof(VKNVGpath));
-    if (path->nfill > 0) {
+#ifndef USE_TOPOLOGY_TRIANGLE_FAN
+    if (path->nfill > 2) {
       copy->fillOffset = offset;
       copy->fillCount = (path->nfill - 2) * 3;
-#ifndef USE_TOPOLOGY_TRIANGLE_FAN
       int j;
       for (j = 0; j < path->nfill -2; j++) {
         vk->verts[offset] = path->fill[0];
@@ -1641,12 +1894,15 @@ static void vknvg_renderFill(void *uptr, NVGpaint *paint, NVGcompositeOperationS
         vk->verts[offset+2] = path->fill[j+2];
         offset += 3;
       }
+    }
 #else
+    if (path->nfill > 0) {
+      copy->fillOffset = offset;
       copy->fillCount = path->nfill;
       memcpy(&vk->verts[offset], path->fill, sizeof(NVGvertex) * path->nfill);
       offset += path->nfill;
-#endif
     }
+#endif
     if (path->nstroke > 0) {
       copy->strokeOffset = offset;
       copy->strokeCount = path->nstroke;
@@ -1804,15 +2060,29 @@ static void vknvg_renderDelete(void *uptr) {
       vknvg_deleteTexture(vk, &vk->textures[i]);
     }
   }
+  vknvg_deleteTexture(vk, &vk->dummyTexture);
   vknvg_flushDeferredTextures(vk);
+  vknvg_flushDeferredResources(vk);
   free(vk->deferred);
   vk->deferred = nullptr;
   vk->cdeferred = 0;
+  free(vk->deferredBuffers);
+  vk->deferredBuffers = nullptr;
+  vk->cdeferredBuffers = 0;
+  free(vk->deferredDescPools);
+  vk->deferredDescPools = nullptr;
+  vk->cdeferredDescPools = 0;
 
   for (int i = 0; i < vk->createInfo.swapchainImageCount; i++) {
-    vknvg_destroyBuffer(device, allocator, &vk->vertexBuffer[i]);
-    vknvg_destroyBuffer(device, allocator, &vk->fragUniformBuffer[i]);
-    vknvg_destroyBuffer(device, allocator, &vk->vertUniformBuffer[i]);
+    if (vk->vertexBuffer != nullptr) {
+      vknvg_destroyBuffer(device, allocator, &vk->vertexBuffer[i]);
+    }
+    if (vk->fragUniformBuffer != nullptr) {
+      vknvg_destroyBuffer(device, allocator, &vk->fragUniformBuffer[i]);
+    }
+    if (vk->vertUniformBuffer != nullptr) {
+      vknvg_destroyBuffer(device, allocator, &vk->vertUniformBuffer[i]);
+    }
   }
 
   vkDestroyShaderModule(device, vk->fillVertShader, allocator);
@@ -1885,6 +2155,58 @@ error:
 }
 void nvgDeleteVk(NVGcontext *ctx) {
   nvgDeleteInternal(ctx);
+}
+
+void vknvgBeginHostFrame(NVGcontext *ctx) {
+  if (ctx == nullptr) return;
+  NVGparams *params = nvgInternalParams(ctx);
+  if (params == nullptr || params->userPtr == nullptr) return;
+  VKNVGcontext *vk = (VKNVGcontext *)params->userPtr;
+  vknvg_flushDeferredTextures(vk);
+  vknvg_flushDeferredResources(vk);
+  vk->inHostFrame = 1;
+  vk->frameVertBase = 0;
+  vk->frameUniformBase = 0;
+  vk->frameCallBase = 0;
+  vk->nRoundedClips = 0;
+  vk->shadowMode = VKNVG_SHADOW_NONE;
+}
+
+void vknvgEndHostFrame(NVGcontext *ctx) {
+  if (ctx == nullptr) return;
+  NVGparams *params = nvgInternalParams(ctx);
+  if (params == nullptr || params->userPtr == nullptr) return;
+  VKNVGcontext *vk = (VKNVGcontext *)params->userPtr;
+  vk->inHostFrame = 0;
+  vk->nRoundedClips = 0;
+  vk->shadowMode = VKNVG_SHADOW_NONE;
+}
+
+void vknvgSetRoundedClip(NVGcontext *ctx, int count, const VKNVGRoundedClip *clips) {
+  if (ctx == nullptr) return;
+  NVGparams *params = nvgInternalParams(ctx);
+  if (params == nullptr || params->userPtr == nullptr) return;
+  VKNVGcontext *vk = (VKNVGcontext *)params->userPtr;
+  if (count <= 0 || clips == nullptr) {
+    vk->nRoundedClips = 0;
+    return;
+  }
+  int n = count > 2 ? 2 : count;
+  memcpy(vk->roundedClips, clips, sizeof(VKNVGRoundedClip) * (size_t)n);
+  vk->nRoundedClips = n;
+}
+
+void vknvgSetShadowMode(NVGcontext *ctx, int mode, const float radii[4]) {
+  if (ctx == nullptr) return;
+  NVGparams *params = nvgInternalParams(ctx);
+  if (params == nullptr || params->userPtr == nullptr) return;
+  VKNVGcontext *vk = (VKNVGcontext *)params->userPtr;
+  vk->shadowMode = mode;
+  if (radii != nullptr) {
+    memcpy(vk->shadowRadii, radii, sizeof(float) * 4);
+  } else {
+    memset(vk->shadowRadii, 0, sizeof(float) * 4);
+  }
 }
 
 #if !defined(__cplusplus) || defined(NANOVG_VK_NO_nullptrPTR)

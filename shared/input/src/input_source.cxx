@@ -124,6 +124,51 @@ KeyTranslation BasicKeymap::translate(KeyCode key, KeyAction action,
   case KeyCode::Tab:
     out.keysym = 0xFF09U;
     return out;
+  case KeyCode::Insert:
+    out.keysym = 0xFF63U;
+    return out;
+  case KeyCode::Delete:
+    out.keysym = 0xFFFFU;
+    return out;
+  case KeyCode::Home:
+    out.keysym = 0xFF50U;
+    return out;
+  case KeyCode::Left:
+    out.keysym = 0xFF51U;
+    return out;
+  case KeyCode::Up:
+    out.keysym = 0xFF52U;
+    return out;
+  case KeyCode::Right:
+    out.keysym = 0xFF53U;
+    return out;
+  case KeyCode::Down:
+    out.keysym = 0xFF54U;
+    return out;
+  case KeyCode::PageUp:
+    out.keysym = 0xFF55U;
+    return out;
+  case KeyCode::PageDown:
+    out.keysym = 0xFF56U;
+    return out;
+  case KeyCode::End:
+    out.keysym = 0xFF57U;
+    return out;
+  case KeyCode::F1:
+  case KeyCode::F2:
+  case KeyCode::F3:
+  case KeyCode::F4:
+  case KeyCode::F5:
+  case KeyCode::F6:
+  case KeyCode::F7:
+  case KeyCode::F8:
+  case KeyCode::F9:
+  case KeyCode::F10:
+  case KeyCode::F11:
+  case KeyCode::F12:
+    out.keysym =
+        0xFFBEU + static_cast<std::uint32_t>(code - static_cast<std::uint16_t>(KeyCode::F1));
+    return out;
   default:
     out.keysym = static_cast<std::uint32_t>(key);
     return out;
@@ -137,6 +182,48 @@ KeyTranslation BasicKeymap::translate(KeyCode key, KeyAction action,
 KeyTranslation BasicKeymap::process_key(KeyCode key, std::uint32_t /*native_code*/,
                                         KeyAction action) {
   std::lock_guard lock(m_Mutex);
+  const bool pressed = (action != KeyAction::Released);
+  auto update_lr = [&](std::uint8_t key_bit, std::uint8_t pair_mask,
+                       std::uint32_t mod_bit) {
+    if (pressed) {
+      m_HeldModKeys |= key_bit;
+    } else {
+      m_HeldModKeys &= static_cast<std::uint8_t>(~key_bit);
+    }
+    if ((m_HeldModKeys & pair_mask) != 0) {
+      m_Modifiers |= mod_bit;
+    } else {
+      m_Modifiers &= ~mod_bit;
+    }
+  };
+  switch (key) {
+  case KeyCode::LeftShift:
+    update_lr(1U << 0, (1U << 0) | (1U << 1), ModShift);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::RightShift:
+    update_lr(1U << 1, (1U << 0) | (1U << 1), ModShift);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::LeftControl:
+    update_lr(1U << 2, (1U << 2) | (1U << 3), ModControl);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::RightControl:
+    update_lr(1U << 3, (1U << 2) | (1U << 3), ModControl);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::LeftAlt:
+    update_lr(1U << 4, (1U << 4) | (1U << 5), ModAlt);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::RightAlt:
+    update_lr(1U << 5, (1U << 4) | (1U << 5), ModAlt);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::LeftSuper:
+    update_lr(1U << 6, (1U << 6) | (1U << 7), ModSuper);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  case KeyCode::RightSuper:
+    update_lr(1U << 7, (1U << 6) | (1U << 7), ModSuper);
+    return KeyTranslation{0, {}, m_Modifiers, 0};
+  default:
+    break;
+  }
   KeyTranslation out = translate(key, action, m_Modifiers);
   out.modifiers = m_Modifiers;
   return out;
@@ -144,6 +231,7 @@ KeyTranslation BasicKeymap::process_key(KeyCode key, std::uint32_t /*native_code
 
 void BasicKeymap::release_all_keys() {
   std::lock_guard lock(m_Mutex);
+  m_HeldModKeys = 0;
   m_Modifiers &= (ModCapsLock | ModNumLock);
 }
 

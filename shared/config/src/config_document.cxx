@@ -298,15 +298,21 @@ ConfigDocument::get_string_list(std::string_view section,
   std::vector<std::string> out;
   std::string cur;
   bool in_quotes = false;
+  bool escaped = false;
   for (std::size_t i = 0; i < raw.size(); ++i) {
     const char c = raw[i];
-    if (c == '"') {
+    if (escaped) {
+      cur.push_back(c);
+      escaped = false;
+    } else if (c == '\\' && in_quotes) {
+      cur.push_back(c);
+      escaped = true;
+    } else if (c == '"') {
       in_quotes = !in_quotes;
       cur.push_back(c);
     } else if (c == ',' && !in_quotes) {
-      std::string item = unquote(cur);
-      if (!item.empty()) {
-        out.push_back(std::move(item));
+      if (!trim(cur).empty()) {
+        out.push_back(unquote(cur));
       }
       cur.clear();
     } else {

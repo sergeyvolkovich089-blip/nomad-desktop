@@ -5,6 +5,7 @@
 
 #include <xkbcommon/xkbcommon.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 
@@ -44,13 +45,17 @@ public:
     if (evdev != 0) {
       const xkb_keycode_t code = evdev + 8;
       // Translate with the state before the key changes it (xkb convention).
+      const std::uint32_t mods_before = modifiers_locked();
       out.keysym = xkb_state_key_get_one_sym(m_State, code);
-      if (action != KeyAction::Released) {
+      if (action != KeyAction::Released &&
+          (mods_before & (ModControl | ModAlt | ModSuper)) == 0) {
         char buf[64]{};
         const int n = xkb_state_key_get_utf8(m_State, code, buf, sizeof(buf));
         // No control characters (Ctrl+C etc. are shortcuts, not text).
         if (n > 0 && static_cast<unsigned char>(buf[0]) >= 0x20U && buf[0] != 0x7F) {
-          out.utf8.assign(buf, static_cast<std::size_t>(n));
+          const std::size_t len =
+              std::min(static_cast<std::size_t>(n), sizeof(buf) - 1);
+          out.utf8.assign(buf, len);
         }
       }
       if (action != KeyAction::Repeat) {

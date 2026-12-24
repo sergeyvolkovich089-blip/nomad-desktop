@@ -120,10 +120,18 @@ DatatypeRegistry::decode_rgba(const LoadedDatatype &dt,
     return std::nullopt;
   }
   DecodedRgba out;
-  auto alloc_cb = [](size_t n, void *ctx) -> uint8_t * {
-    auto *vec = static_cast<std::vector<std::uint8_t> *>(ctx);
-    vec->resize(n);
-    return vec->empty() ? nullptr : vec->data();
+  auto alloc_cb = [](size_t n, void *ctx) noexcept -> uint8_t * {
+    constexpr size_t kMaxDecodedBytes = 256ULL * 1024ULL * 1024ULL;
+    if (n == 0 || n > kMaxDecodedBytes) {
+      return nullptr;
+    }
+    try {
+      auto *vec = static_cast<std::vector<std::uint8_t> *>(ctx);
+      vec->resize(n);
+      return vec->empty() ? nullptr : vec->data();
+    } catch (...) {
+      return nullptr;
+    }
   };
   uint32_t w = 0, h = 0;
   if (dt.vtable->decode_rgba(bytes.data(), bytes.size(), &w, &h, alloc_cb,

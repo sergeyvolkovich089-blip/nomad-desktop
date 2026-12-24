@@ -191,7 +191,7 @@ std::string build_html(const ClockState &st) {
 
   char hhmm[16], hh[8], mm[8], sec[8], date_buf[64];
   std::snprintf(hhmm, sizeof(hhmm), "%02d:%02d", display_hour, tm.tm_min);
-  std::snprintf(hh, sizeof(hh), "%02d", tm.tm_hour);
+  std::snprintf(hh, sizeof(hh), "%02d", display_hour);
   std::snprintf(mm, sizeof(mm), "%02d", tm.tm_min);
   std::snprintf(sec, sizeof(sec), ":%02d", tm.tm_sec);
 
@@ -447,8 +447,12 @@ int main(int argc, char **argv) {
       state.remaining_sec = 0;
     } else if (id == "btn-add-1m" || id == "btn-add-5m" || id == "btn-add-15m") {
       const int add = (id == "btn-add-1m") ? 60 : (id == "btn-add-5m" ? 300 : 900);
+      if (state.countdown_done) {
+        state.target_sec = 0;
+        state.remaining_sec = 0;
+        state.countdown_done = false;
+      }
       state.countdown_mode = true;
-      state.countdown_done = false;
       state.target_sec += add;
       state.remaining_sec += add;
     } else {
@@ -477,19 +481,22 @@ int main(int argc, char **argv) {
     (void)conn.dispatch_pending();
 
     const auto now = std::chrono::steady_clock::now();
-    if (now - last_tick >= std::chrono::seconds(1)) {
-      last_tick = now;
+    const auto elapsed_s =
+        std::chrono::duration_cast<std::chrono::seconds>(now - last_tick);
+    if (elapsed_s.count() >= 1) {
+      const int delta = static_cast<int>(elapsed_s.count());
+      last_tick += elapsed_s;
       if (state.timer_running) {
         if (state.countdown_mode) {
-          if (state.remaining_sec > 1) {
-            --state.remaining_sec;
+          if (state.remaining_sec > delta) {
+            state.remaining_sec -= delta;
           } else {
             state.remaining_sec = 0;
             state.timer_running = false;
             state.countdown_done = true;
           }
         } else {
-          ++state.elapsed_sec;
+          state.elapsed_sec += delta;
         }
       }
       repaint();

@@ -140,10 +140,27 @@ bool WorkspaceManager::remove_board(WorkspaceId id) {
     return false;
   }
 
-  // Relocate any windows from the removed board to the first non-removed board
-  const WorkspaceId fallback = (id == 0) ? 1 : (id - 1);
+  // Relocate any windows from the removed board to a non-locked fallback board
+  std::optional<WorkspaceId> fallback;
+  for (std::size_t i = id; i > 0; --i) {
+    if (!m_Workspaces[i - 1].is_locked()) {
+      fallback = static_cast<WorkspaceId>(i - 1);
+      break;
+    }
+  }
+  if (!fallback.has_value()) {
+    for (std::size_t i = id + 1; i < m_Workspaces.size(); ++i) {
+      if (!m_Workspaces[i].is_locked()) {
+        fallback = static_cast<WorkspaceId>(i);
+        break;
+      }
+    }
+  }
+  if (!fallback.has_value()) {
+    return false;
+  }
   for (const auto wid : m_Workspaces[id].windows) {
-    m_Workspaces[fallback].windows.push_back(wid);
+    m_Workspaces[*fallback].windows.push_back(wid);
   }
   m_Workspaces.erase(m_Workspaces.begin() + static_cast<std::ptrdiff_t>(id));
 

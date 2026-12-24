@@ -333,12 +333,15 @@ Connection::submit_state_snapshot(std::uint64_t snapshot_id,
     auto region = m_ShmAllocator->allocate(reply.state_bytes.size(),
                                            "giraffa-state-snap");
     if (region.valid()) {
-      std::memcpy(region.data(), reply.state_bytes.data(),
-                  reply.state_bytes.size());
-      handles.push_back(region.duplicate_handle());
-      handle_idx = 0;
-      state_size = static_cast<std::uint64_t>(reply.state_bytes.size());
-      use_shm = true;
+      auto dup = region.duplicate_handle();
+      if (dup.valid()) {
+        std::memcpy(region.data(), reply.state_bytes.data(),
+                    reply.state_bytes.size());
+        handles.push_back(std::move(dup));
+        handle_idx = 0;
+        state_size = static_cast<std::uint64_t>(reply.state_bytes.size());
+        use_shm = true;
+      }
     }
   }
 
@@ -453,6 +456,9 @@ ipc::TransportStatus Connection::poll_once(std::int32_t timeout_ms) {
   ipc::Packet pkt;
   const auto st = m_Channel->recv(pkt, timeout_ms);
   if (st != ipc::TransportStatus::Ok) {
+    if (st == ipc::TransportStatus::Closed) {
+      m_Channel->close();
+    }
     return st;
   }
 

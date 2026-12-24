@@ -233,6 +233,18 @@ public:
   /// Removes all semantic object actions registered by `client` (on disconnect).
   void unregister_client_actions(ClientId client);
 
+  /// Host-side teardown of a surface (e.g. when a client disconnects without
+  /// sending DestroySurface). Frees bindings, transfers, snapshots and window.
+  void destroy_surface_host(SurfaceId id);
+
+  /// Queues a ServerMessage::SurfaceClosed notification to the owning client
+  /// (used when the WM or shell closes a window via hotkey or panel button).
+  void notify_surface_closed(SurfaceId id);
+
+  /// Emits ConfigureSurface for any Giraffa native surface whose content size
+  /// or focus/maximized state changed since the last ConfigureSurface sent.
+  void sync_native_configures(std::vector<RoutedPacket> &out_routed);
+
   /// Moves packets produced outside of handle_client_packet_routed()/input
   /// dispatch (snapshot requests, mode changes) into `out`.
   void drain_pending_outgoing(std::vector<RoutedPacket> &out);
@@ -309,6 +321,11 @@ private:
     protocol::SurfaceMode mode = protocol::SurfaceMode::Document;
     BufferId committed_buffer_id = 0;
     bool state_persistence = false;
+    bool has_last_cfg = false;
+    std::uint32_t last_cfg_w = 0;
+    std::uint32_t last_cfg_h = 0;
+    bool last_cfg_focused = false;
+    bool last_cfg_maximized = false;
 
     std::shared_ptr<PixelSurfaceContent> pixel_content;
     std::shared_ptr<DocumentSurfaceContent> document_content;
@@ -339,6 +356,7 @@ private:
     SurfaceId source_surface_id = 0;
     SurfaceId target_surface_id = 0;
     std::string object_uri;
+    bool accepted = false;
   };
 
   bool handle_client_packet_impl(ipc::Packet &&packet,

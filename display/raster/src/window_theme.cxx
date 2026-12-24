@@ -157,7 +157,7 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
           << "  --giraffa-on-win-primary: " << to_hex(win_primary_fg) << ";\n"
           << "  --giraffa-win-secondary: " << to_hex(win_secondary) << ";\n"
           << "  --giraffa-on-win-secondary: " << to_hex(win_secondary_fg) << ";\n"
-          << "  --giraffa-win-tint: " << layer(win_tint, fg, 0.12f) << ";\n"
+          << "  --giraffa-win-tint: " << layer(win_tint, win_primary, 0.22f) << ";\n"
           << "  --giraffa-win-accent-text: " << to_hex(win_accent_text) << ";\n"
           << "  --giraffa-ok-bg: " << to_hex(ok_bg) << ";\n"
           << "  --giraffa-ok-fg: " << to_hex(contrast_fg(ok_bg)) << ";\n"

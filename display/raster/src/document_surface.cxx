@@ -3,6 +3,7 @@
 #include <litehtml.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -735,14 +736,28 @@ public:
 
   void push_opacity(litehtml::uint_ptr hdc, float opacity) override {
     if (auto *canvas = reinterpret_cast<ICanvas2D *>(hdc)) {
-      canvas->save();
-      canvas->multiply_opacity(opacity);
+      const bool use_layer = opacity < 0.999f;
+      m_OpacityLayerStack.push_back(use_layer);
+      if (use_layer) {
+        canvas->push_layer(RectF{}, opacity);
+      } else {
+        canvas->save();
+      }
     }
   }
 
   void pop_opacity(litehtml::uint_ptr hdc) override {
     if (auto *canvas = reinterpret_cast<ICanvas2D *>(hdc)) {
-      canvas->restore();
+      bool was_layer = false;
+      if (!m_OpacityLayerStack.empty()) {
+        was_layer = m_OpacityLayerStack.back();
+        m_OpacityLayerStack.pop_back();
+      }
+      if (was_layer) {
+        canvas->pop_layer();
+      } else {
+        canvas->restore();
+      }
     }
   }
 
@@ -1019,18 +1034,31 @@ public:
   }
 
 private:
+  std::vector<bool> m_OpacityLayerStack;
   static constexpr litehtml::uint_ptr kSharedBit =
       litehtml::uint_ptr{1} << (sizeof(litehtml::uint_ptr) * 8 - 1);
+  static constexpr litehtml::uint_ptr kDocumentLocalBit =
+      litehtml::uint_ptr{1} << (sizeof(litehtml::uint_ptr) * 8 - 3);
 
-  static litehtml::uint_ptr encode_image_handle(bool shared,
-                                                ImageId id) noexcept {
-    return static_cast<litehtml::uint_ptr>(id) | (shared ? kSharedBit : 0);
+  litehtml::uint_ptr encode_image_handle(bool shared,
+                                         ImageId id) const noexcept {
+    if (shared) {
+      return static_cast<litehtml::uint_ptr>(id) | kSharedBit;
+    }
+    const litehtml::uint_ptr inst =
+        static_cast<litehtml::uint_ptr>(m_Owner.m_InstanceId & 0x1FFFFFFFULL)
+        << 32;
+    return kDocumentLocalBit | inst |
+           static_cast<litehtml::uint_ptr>(id & 0xFFFFFFFFULL);
   }
 
   static ImageId decode_image_handle(litehtml::uint_ptr h,
                                      bool &out_shared) noexcept {
     out_shared = (h & kSharedBit) != 0;
-    return static_cast<ImageId>(h & ~kSharedBit);
+    if (out_shared) {
+      return static_cast<ImageId>(h & ~kSharedBit);
+    }
+    return static_cast<ImageId>(h & 0xFFFFFFFFULL);
   }
 
   DocumentSurface &m_Owner;
@@ -1044,7 +1072,10 @@ private:
 DocumentSurface::DocumentSurface(FontEngine &font_engine,
                                  ResourceStore *shared_resources)
     : m_FontEngine(font_engine), m_SharedResources(shared_resources),
-      m_Container(std::make_unique<Container>(*this)) {}
+      m_Container(std::make_unique<Container>(*this)) {
+  static std::atomic<std::uint64_t> s_NextInstanceId{1};
+  m_InstanceId = s_NextInstanceId.fetch_add(1, std::memory_order_relaxed);
+}
 
 DocumentSurface::~DocumentSurface() = default;
 
@@ -1304,6 +1335,8 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
     m_Document->root()->compute_styles(true);
   }
 
+  m_ScrollX = 0.0f;
+  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
@@ -1326,6 +1359,8 @@ bool DocumentSurface::set_slot_html(std::string_view slot_name,
   apply_translations();
   m_Document->root()->compute_styles(true);
   m_Document->invalidate_layout_cache();
+  m_ScrollX = 0.0f;
+  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
@@ -1366,6 +1401,8 @@ bool DocumentSurface::update_presentation_state(std::string_view object_uri,
 
   m_Document->root()->compute_styles(true);
   m_Document->invalidate_layout_cache();
+  m_ScrollX = 0.0f;
+  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
@@ -1601,8 +1638,9 @@ const DisplayList &DocumentSurface::ensure_display_list() {
       const float track_w = 6.0f;
       const float track_x = vw - track_w - 3.0f;
       const float track_h = vh - 8.0f;
-      const float thumb_h =
-          std::max(24.0f, track_h * (vh / std::max(vh, m_ContentHeight)));
+      const float thumb_h = std::min(
+          track_h,
+          std::max(24.0f, track_h * (vh / std::max(vh, m_ContentHeight))));
       const float max_scroll = std::max(1.0f, m_ContentHeight - vh);
       const float frac = std::clamp(m_ScrollY / max_scroll, 0.0f, 1.0f);
       const float thumb_y = 4.0f + frac * (track_h - thumb_h);

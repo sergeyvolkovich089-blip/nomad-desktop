@@ -364,6 +364,9 @@ public:
   current_highlight() const noexcept {
     return m_Highlight;
   }
+  [[nodiscard]] const InputExpectation &active_expectation() const noexcept {
+    return m_ActiveExpectation;
+  }
 
   // ---- Compositing ----
   /// `screen`: the whole screen in scene coordinates when the canvas is moved

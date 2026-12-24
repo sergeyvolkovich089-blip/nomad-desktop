@@ -1,13 +1,30 @@
 #include <giraffa/vfs/trash_policy.hxx>
 
 #include <atomic>
+#include <chrono>
 #include <utility>
 
 namespace giraffa::vfs {
 
 namespace {
 
+std::string_view strip_trailing_slashes(std::string_view path) {
+  while (path.size() > 1 && path.back() == '/') {
+    path.remove_suffix(1);
+  }
+  return path;
+}
+
+std::string parent_dir_str(std::string_view path) {
+  path = strip_trailing_slashes(path);
+  const std::size_t pos = path.rfind('/');
+  if (pos == std::string_view::npos) return {};
+  if (pos == 0) return "/";
+  return std::string(path.substr(0, pos));
+}
+
 std::string basename_str(std::string_view path) {
+  path = strip_trailing_slashes(path);
   const std::size_t pos = path.rfind('/');
   return (pos == std::string_view::npos) ? std::string(path)
                                          : std::string(path.substr(pos + 1));
@@ -24,10 +41,23 @@ public:
   std::string_view policy_name() const noexcept override { return "suffix"; }
 
   std::optional<TrashedItem> move_to_trash(std::string_view path) override {
-    if (!m_Vfs.exists(path) || is_trashed(path)) {
+    path = strip_trailing_slashes(path);
+    if (path.empty() || path == "/" || !m_Vfs.exists(path) || is_trashed(path)) {
       return std::nullopt;
     }
     std::string dst = std::string(path) + m_Suffix;
+    if (m_Vfs.exists(dst)) {
+      for (std::uint64_t n = 1; n < 10000; ++n) {
+        std::string cand = std::string(path) + "." + std::to_string(n) + m_Suffix;
+        if (!m_Vfs.exists(cand)) {
+          dst = std::move(cand);
+          break;
+        }
+      }
+      if (m_Vfs.exists(dst)) {
+        return std::nullopt;
+      }
+    }
     if (!m_Vfs.rename(path, dst)) {
       return std::nullopt;
     }
@@ -40,7 +70,7 @@ public:
   }
 
   bool restore(const TrashedItem &item) override {
-    if (!m_Vfs.exists(item.storage_path)) {
+    if (!m_Vfs.exists(item.storage_path) || m_Vfs.exists(item.original_path)) {
       return false;
     }
     return m_Vfs.rename(item.storage_path, item.original_path);
@@ -161,15 +191,30 @@ public:
   std::string_view policy_name() const noexcept override { return "vault"; }
 
   std::optional<TrashedItem> move_to_trash(std::string_view path) override {
-    if (!m_Vfs.exists(path)) {
+    path = strip_trailing_slashes(path);
+    if (path.empty() || path == "/" || !m_Vfs.exists(path) || is_trashed(path)) {
       return std::nullopt;
     }
     m_Vfs.mkdir_p(m_VaultDir);
-    const std::uint64_t id = s_Counter.fetch_add(1, std::memory_order_relaxed);
     const std::string name = basename_str(path);
-    const std::string dst =
-        m_VaultDir + "/" + std::to_string(id) + "_" + name;
-    if (!m_Vfs.rename(path, dst)) {
+    if (name.empty()) {
+      return std::nullopt;
+    }
+    const auto ts = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    std::string dst;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+      const std::uint64_t id = s_Counter.fetch_add(1, std::memory_order_relaxed);
+      std::string cand = m_VaultDir + "/" + std::to_string(ts) + "_" +
+                         std::to_string(id) + "_" + name;
+      if (!m_Vfs.exists(cand) && !m_Vfs.exists(cand + ".meta")) {
+        dst = std::move(cand);
+        break;
+      }
+    }
+    if (dst.empty() || !m_Vfs.rename(path, dst)) {
       return std::nullopt;
     }
 
@@ -189,7 +234,7 @@ public:
   }
 
   bool restore(const TrashedItem &item) override {
-    if (!m_Vfs.exists(item.storage_path)) {
+    if (!m_Vfs.exists(item.storage_path) || m_Vfs.exists(item.original_path)) {
       return false;
     }
     const bool ok = m_Vfs.rename(item.storage_path, item.original_path);
@@ -204,11 +249,12 @@ public:
   }
 
   std::vector<TrashedItem>
-  list_trashed(std::string_view /*dir_path*/) const override {
+  list_trashed(std::string_view dir_path) const override {
     std::vector<TrashedItem> out;
     if (!m_Vfs.exists(m_VaultDir)) {
       return out;
     }
+    const std::string filter_dir(strip_trailing_slashes(dir_path));
     for (const auto &e : m_Vfs.list_dir(m_VaultDir)) {
       if (e.name.ends_with(".meta")) {
         continue;
@@ -223,6 +269,9 @@ public:
       } else {
         item.original_path = e.full_path;
         item.display_name = e.name;
+      }
+      if (!filter_dir.empty() && parent_dir_str(item.original_path) != filter_dir) {
+        continue;
       }
       out.push_back(std::move(item));
     }

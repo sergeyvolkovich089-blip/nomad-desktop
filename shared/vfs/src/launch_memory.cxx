@@ -298,8 +298,10 @@ std::optional<ProjectSnapshot> ProjectSnapshot::parse(std::string_view text) {
   snap.board_object_uris = doc.get_string_list("project", "board_objects");
   snap.shelf_object_uris = doc.get_string_list("project", "shelf_objects");
 
-  const auto count =
-      std::max<std::int64_t>(0, doc.get_int_or("project", "native_window_count", 0));
+  const auto max_sections = static_cast<std::int64_t>(doc.sections().size());
+  const auto count = std::min<std::int64_t>(
+      max_sections,
+      std::max<std::int64_t>(0, doc.get_int_or("project", "native_window_count", 0)));
   for (std::int64_t i = 0; i < count; ++i) {
     const std::string sec = "window." + std::to_string(i);
     if (!doc.has(sec, "app_id")) {
@@ -312,8 +314,10 @@ std::optional<ProjectSnapshot> ProjectSnapshot::parse(std::string_view text) {
     w.mode = mode_from_string(doc.get_string_or(sec, "mode", "window"));
     w.x = static_cast<std::int32_t>(doc.get_int_or(sec, "x", 0));
     w.y = static_cast<std::int32_t>(doc.get_int_or(sec, "y", 0));
-    w.width = static_cast<std::uint32_t>(doc.get_int_or(sec, "width", 520));
-    w.height = static_cast<std::uint32_t>(doc.get_int_or(sec, "height", 400));
+    w.width = static_cast<std::uint32_t>(
+        std::max<std::int64_t>(0, doc.get_int_or(sec, "width", 520)));
+    w.height = static_cast<std::uint32_t>(
+        std::max<std::int64_t>(0, doc.get_int_or(sec, "height", 400)));
     w.tabs = doc.get_string_list(sec, "tabs");
     w.state_schema = doc.get_string_or(sec, "state_schema", "");
     if (doc.has(sec, "state_payload_b64")) {

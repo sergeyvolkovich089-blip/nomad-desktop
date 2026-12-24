@@ -70,6 +70,9 @@ struct CursorChanged {
 struct ToplevelCommitted {
   raster::SurfaceId id = 0;
   PixelCopy pixels;
+  /// True when a compositor-initiated resize configure has not been acked yet
+  /// (so this commit is an in-flight frame from before the resize).
+  bool configure_pending = false;
 };
 struct ToplevelTitleChanged {
   raster::SurfaceId id = 0;

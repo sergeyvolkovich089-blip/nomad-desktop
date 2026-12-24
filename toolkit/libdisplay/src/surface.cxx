@@ -1,6 +1,7 @@
 #include <giraffa/display/connection.hxx>
 #include <giraffa/display/surface.hxx>
 
+#include <limits>
 #include <utility>
 
 namespace giraffa::display {
@@ -387,10 +388,13 @@ Surface::allocate_pixel_buffer(std::uint32_t width, std::uint32_t height,
     return std::nullopt;
   }
   const std::uint32_t bpp = bytes_per_pixel(format);
-  if (bpp == 0) {
+  if (bpp == 0 || width > std::numeric_limits<std::uint32_t>::max() / bpp) {
     return std::nullopt;
   }
   const std::uint32_t stride = width * bpp;
+  if (stride > std::numeric_limits<std::size_t>::max() / height) {
+    return std::nullopt;
+  }
   const std::size_t total_bytes =
       static_cast<std::size_t>(stride) * static_cast<std::size_t>(height);
 

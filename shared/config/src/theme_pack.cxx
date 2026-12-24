@@ -78,6 +78,8 @@ ThemePack::make_template_vars(std::string_view app_id,
       {"muted_fg", tokens.muted_fg},
       {"border", tokens.border},
       {"accent", tokens.accent},
+      {"btn_minimize_bg", tokens.btn_minimize_bg},
+      {"btn_minimize_fg", tokens.btn_minimize_fg},
       {"btn_maximize_bg", tokens.btn_maximize_bg},
       {"btn_maximize_fg", tokens.btn_maximize_fg},
       {"btn_close_bg", tokens.btn_close_bg},
@@ -94,6 +96,12 @@ ThemePack::make_template_vars(std::string_view app_id,
 
 bool ThemePack::load(std::string_view themes_dir, std::string_view theme_name,
                      ThemePack &out) {
+  if (theme_name.empty() || theme_name == "." || theme_name == ".." ||
+      theme_name.find('/') != std::string_view::npos ||
+      theme_name.find('\\') != std::string_view::npos ||
+      theme_name.find('\0') != std::string_view::npos) {
+    return false;
+  }
   const std::filesystem::path root(themes_dir);
   const std::filesystem::path tdir = root / theme_name;
   const std::filesystem::path bdir = root / "base";
@@ -128,14 +136,17 @@ ThemePack::list_available_themes(std::string_view themes_dir) {
   std::error_code ec;
   for (const auto &entry :
        std::filesystem::directory_iterator(std::filesystem::path(themes_dir), ec)) {
-    if (ec || !entry.is_directory(ec)) {
+    std::error_code entry_ec;
+    if (!entry.is_directory(entry_ec) || entry_ec) {
       continue;
     }
     const std::string dir_name = entry.path().filename().string();
     if (dir_name == "base") {
       continue;
     }
-    if (std::filesystem::exists(entry.path() / "theme.conf", ec)) {
+    entry_ec.clear();
+    if (std::filesystem::exists(entry.path() / "theme.conf", entry_ec) &&
+        !entry_ec) {
       names.push_back(dir_name);
     }
   }

@@ -221,6 +221,11 @@ CompositorScene::create_window(const WindowCreateParams &params,
   win->geometry = params.geometry;
   win->scale_factor = params.scale_factor;
   win->want_raw_input = params.want_raw_input;
+  win->color_override = params.color_override;
+  const bool give_focus =
+      (params.role != protocol::SurfaceRole::Desktop &&
+       params.role != protocol::SurfaceRole::Popup && m_FocusedWindow == 0);
+  win->focused = give_focus;
   win->content = std::move(content);
 
   if (win->content) {
@@ -238,7 +243,7 @@ CompositorScene::create_window(const WindowCreateParams &params,
     m_ZOrder.insert(m_ZOrder.begin(), params.id);
   } else {
     m_ZOrder.push_back(params.id);
-    if (m_FocusedWindow == 0) {
+    if (give_focus) {
       m_FocusedWindow = params.id;
     }
   }
@@ -258,7 +263,26 @@ void CompositorScene::destroy_window(SurfaceId id) {
   if (m_ActiveExpectation.surface_id == id) {
     clear_input_expectation();
   }
-  cancel_active_grab();
+  if (m_ContextMenu.open && m_ContextMenu.source_surface_id == id) {
+    m_ContextMenu = {};
+  }
+  bool grab_refs_id = false;
+  if (const auto *wm = std::get_if<WindowMoveGrab>(&m_Grab)) {
+    grab_refs_id = (wm->window_id == id);
+  } else if (const auto *wr = std::get_if<WindowResizeGrab>(&m_Grab)) {
+    grab_refs_id = (wr->window_id == id);
+  } else if (const auto *pd = std::get_if<PendingDragGrab>(&m_Grab)) {
+    grab_refs_id = (pd->source_surface_id == id);
+  } else if (std::holds_alternative<LiveDragGrab>(m_Grab)) {
+    grab_refs_id =
+        (m_ActiveDrag.has_value() && m_ActiveDrag->source_surface_id == id);
+  } else if (const auto *cg = std::get_if<ClientButtonGrab>(&m_Grab)) {
+    grab_refs_id = (cg->window_id == id);
+  }
+  if (grab_refs_id ||
+      (m_ActiveDrag.has_value() && m_ActiveDrag->source_surface_id == id)) {
+    cancel_active_grab();
+  }
 }
 
 Window *CompositorScene::find_window(SurfaceId id) noexcept {
@@ -463,7 +487,8 @@ void CompositorScene::update_presentation_state(std::string_view object_uri,
 Window *CompositorScene::hit_test(float x, float y) noexcept {
   for (auto it = m_ZOrder.rbegin(); it != m_ZOrder.rend(); ++it) {
     auto *w = find_window(*it);
-    if (w != nullptr && w->interactive && rect_contains(w->geometry, x, y)) {
+    if (w != nullptr && w->visible && w->interactive &&
+        rect_contains(w->geometry, x, y)) {
       return w;
     }
   }
@@ -485,8 +510,24 @@ void CompositorScene::update_cursor_for_hover(const Window *hit, float wx,
     return;
   }
   if (hit == nullptr) {
+    m_WhoLine.clear();
     m_EffectiveCursor = input::CursorShape::Default;
     return;
+  }
+
+  const RectF cr = hit->content_rect_local();
+  if (!rect_contains(cr, wx, wy) && hit->chrome) {
+    // Header buttons, tabs, and titlebar widgets win over resize edges on click.
+    auto over = [&](std::string_view id) {
+      const RectF r = hit->chrome->element_rect(id);
+      return !r.empty() && rect_contains(r, wx, wy);
+    };
+    if (over("wm-btn-close") || over("wm-btn-maximize") ||
+        over("wm-btn-minimize") ||
+        (hit->tabs.size() > 1 && hit->chrome->hit_test_tab(wx, wy).has_value())) {
+      m_EffectiveCursor = input::CursorShape::Pointer;
+      return;
+    }
   }
 
   const std::uint8_t edges = detect_resize_edges(*hit, wx, wy);
@@ -495,7 +536,6 @@ void CompositorScene::update_cursor_for_hover(const Window *hit, float wx,
     return;
   }
 
-  const RectF cr = hit->content_rect_local();
   if (!rect_contains(cr, wx, wy)) {
     m_EffectiveCursor = input::CursorShape::Default;
     return;
@@ -710,6 +750,7 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
   m_Highlight.reset();
 
   if (hit == nullptr) {
+    m_WhoLine.clear();
     m_EffectiveCursor = input::CursorShape::Default;
     return;
   }
@@ -853,6 +894,36 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
       if (is_left) {
         const PendingDragGrab copy = *pd;
         m_Grab = GrabNone{};
+        if (m_ActiveExpectation.active()) {
+          if (auto *w = find_window(copy.source_surface_id)) {
+            const float wx = ev.x - w->geometry.x;
+            const float wy = ev.y - w->geometry.y;
+            const RectF cr = w->content_rect_local();
+            const objects::PresentationHitEntry *pres_hit = nullptr;
+            if (copy.from_chrome && w->chrome) {
+              if (auto snap = w->chrome->presentation_snapshot()) {
+                pres_hit = snap->hit_test_presentation(wx, wy);
+              }
+            } else if (!copy.from_chrome && w->content) {
+              if (auto snap = w->content->presentation_snapshot()) {
+                pres_hit = snap->hit_test_presentation(wx - cr.x, wy - cr.y);
+              }
+            }
+            if (pres_hit != nullptr && pres_hit->presentation.has_value()) {
+              if (auto match = m_Types.match_or_translate(
+                      *pres_hit->presentation,
+                      m_ActiveExpectation.accepted_types)) {
+                out.emplace_back(ScenePresentationPicked{
+                    m_ActiveExpectation.surface_id,
+                    m_ActiveExpectation.expectation_id, w->id,
+                    std::move(match->presentation),
+                    std::move(match->translated_from_type)});
+                clear_input_expectation();
+                return;
+              }
+            }
+          }
+        }
         if (copy.from_chrome && !copy.widget_id.empty()) {
           if (auto *w = find_window(copy.source_surface_id); w && w->chrome) {
             (void)w->chrome->on_pointer_button(false, ev.x - w->geometry.x,
@@ -864,8 +935,16 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
         } else if (auto *w = find_window(copy.source_surface_id);
                    w && w->content) {
           const RectF cr = w->content_rect_screen();
+          const float cx = ev.x - cr.x;
+          const float cy = ev.y - cr.y;
+          if (wants_raw_pointer(*w)) {
+            out.emplace_back(SceneRawInputEvent{
+                w->id,
+                input::PointerButtonEvent{ev.button, ev.action, cx, cy,
+                                          ev.modifiers, ev.timestamp_ns}});
+          }
           for (auto &ui : w->content->on_pointer_button(
-                   ev.button, false, ev.x - cr.x, ev.y - cr.y, ev.modifiers)) {
+                   ev.button, false, cx, cy, ev.modifiers)) {
             out.emplace_back(SceneUiEvent{w->id, std::move(ui)});
           }
         }
@@ -891,6 +970,28 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
       if (ev.button == cg->button) {
         const SurfaceId captured_id = cg->window_id;
         m_Grab = GrabNone{};
+        if (is_left && m_ActiveExpectation.active()) {
+          if (auto *w = find_window(captured_id); w && w->content) {
+            const RectF cr = w->content_rect_screen();
+            if (auto snap = w->content->presentation_snapshot()) {
+              const auto *pres_hit =
+                  snap->hit_test_presentation(ev.x - cr.x, ev.y - cr.y);
+              if (pres_hit != nullptr && pres_hit->presentation.has_value()) {
+                if (auto match = m_Types.match_or_translate(
+                        *pres_hit->presentation,
+                        m_ActiveExpectation.accepted_types)) {
+                  out.emplace_back(ScenePresentationPicked{
+                      m_ActiveExpectation.surface_id,
+                      m_ActiveExpectation.expectation_id, w->id,
+                      std::move(match->presentation),
+                      std::move(match->translated_from_type)});
+                  clear_input_expectation();
+                  return;
+                }
+              }
+            }
+          }
+        }
         if (auto *w = find_window(captured_id); w && w->content) {
           const RectF cr = w->content_rect_screen();
           const float cx = ev.x - cr.x;
@@ -1196,6 +1297,9 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
 
 void CompositorScene::handle_pointer_scroll(const input::PointerScrollEvent &ev,
                                             std::vector<SceneEvent> &out) {
+  if (m_ContextMenu.open) {
+    return;
+  }
   auto *hit = hit_test(ev.x, ev.y);
   if (hit == nullptr || !hit->content) {
     return;
@@ -1217,9 +1321,13 @@ void CompositorScene::handle_pointer_scroll(const input::PointerScrollEvent &ev,
 
 void CompositorScene::handle_key_event(const input::KeyInputEvent &ev,
                                        std::vector<SceneEvent> &out) {
-  // Global Escape cancels any active grab, live drag, or Genera expectation
+  // Global Escape cancels context menu, active grab, live drag, or Genera expectation
   if (ev.key == input::KeyCode::Escape &&
       ev.action == input::KeyAction::Pressed) {
+    if (m_ContextMenu.open) {
+      m_ContextMenu = {};
+      return;
+    }
     if (!std::holds_alternative<GrabNone>(m_Grab) || m_ActiveDrag.has_value() ||
         m_ActiveExpectation.active()) {
       cancel_active_grab();
@@ -1485,8 +1593,17 @@ void CompositorScene::cancel_active_grab() noexcept {
 void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas,
                                    std::optional<RectF> screen) {
   auto *w = find_window(id);
-  if (w == nullptr || w->geometry.empty()) {
+  if (w == nullptr || !w->visible || w->geometry.empty()) {
     return;
+  }
+
+  // Paint exterior window drop shadow before clipping to window geometry.
+  if (w->chrome && !w->maximized) {
+    canvas.save();
+    canvas.concat_transform(
+        Transform2D{1.0f, 0.0f, 0.0f, 1.0f, w->geometry.x, w->geometry.y});
+    w->chrome->paint_shadow(canvas);
+    canvas.restore();
   }
 
   canvas.save();
@@ -1583,7 +1700,11 @@ void CompositorScene::paint_context_menu(ICanvas2D &canvas,
                         ? m_ContextMenu.object.object_type
                         : m_ContextMenu.object.label;
   if (hdr.size() > 26) {
-    hdr = hdr.substr(0, 25) + "\xE2\x80\xA6";
+    std::size_t cut = 25;
+    while (cut > 0 && (static_cast<unsigned char>(hdr[cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    hdr = hdr.substr(0, cut) + "\xE2\x80\xA6";
   }
   {
     TextDrawParams tp;

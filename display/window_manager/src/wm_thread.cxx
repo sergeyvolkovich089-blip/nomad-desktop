@@ -88,8 +88,9 @@ void WindowManagerThread::post_tick(float dt_sec) {
 void WindowManagerThread::wait_idle() {
   std::unique_lock lock(m_Mutex);
   m_IdleCv.wait(lock, [this]() {
-    return !m_Busy && !m_HasPendingWork && m_Commands.empty() &&
-           m_IncomingPackets.empty() && m_PendingTickDt <= 0.0f;
+    return !m_Running ||
+           (!m_Busy && !m_HasPendingWork && m_Commands.empty() &&
+            m_IncomingPackets.empty() && m_PendingTickDt <= 0.0f);
   });
 }
 
@@ -207,10 +208,19 @@ void WindowManagerThread::thread_main() {
       std::optional<raster::SurfaceId> maybe_created;
       std::optional<raster::SurfaceId> maybe_retitled;
       std::optional<raster::SurfaceId> maybe_widgets;
+      std::optional<raster::SurfaceId> maybe_destroyed;
       if (const auto *env = protocol::decode_client_envelope(pkt.payload)) {
         if (env->payload_type() == protocol::ClientMessage::CreateSurface) {
           if (const auto *cs = env->payload_as_CreateSurface()) {
             maybe_created = cs->surface_id();
+          }
+        } else if (env->payload_type() ==
+                   protocol::ClientMessage::DestroySurface) {
+          if (const auto *ds = env->payload_as_DestroySurface()) {
+            if (client == 0 ||
+                raster::client_of_surface(ds->surface_id()) == client) {
+              maybe_destroyed = ds->surface_id();
+            }
           }
         } else if (env->payload_type() ==
                    protocol::ClientMessage::SetSurfaceTitle) {
@@ -223,6 +233,12 @@ void WindowManagerThread::thread_main() {
             maybe_widgets = tw->surface_id();
           }
         }
+      }
+
+      if (maybe_destroyed.has_value()) {
+        // Unmanage before RasterEngine destroys the scene window so tab-group
+        // handoff still sees the departing window's rect and maximized state.
+        wm.unmanage_window(*maybe_destroyed);
       }
 
       const bool ok = engine.handle_client_packet_routed(
@@ -342,10 +358,15 @@ void WindowManagerThread::thread_main() {
     // 4) Step spring animations & effects
     if (tick_dt > 0.0f) {
       (void)wm.tick(tick_dt);
-      for (const auto &hk : wm.drain_shell_hooks()) {
-        shell_events.push_back(hk);
-      }
     }
+
+    // 4a) Drain any WM shell hooks from packets, commands, input, or tick,
+    // and push ConfigureSurface for any native window resized by the WM.
+    for (const auto &hk : wm.drain_shell_hooks()) {
+      shell_events.push_back(hk);
+    }
+    engine.sync_native_configures(out_packets);
+    engine.drain_pending_outgoing(out_packets);
 
     // 4b) Per-iteration observers (Wayland configure sync, ...)
     if (m_IterationHook) {

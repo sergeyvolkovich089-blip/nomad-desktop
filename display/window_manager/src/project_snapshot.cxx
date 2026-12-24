@@ -28,7 +28,7 @@ collect_board_windows(const raster::RasterEngine &engine,
     info.geometry = win->geometry;
     if (win->maximized) {
       info.mode = vfs::SavedWindowMode::Maximized;
-    } else if (win->morphed_widget || !win->visible) {
+    } else if (win->morphed_widget) {
       info.mode = vfs::SavedWindowMode::Widget;
     }
     out.push_back(std::move(info));

@@ -69,15 +69,23 @@ static int ppm_decode_rgba(const uint8_t *bytes, size_t len, uint32_t *out_w,
     return 0;
   }
   const size_t npix = (size_t)w * (size_t)h;
+  if (bin && len - pos < npix * 3u) {
+    return 0;
+  }
   uint8_t *dst = alloc_fn(npix * 4u, alloc_ctx);
   if (!dst) return 0;
 
   if (bin) {
-    if (len - pos < npix * 3u) return 0;
     for (size_t i = 0; i < npix; ++i) {
-      dst[i * 4u + 0u] = (uint8_t)((bytes[pos + i * 3u + 0u] * 255u) / mv);
-      dst[i * 4u + 1u] = (uint8_t)((bytes[pos + i * 3u + 1u] * 255u) / mv);
-      dst[i * 4u + 2u] = (uint8_t)((bytes[pos + i * 3u + 2u] * 255u) / mv);
+      uint32_t r = bytes[pos + i * 3u + 0u];
+      uint32_t g = bytes[pos + i * 3u + 1u];
+      uint32_t bl = bytes[pos + i * 3u + 2u];
+      if (r > mv) r = mv;
+      if (g > mv) g = mv;
+      if (bl > mv) bl = mv;
+      dst[i * 4u + 0u] = (uint8_t)((r * 255u) / mv);
+      dst[i * 4u + 1u] = (uint8_t)((g * 255u) / mv);
+      dst[i * 4u + 2u] = (uint8_t)((bl * 255u) / mv);
       dst[i * 4u + 3u] = 255u;
     }
   } else {
@@ -87,6 +95,9 @@ static int ppm_decode_rgba(const uint8_t *bytes, size_t len, uint32_t *out_w,
           !read_uint(bytes, len, &pos, &bl)) {
         return 0;
       }
+      if (r > mv) r = mv;
+      if (g > mv) g = mv;
+      if (bl > mv) bl = mv;
       dst[i * 4u + 0u] = (uint8_t)((r * 255u) / mv);
       dst[i * 4u + 1u] = (uint8_t)((g * 255u) / mv);
       dst[i * 4u + 2u] = (uint8_t)((bl * 255u) / mv);

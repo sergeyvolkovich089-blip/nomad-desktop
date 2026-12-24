@@ -217,6 +217,12 @@ if(TARGET nanovg::vk)
     # The GPU driver and D-Bus leak on their own; memory errors still fail.
     set_tests_properties(nanovg_vk_atlas_test PROPERTIES
         ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
+
+    add_executable(vulkan_compositor_test vulkan_compositor_test.cxx)
+    target_link_libraries(vulkan_compositor_test PRIVATE Giraffa::backend)
+    add_test(NAME vulkan_compositor_test COMMAND vulkan_compositor_test)
+    set_tests_properties(vulkan_compositor_test PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
 endif()
 
 giraffa_add_module(wallpaper_source_test EXECUTABLE

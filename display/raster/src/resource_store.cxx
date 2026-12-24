@@ -70,6 +70,17 @@ void ResourceStore::unregister_resource(std::string_view uri) {
   std::string key(uri);
   m_Stylesheets.erase(key);
   m_RawImages.erase(key);
+  m_LoaderMisses.erase(key);
+  if (auto it = m_UriToImageId.find(key); it != m_UriToImageId.end()) {
+    m_Images.erase(it->second);
+    m_UriToImageId.erase(it);
+  }
+}
+
+void ResourceStore::invalidate_uri(std::string_view uri) {
+  std::string key(uri);
+  m_LoaderMisses.erase(key);
+  m_RawImages.erase(key);
   if (auto it = m_UriToImageId.find(key); it != m_UriToImageId.end()) {
     m_Images.erase(it->second);
     m_UriToImageId.erase(it);
@@ -129,9 +140,11 @@ ImageId ResourceStore::resolve_image(std::string_view uri,
         bytes[2] == 0xBF) {
       skip = 3;
     }
-    entry.svg_doc = lunasvg::Document::loadFromData(
+    entry.svg_source.assign(
         reinterpret_cast<const char *>(bytes.data()) + skip,
         bytes.size() - skip);
+    entry.svg_doc = lunasvg::Document::loadFromData(
+        entry.svg_source.data(), entry.svg_source.size());
     if (!entry.svg_doc) {
       return 0;
     }
@@ -172,6 +185,7 @@ ImageId ResourceStore::load_inline_svg(std::string_view svg_markup) {
       static_cast<std::uint32_t>(std::max(1.0f, std::ceil(doc->width())));
   entry.intrinsic_h =
       static_cast<std::uint32_t>(std::max(1.0f, std::ceil(doc->height())));
+  entry.svg_source.assign(svg_markup.data(), svg_markup.size());
   entry.svg_doc = std::move(doc);
 
   const ImageId id = entry.id;
@@ -238,8 +252,17 @@ ResourceStore::acquire_bitmap(ImageId id, std::uint32_t target_w,
     return &entry.bitmap;
   }
 
-  if (!svg_override_css.empty() && entry.last_svg_css != svg_override_css) {
-    entry.svg_doc->applyStyleSheet(std::string(svg_override_css));
+  if (entry.last_svg_css != svg_override_css) {
+    if (!entry.svg_source.empty()) {
+      auto fresh = lunasvg::Document::loadFromData(entry.svg_source.data(),
+                                                   entry.svg_source.size());
+      if (fresh) {
+        entry.svg_doc = std::move(fresh);
+      }
+    }
+    if (!svg_override_css.empty()) {
+      entry.svg_doc->applyStyleSheet(std::string(svg_override_css));
+    }
     entry.last_svg_css = std::string(svg_override_css);
   }
 

@@ -289,6 +289,61 @@ int main() {
     all_ok = all_ok && vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
     all_ok = all_ok && vkWaitForFences(dev, 1, &fence, VK_TRUE, 5'000'000'000ULL) == VK_SUCCESS;
   }
+
+  // Regression: after font atlas growth frees texture slot 1 (or an app image
+  // reusing slot 1 is deleted by sweep_unused_images), a subsequent frame that
+  // draws solid shapes (call->image == 0) must not bind a zeroed VK_NULL_HANDLE
+  // imageView/sampler into vkUpdateDescriptorSets.
+  {
+    NVGcontext *vg2 = nvgCreateVk(nci, NVG_ANTIALIAS | NVG_STENCIL_STROKES, queue);
+    CHECK(vg2 != nullptr);
+    if (vg2 != nullptr) {
+      // Slot 1 is the initial font atlas; delete it (as happens on first atlas
+      // overflow or when an app texture that reused slot 1 is swept).
+      nvgDeleteImage(vg2, 1);
+      for (int extra = 0; extra < 2 && all_ok; ++extra) {
+        VkCommandBuffer cmd = cmds[0];
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        all_ok = all_ok && vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS;
+        std::array<VkClearValue, 2> clears{};
+        clears[1].depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo rpbi{};
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = rp;
+        rpbi.framebuffer = fb;
+        rpbi.renderArea.extent = {W, H};
+        rpbi.clearValueCount = 2;
+        rpbi.pClearValues = clears.data();
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport vp{0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        VkRect2D sc{{0, 0}, {W, H}};
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+
+        nvgBeginFrame(vg2, W, H, 1.0f);
+        nvgBeginPath(vg2);
+        nvgRect(vg2, 20, 20, 200, 120);
+        nvgFillColor(vg2, nvgRGBA(80, 160, 220, 255));
+        nvgFill(vg2);
+        nvgEndFrame(vg2);
+
+        vkCmdEndRenderPass(cmd);
+        all_ok = all_ok && vkEndCommandBuffer(cmd) == VK_SUCCESS;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        vkResetFences(dev, 1, &fence);
+        all_ok = all_ok && vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
+        all_ok = all_ok && vkWaitForFences(dev, 1, &fence, VK_TRUE, 5'000'000'000ULL) == VK_SUCCESS;
+      }
+      vkDeviceWaitIdle(dev);
+      nvgDeleteVk(vg2);
+    }
+  }
   CHECK(all_ok);
   vkDeviceWaitIdle(dev);
   nvgDeleteVk(vg);
