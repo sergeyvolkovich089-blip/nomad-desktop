@@ -45,7 +45,7 @@ svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:
 .row{position:relative;display:flex;align-items:center;margin:0 8px;border-radius:7px}
 .row>button:first-child{flex:1;display:flex;align-items:center;gap:11px;height:34px;padding:0 8px;touch-action:pan-y}
 .row>button:first-child:hover{background:var(--hover)}
-.row i{width:18px;flex:none;color:var(--c)}
+.row i{width:18px;flex:none;color:var(--c);font-style:normal}
 .row.on{background:var(--on)}.row.on span{font-weight:500}
 .row.low{color:var(--mute)}.row.low i{opacity:.55}
 .row .x{position:absolute;right:4px;width:26px;height:26px;display:none;place-items:center;color:var(--mute)}
@@ -116,6 +116,17 @@ svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:
 #res .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr))}
 #res .g{padding:14px 4px 11px;display:grid;justify-items:center;gap:8px;text-align:center}.g svg{width:30px;height:30px;stroke-width:1.2}
 #res svg{color:var(--c,var(--mute))}#res p{margin:14px 12px;color:var(--mute)}
+/* старт на весь экран: колонка остаётся, окна уходят */
+.start #wins,.start #split{visibility:hidden}
+#pal.full{padding:0;background:color-mix(in srgb,var(--col) 88%,transparent)}
+#pal.full>div{max-width:1240px;min-height:100%;margin:0;padding:8px 20px 16px;background:none;box-shadow:none;border-radius:0}
+#pal.full #q{max-width:560px;height:40px;background:var(--hover);border-radius:8px}
+#pal.full .r{max-width:640px}
+.pins{display:flex;flex-wrap:wrap;margin:12px 0 10px}.pins .g{width:112px}
+.types{columns:210px;column-gap:20px}
+.type{break-inside:avoid;padding:2px 0 14px;border-radius:8px}.type.drop{background:color-mix(in srgb,var(--acc) 28%,transparent)}
+#res .type h3{color:var(--ink);font-weight:700;font-size:14px;margin:4px 12px}
+#res .type button{display:flex;align-items:center;gap:11px;width:100%;height:30px;padding:0 12px}
 #ghost{position:fixed;z-index:9700;pointer-events:none;background:var(--ink);color:var(--col);padding:6px 10px;border-radius:6px;font-size:13px}
 #night{position:absolute;inset:0;pointer-events:none;z-index:9500;background:#ff9d3c;opacity:0;transition:opacity .3s}
 
@@ -130,7 +141,7 @@ footer>div>p{margin:30px 0 0;max-width:68ch}
 </style></head><body>
 <main id="desk" aria-label="Макет рабочего стола">
 <aside id="col">
-<button id="find" data-do="pal" aria-label="Search windows, commands and programs"><svg viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.5"/><path d="M13.500 13.500L17 17"/></svg><span>Search</span><kbd>Super</kbd></button>
+<button id="find" data-do="pal" aria-label="Open programs, windows, commands and files"><svg viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.5"/><path d="M13.500 13.500L17 17"/></svg><span>Open anything</span><kbd>Super</kbd></button>
 <div id="spaces"></div><div id="news" aria-live="polite"></div><div id="sys"></div></aside>
 <section id="area">
 <svg id="wall" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMax slice" aria-hidden="true"><defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--sky1)"/><stop offset="1" stop-color="var(--sky2)"/></linearGradient></defs><path fill="url(#sky)" d="M0 0h1200v800H0z"/><circle cx="865" cy="405" r="74" fill="var(--sun)"/><path fill="var(--h1)" d="M0 520C150 440 260 470 390 500s250-80 400-50 240 60 410 0v350H0z"/><path fill="var(--h2)" d="M0 610c180-70 330 10 500-20s260-70 420-40 190 50 280 30v220H0z"/><path fill="var(--h3)" d="M0 720c220-60 420 20 640-20s380-50 560 0v100H0z"/><path fill="var(--h3)" d="M262 700l5-108c-34 2-66-4-96-18 28 2 40-4 58-16 14-10 38-12 54-2 22-10 46-4 62 10 20 2 34 8 46 18-34 10-68 12-108 9l3 107z"/></svg>
@@ -141,10 +152,11 @@ footer>div>p{margin:30px 0 0;max-width:68ch}
 <div><dt>Верхней полосы больше нет</dt><dd>На ней жили одна кнопка и часы. Теперь окна занимают всю высоту экрана.</dd></div>
 <div><dt>Правый край и угол отданы окну</dt><dd>У развёрнутого окна крестик в самом углу, а полоса прокрутки у самого края. Туда можно вести мышь не целясь.</dd></div>
 <div><dt>Столы называются по задачам</dt><dd>Вместо 1, 2, 3 имена, и под каждым его окна. Нажми на имя текущего стола, чтобы его сменить. Окно или строку можно перетащить на другой стол.</dd></div>
-<div><dt>Одно место для поиска</dt><dd>Сначала открытые окна, потом команды программы в фокусе, затем всё остальное. Набранное в чужой раскладке тоже найдётся: попробуй «ашдук».</dd></div>
+<div><dt>Старт на весь экран</dt><dd>Все программы видны сразу и разложены по типам, открывать группы не нужно. Колонка остаётся на месте. Программу можно перетащить в другую группу или на стол, тогда она откроется там.</dd></div>
+<div><dt>Там же поиск</dt><dd>Начни печатать: сначала открытые окна, потом команды программы в фокусе, затем всё остальное. Набранное в чужой раскладке тоже найдётся: попробуй «ашдук».</dd></div>
 <div><dt>Закрыть не страшно</dt><dd>Закрытое окно можно вернуть из колонки. Если есть несохранённое, программа сначала спросит: закрой libposix-plan.</dd></div>
 <div><dt>Два окна рядом с общей границей</dt><dd>Прижми окна к левому и правому краю и потяни границу между ними: изменятся оба.</dd></div>
-</dl><p>Сторону колонки, ширину, размер текста и тему можно менять в Settings, это вторая вкладка Filer. Содержимое окон условное. Здесь вместо Super работает Ctrl&nbsp;K.</p></div></footer>
+</dl><p>Старт (на весь экран или окном), сторону колонки, размер текста и тему можно менять в Settings, это вторая вкладка Filer. Содержимое окон, список программ и буквы вместо их значков условные. Здесь вместо Super работает Ctrl&nbsp;K.</p></div></footer>
 <script>{
 const $=s=>document.querySelector(s),$$=s=>document.querySelectorAll(s),svg=d=>`<svg viewBox="0 0 20 20" aria-hidden="true">${d}</svg>`,
 esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),root=document.documentElement,desk=$('#desk');
@@ -156,9 +168,11 @@ build:['Build','#9a86c4','<path d="M2.5 4h15v12h-15zM6 8l2.5 2L6 12M10.500 12.50
 writer:['LibreOffice','#5b9bd0','<path d="M5 2.500h7l3 3v12H5zM8 8h4M8 11h4M8 14h2"/>'],
 clock:['Clock','#b08f8f','<circle cx="10" cy="10" r="7.500"/><path d="M10 6v4l3 2"/>'],
 monitor:['System Monitor','#68978e','<path d="M2.500 4h15v12h-15zM5 11h2.500L9 7.500l2.500 5L13 10h2"/>']},
+types=[['Internet','','Firefox,Chromium,Thunderbird,Telegram,Signal,Element,Transmission,FileZilla,Remmina,Syncthing'],['Development','build','Kate,Meld,Qt Creator,Ghidra'],['Office','writer,notes','Calc,Impress,Draw,Okular,Calibre,Zotero,Scribus,Xournal'],['Games','','Steam,Lutris,Luanti,Mines,Chess,Solitaire'],['Utilities','clock','Calculator,Archives,Fonts,Characters,Passwords,Screenshots,Maps,Weather,Backups,Contacts'],['Graphics','','GIMP,Inkscape,Krita,Blender,Darktable,Image Viewer'],['Sound and video','','VLC,OBS Studio,Audacity,Kdenlive'],['System','filer,settings,monitor','Terminal,Disks,Logs,Firewall,Printers,Software,Users,Virtual Machines']].map(([n,own,p])=>({n,p:[...own.split(',').filter(Boolean),...p.split(',').map(x=>{const c=[...x].reduce((h,c)=>h*31+c.charCodeAt(0)|0,7);A[x]=[x,['#c9a45c','#7f9cc0','#6fa596','#9a86c4','#5b9bd0','#b08f8f','#8fa864','#c08a6a'][(c>>>3)%8],`<rect x="2" y="2" width="16" height="16" rx="4.5" fill="currentColor" stroke="none"/><text x="10" y="14" text-anchor="middle" font-size="11" font-weight="700" fill="var(--card)" stroke="none">${x[0]}</text>`];return x})]})),pins=['filer','Firefox','writer','Terminal','notes','settings'],
 ico=a=>svg(A[a][2]),I={x:'<path d="M5 5l10 10M15 5L5 15"/>',min:'<path d="M5 10h10"/>',max:'<path d="M5 5h10v10H5z"/>',back:'<path d="M5 8h7v7H5zM8 8V5h7v7h-3"/>',gear:'<path d="M10 4v12M4 10h12"/>',
 moon:'<path d="M16 12A7 7 0 018 4a7 7 0 108 8z"/>',sun:'<circle cx="10" cy="10" r="3.200"/><path d="M10 2.500v2M10 15.500v2M2.500 10h2M15.500 10h2M4.700 4.700l1.400 1.400M13.900 13.900l1.400 1.400M15.300 4.700l-1.400 1.400M6.100 13.900l-1.400 1.400"/>',side:'<path d="M3 4h14v12H3zM8 4v12"/>'};
-let S=[{id:1,name:'Giraffa',r:.5},{id:2,name:'Writing',r:.56},{id:3,name:'System',r:.5}],
+const lens=$('#find svg').innerHTML;
+let full=true,S=[{id:1,name:'Giraffa',r:.5},{id:2,name:'Writing',r:.56},{id:3,name:'System',r:.5}],
 W=[{id:1,s:1,tabs:[['build','Build']],cur:0,x:42,y:7,w:53,h:52,z:1},
 {id:2,s:1,tabs:[['filer','GiraffaDesktop'],['settings','Settings']],cur:0,x:6,y:22,w:62,h:66,z:3},
 {id:3,s:2,tabs:[['writer','libposix-plan']],cur:0,x:8,y:8,w:60,h:70,z:2,snap:'L',dirty:true},
@@ -172,11 +186,11 @@ const free=(ww,hh)=>{let best=[8,8],bs=1e9;for(let y=4;y<=96-hh;y+=4)for(let x=3
 const folder='<path d="M2 5.500a1 1 0 011-1h4.600l1.800 2H17a1 1 0 011 1V9H2z" fill="#937a49"/><path d="M2 8h16v7.500a1 1 0 01-1 1H3a1 1 0 01-1-1z" fill="#c4aa75"/>',
 seg=(l,k,v,o)=>`<div>${l}<span class="seg">${o.map(([a,b])=>`<button data-do="${k}" data-v="${a}" aria-pressed="${String(v)===String(a)}">${b}</button>`).join('')}</span></div>`,
 body=(a,t)=>a==='filer'?`<div class="path cut">Documents / <b>${esc(t)}</b></div><div class="files ${rows?'rows':''}">${dirs.map(d=>`<button>${svg(folder)}<span>${esc(d)}</span></button>`).join('')}</div>`
-:a==='settings'?`<div class="set"><h2>Appearance</h2>${seg('Theme','theme',root.dataset.os||'dark',[['dark','Dark'],['light','Light']])}${seg('Text and controls','zoom',zoom,[[1,'100%'],[1.15,'115%'],[1.3,'130%']])}${seg('Column','slim',slim,[[false,'Names'],[true,'Icons']])}${seg('Side','side',right,[[false,'Left'],[true,'Right']])}</div>`
+:a==='settings'?`<div class="set"><h2>Appearance</h2>${seg('Theme','theme',root.dataset.os||'dark',[['dark','Dark'],['light','Light']])}${seg('Text and controls','zoom',zoom,[[1,'100%'],[1.15,'115%'],[1.3,'130%']])}${seg('Column','slim',slim,[[false,'Names'],[true,'Icons']])}${seg('Side','side',right,[[false,'Left'],[true,'Right']])}${seg('Start','full',full,[[true,'Full screen'],[false,'Window']])}</div>`
 :a==='build'?`<div class="term"><b>$ tools/ci.sh</b>\n[100%] Built target window_manager\n19/19 tests passed\n<b>$ </b></div>`
 :a==='writer'?`<div class="paper"><h2>libposix: план полного POSIX-слоя</h2><p>Пример текста документа. Страница держится на полях и ритме строк, рамок вокруг неё нет.</p><p>Справа заметки к этому же тексту: оба окна прижаты к краям и делят одну границу.</p></div>`
 :a==='notes'?`<div class="paper"><h2>${esc(t)}</h2><p>Имя стола должно отвечать на вопрос «чем я тут занят», а не «который он по счёту».</p></div>`
-:a==='clock'?`<div class="paper"><h2>${now()}</h2></div>`:`<div class="set"><h2>System</h2><div>CPU<b>5%</b></div><div>Memory<b>6.5 of 15.5 GB</b></div></div>`,
+:a==='clock'?`<div class="paper"><h2>${now()}</h2></div>`:a!=='monitor'?`<div class="paper"><h2>${esc(t)}</h2></div>`:`<div class="set"><h2>System</h2><div>CPU<b>5%</b></div><div>Memory<b>6.5 of 15.5 GB</b></div></div>`,
 now=()=>new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
 const win=(w,t)=>{const [x,y,ww,h]=box(w),f=app(w)==='filer';return `<div class="win ${w.snap?'fit':''} ${w===t?'focus':''}" data-win="${w.id}" style="left:${x}%;top:${y}%;width:${ww}%;height:${h}%;z-index:${w.z}">
 <div class="head">${w.tabs.map(([a,n],i)=>`<button class="tb ${i===w.cur?'on':''}" data-do="tab" data-id="${w.id}" data-i="${i}" style="--c:${A[a][1]}">${ico(a)}<span class="cut">${esc(n)}</span>${w.dirty?'<i class="dirty" title="Not saved"></i>':''}</button>`).join('')}
@@ -190,7 +204,7 @@ function draw(){
  if(here(last.id).length||last.id===cur&&ren)S.push({id:last.id+1,name:'New space',r:.5,fresh:true});
  S=S.filter((s,i)=>i===S.length-1||!s.fresh||s.id===cur||here(s.id).length);S.forEach((s,i)=>{if(s.fresh&&here(s.id).length){s.fresh=false;if(s.name==='New space')s.name=title(here(s.id)[0])}});
  if(!S[S.length-1].fresh)S.push({id:Math.max(...S.map(s=>s.id))+1,name:'New space',r:.5,fresh:true});
- desk.className=(slim?'slim ':'')+(right?'right':'');desk.style.zoom=zoom;desk.style.setProperty('--z',zoom);desk.dataset.hue=(cur-1)%3;
+ desk.className=(slim?'slim ':'')+(right?'right ':'')+(full&&!$('#pal').hidden?'start':'');desk.style.zoom=zoom;desk.style.setProperty('--z',zoom);desk.dataset.hue=(cur-1)%3;
  $('#wins').innerHTML=here().filter(w=>!w.min).map(w=>win(w,t)).join('');
  $('#spaces').innerHTML=S.map(s=>{const on=s.id===cur,k=here(s.id);return `<div class="sp ${on?'on':''} ${s.fresh?'new':''}" data-space="${s.id}">${on&&ren?`<div class="name"><input id="ren" value="${esc(s.name)}" aria-label="Name of this space" maxlength="24"></div>`:`<button class="name" data-do="space" data-i="${s.id}" aria-pressed="${on}" title="${on?'Rename':'Go to '+esc(s.name)}"><b class="cut"><span class="long">${esc(s.name)}</span><span class="short">${s.fresh?'+':esc([...s.name][0]||'·')}</span></b>${on?'':`<span class="mini">${k.slice(0,4).map(w=>`<span style="color:${A[app(w)][1]}">${ico(app(w))}</span>`).join('')}</span>`}</button>`}${on?k.map(w=>row(w,t)).join(''):''}</div>`}).join('');
  $('#news').innerHTML=(closed?`<div><p><strong class="cut">Closed ${esc(title(closed))}</strong></p><button data-do="undo">Undo</button></div>`:'')+(note&&!focus?`<div><p><strong>Build finished</strong><span>19 tests passed, 10:04</span></p><button data-do="shownote">Show</button></div>`:'');
@@ -199,35 +213,41 @@ function draw(){
  const k=recent(),both=k.some(w=>w.snap==='L')&&k.some(w=>w.snap==='R')&&t.snap!=='max',sp=S.find(s=>s.id===cur);$('#split').hidden=!both;$('#split').style.left=sp.r*100+'%';
  if(ren){const e=$('#ren');e.focus();e.select()}
 }
-const raise=w=>{w.z=++z;w.min=false;cur=w.s},pal=v=>{$('#pal').hidden=!v;if(v){$('#q').value='';sel=0;find();$('#q').focus()}},
+const raise=w=>{w.z=++z;w.min=false;cur=w.s},pal=v=>{$('#pal').hidden=!v;$('#pal').className=full?'full':'';desk.classList.toggle('start',v&&full);$('#find span').textContent=v?'Close':'Open anything';$('#find kbd').textContent=v?'Esc':'Super';$('#find svg').innerHTML=v?I.x:lens;if(v){$('#q').value='';sel=0;find();$('#q').focus()}},
 open=a=>{const w=W.find(w=>w.tabs.some(t=>t[0]===a));if(w){w.cur=w.tabs.findIndex(t=>t[0]===a);raise(w)}else{const [x,y]=free(46,52);W.push({id:++nid,s:cur,tabs:[[a,A[a][0]]],cur:0,x,y,w:46,h:52,z:++z})}};
 let ct;const shut=w=>{W=W.filter(o=>o!==w);w.ask=false;closed=w;clearTimeout(ct);ct=setTimeout(()=>{closed=null;draw()},9000)};
 const act={pal:()=>pal($('#pal').hidden),space:d=>{ren=+d.i===cur&&!slim&&$('#pal').hidden;cur=+d.i;pal(false)},tab:d=>{const w=get(d.id);w.cur=+d.i;raise(w)},row:d=>{const w=get(d.id);if(w===top()&&w.cur===+d.i)w.min=true;else{w.cur=+d.i;raise(w)}pal(false)},
 min:d=>get(d.id).min=true,max:d=>{const w=get(d.id);w.snap=w.snap==='max'?w.was:(w.was=w.snap,'max');raise(w)},close:d=>{const w=get(d.id);if(w.dirty){raise(w);w.ask=true}else shut(w)},closetab:d=>{const w=get(d.id);if(w.tabs.length<2)return act.close(d);const t=w.tabs.splice(+d.i,1);w.cur=0;shut({id:++nid,s:w.s,tabs:t,cur:0,x:30,y:18,w:46,h:52,z:0})},
 save:d=>{const w=get(d.id);w.dirty=false;shut(w)},drop:d=>shut(get(d.id)),keep:d=>get(d.id).ask=false,undo:()=>{W.push(closed);raise(closed);closed=null},shownote:()=>{note=false;open('build')},
-newdir:()=>dirs.push('New folder'),view:()=>rows=!rows,focus:()=>focus=!focus,night:()=>night=!night,lang:()=>lang=lang==='EN'?'RU':'EN',theme:d=>root.dataset.os=d.v,zoom:d=>zoom=+d.v,slim:d=>slim=d.v?d.v==='true':!slim,side:d=>right=d.v==='true',pick:d=>{pal(false);found[+d.i].run()}};
+newdir:()=>dirs.push('New folder'),view:()=>rows=!rows,focus:()=>focus=!focus,night:()=>night=!night,lang:()=>lang=lang==='EN'?'RU':'EN',theme:d=>root.dataset.os=d.v,zoom:d=>zoom=+d.v,slim:d=>slim=d.v?d.v==='true':!slim,side:d=>right=d.v==='true',full:d=>full=d.v==='true',pick:d=>{pal(false);found[+d.i].run()}};
 /* поиск: окна, команды программы в фокусе, программы, файлы, система */
 const ru='йцукенгшщзхъфывапролджэячсмитьбю',en="qwertyuiop[]asdfghjkl;'zxcvbnm,.",swap=s=>[...s].map(c=>ru.includes(c)?en[ru.indexOf(c)]:en.includes(c)?ru[en.indexOf(c)]:c).join('');
-let found=[];
+let found=[];const order=['Open windows','','Programs','Files','System'];
 const cmds=()=>{const t=top(),a=t&&app(t),m=(n,run)=>({g:'In '+A[a][0],n,run,a});return !t?[]:[...(a==='filer'?[m('New folder',()=>dirs.push('New folder')),m('Show as list or grid',()=>rows=!rows)]:a==='writer'?[m('Save',()=>t.dirty=false)]:[]),m('Close '+title(t),()=>act.close({id:t.id})),m('Move to left half',()=>t.snap='L'),m('Move to right half',()=>t.snap='R'),m('Maximize',()=>t.snap='max')]};
 function find(){
  const q=$('#q').value.trim().toLowerCase(),q2=swap(q),hit=s=>{s=s.toLowerCase();return s.includes(q)||s.includes(q2)},ws=[...W].sort((a,b)=>b.z-a.z),t=top();
- const win=ws.filter(w=>q||w!==t).flatMap(w=>w.tabs.map(([a,n],i)=>({g:'Open windows',n,a,k:S.find(s=>s.id===w.s).name,h:n+' '+A[a][0],run:()=>{w.cur=i;raise(w)}}))),
+ const win=ws.filter(w=>q||w!==t).flatMap(w=>w.tabs.map(([a,n],i)=>({g:'Open windows',n,a,k:S.find(s=>s.id===w.s).name,h:n+' '+A[a][0],run:()=>{w.cur=i;raise(w)},me:w===t&&i===w.cur}))).filter(r=>!r.me),
  prog=Object.keys(A).map(a=>({g:'Programs',n:A[a][0],a,h:A[a][0],run:()=>open(a),tile:!q}));
- found=q?[...win,...cmds(),...prog,...dirs.map(d=>({g:'Files',n:d,k:'GiraffaDesktop',a:'filer',run:()=>open('filer')})),...[['Night light',act.night],['Focus',act.focus],['Dark theme',()=>root.dataset.os='dark'],['Light theme',()=>root.dataset.os='light'],['Larger text',()=>zoom=Math.min(1.3,zoom+.15)],['Smaller text',()=>zoom=Math.max(1,zoom-.15)]].map(([n,run])=>({g:'System',n,run}))].filter(r=>hit(r.h||r.n)).slice(0,9):[...win.slice(0,5),...prog];
+ found=q?[...win,...cmds(),...prog,...dirs.map(d=>({g:'Files',n:d,k:'GiraffaDesktop',a:'filer',run:()=>open('filer')})),...[['Night light',act.night],['Focus',act.focus],['Dark theme',()=>root.dataset.os='dark'],['Light theme',()=>root.dataset.os='light'],['Larger text',()=>zoom=Math.min(1.3,zoom+.15)],['Smaller text',()=>zoom=Math.max(1,zoom-.15)]].map(([n,run])=>({g:'System',n,run}))].filter(r=>hit(r.h||r.n)).map((r,i)=>({r,i,g:order.indexOf(r.g)<0?1:order.indexOf(r.g),p:[q,q2].some(x=>r.n.toLowerCase().startsWith(x))?0:1})).sort((a,b)=>a.g-b.g||a.p-b.p||a.i-b.i).map(o=>o.r).slice(0,9):[...win.slice(0,5),...prog];
+ if(full&&!q){const p=a=>({n:A[a][0],a,run:()=>open(a)}),b=(r,i,c)=>`<button class="${c} ${i===sel?'sel':''}" data-do="pick" data-i="${i}" data-a="${esc(r.a)}" style="--c:${A[r.a][1]}">${ico(r.a)}<span class="cut">${esc(r.n)}</span></button>`;
+  found=[...pins,...types.flatMap(t=>t.p.sort((a,b)=>A[a][0].localeCompare(A[b][0])))].map(p);let i=pins.length;
+  $('#res').innerHTML=`<div class="pins">${found.slice(0,i).map((r,k)=>b(r,k,'g')).join('')}</div><div class="types">${types.map((t,k)=>`<section class="type" data-type="${k}"><h3>${t.n}</h3>${t.p.map(()=>b(found[i],i++,'')).join('')}</section>`).join('')}</div>`;return}
  sel=Math.min(sel,Math.max(0,found.length-1));let g='',o='';
  found.forEach((r,i)=>{if(r.g!==g){if(g==='Programs'&&!q)o+='</div>';o+=`<h3>${esc(r.g)}</h3>${r.tile?'<div class="grid">':''}`;g=r.g}
  o+=`<button class="${r.tile?'g':'r'} ${i===sel?'sel':''}" data-do="pick" data-i="${i}" style="${r.a?`--c:${A[r.a][1]}`:''}">${r.a?ico(r.a):svg('<circle cx="10" cy="10" r="2"/>')}<span class="cut">${esc(r.n)}</span>${r.tile?'':`<span>${esc(r.k||'')}</span>`}</button>`});
  $('#res').innerHTML=o||'<p>Nothing found</p>';
 }
 $('#q').oninput=()=>{sel=0;find()};
-$('#q').onkeydown=e=>{const d={ArrowDown:1,ArrowRight:$('#q').value?0:1,ArrowUp:-1,ArrowLeft:$('#q').value?0:-1}[e.key];if(d&&found.length){e.preventDefault();sel=(sel+d+found.length)%found.length;find();$('#res .sel').scrollIntoView({block:'nearest'})}else if(e.key==='Enter'&&found.length){e.preventDefault();act.pick({i:sel});draw()}};
+/* стрелки ведут к ближайшей программе в ту сторону */
+const step=k=>{const els=[...$$('#res [data-do=pick]')],c=els[sel].getBoundingClientRect(),v=k==='ArrowUp'||k==='ArrowDown',g=k==='ArrowDown'||k==='ArrowRight'?1:-1;let best=1e9,to=sel;
+ els.forEach((e,i)=>{const r=e.getBoundingClientRect(),x=(r.left-c.left)*(v?1:g),y=(r.top+r.height/2-c.top-c.height/2)*(v?g:1),m=v?y:x,o=Math.abs(v?x:y);if(m>4&&m+o*3<best)best=m+o*3,to=i});sel=to;find()};
+$('#q').onkeydown=e=>{const d={ArrowDown:1,ArrowRight:$('#q').value?0:1,ArrowUp:-1,ArrowLeft:$('#q').value?0:-1}[e.key];if(d&&!$('#q').value&&found.length){e.preventDefault();step(e.key);$('#res .sel').scrollIntoView({block:'nearest'})}else if(d&&found.length){e.preventDefault();sel=(sel+d+found.length)%found.length;find();$('#res .sel').scrollIntoView({block:'nearest'})}else if(e.key==='Enter'&&found.length){e.preventDefault();act.pick({i:sel});draw()}};
 let alone=false;addEventListener('keydown',e=>{alone=e.key==='Meta';if((e.ctrlKey||e.metaKey)&&e.code==='KeyK'){e.preventDefault();act.pal()}else if(e.key==='Escape'){pal(false);ren=false;draw()}else if(e.target.id==='ren'&&e.key==='Enter')e.target.blur()});
 addEventListener('keyup',e=>{if(e.key==='Meta'&&alone)act.pal()});
 const named=e=>{if(e&&e.id==='ren'&&ren){const s=S.find(s=>s.id===cur),v=e.value.trim();if(v){s.name=v;s.fresh=false}ren=false}};
 $('#spaces').addEventListener('focusout',e=>{if(e.target.id==='ren'&&ren){named(e.target);setTimeout(draw)}});
 let moved=false;
-document.addEventListener('click',e=>{const b=e.target.closest('[data-do]');if(moved){moved=false;return}if(e.target.id==='pal'){pal(false);return}if(b){named($('#ren'));act[b.dataset.do](b.dataset);draw()}});
+document.addEventListener('click',e=>{const b=e.target.closest('[data-do]');if(moved){moved=false;return}if(e.target.id==='pal'||full&&e.target.closest('#pal')&&!b&&e.target.id!=='q'){pal(false);return}if(b){named($('#ren'));act[b.dataset.do](b.dataset);draw()}});
 /* перетаскивание: окна, их края, строки колонки, общая граница */
 const drag=(e,on,done)=>{const sx=e.clientX,sy=e.clientY;let go=false;const mv=v=>{if(Math.hypot(v.clientX-sx,v.clientY-sy)>4)go=moved=true;if(go)on(v,v.clientX-sx,v.clientY-sy)},up=v=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);removeEventListener('pointercancel',up);if(go)done(v);setTimeout(()=>moved=false)};addEventListener('pointermove',mv);addEventListener('pointerup',up);addEventListener('pointercancel',up)},
 overSpace=v=>document.elementFromPoint(v.clientX,v.clientY)?.closest('[data-space]'),mark=b=>$$('.sp').forEach(s=>s.classList.toggle('drop',s===b&&+s.dataset.space!==cur)),
@@ -244,6 +264,8 @@ $('#wins').addEventListener('pointerdown',e=>{const el=e.target.closest('.win');
 $('#wins').addEventListener('dblclick',e=>{const el=e.target.closest('.win');if(el&&e.target.closest('.head')&&!e.target.closest('.ctl,.act')){act.max({id:el.dataset.win});draw()}});
 $('#split').addEventListener('pointerdown',e=>{const r=$('#area').getBoundingClientRect(),s=S.find(s=>s.id===cur);$('#split').classList.add('go');drag(e,v=>{s.r=Math.max(.24,Math.min(.76,(v.clientX-r.left)/r.width));if(Math.abs(s.r-.5)<.012)s.r=.5;$('#split').style.left=s.r*100+'%';here().filter(w=>w.snap&&!w.min).forEach(w=>put($(`[data-win="${w.id}"]`),w))},()=>$('#split').classList.remove('go'))});
 $('#spaces').addEventListener('pointerdown',e=>{const b=e.target.closest('[data-do=row]');if(!b||e.button)return;const w=get(b.dataset.id),g=$('#ghost');drag(e,v=>{g.hidden=false;g.textContent=w.tabs.map(t=>t[1]).join(', ');g.style.left=(v.clientX+14)/zoom+'px';g.style.top=(v.clientY-12)/zoom+'px';mark(overSpace(v))},v=>{g.hidden=true;const o=overSpace(v);if(o)send(w,o);draw()})});
+$('#res').addEventListener('pointerdown',e=>{const b=e.target.closest('[data-a]');if(!b||e.button)return;const a=b.dataset.a,g=$('#ghost'),at=v=>document.elementFromPoint(v.clientX,v.clientY)?.closest('[data-type]'),lit=t=>$$('.type').forEach(x=>x.classList.toggle('drop',x===t));
+ drag(e,v=>{g.hidden=false;g.textContent=A[a][0];g.style.left=(v.clientX+14)/zoom+'px';g.style.top=(v.clientY-12)/zoom+'px';lit(at(v));mark(overSpace(v))},v=>{g.hidden=true;const t=at(v),o=overSpace(v);lit();if(t){types.forEach(x=>x.p=x.p.filter(y=>y!==a));types[+t.dataset.type].p.push(a);find()}else if(o){cur=+o.dataset.space;pal(false);open(a)}draw()})});
 $('#spaces').addEventListener('mousedown',e=>{if(e.button===1)e.preventDefault()});
 $('#spaces').addEventListener('auxclick',e=>{const b=e.target.closest('[data-do=row]');if(e.button===1&&b){act.closetab(b.dataset);draw()}});
 setInterval(()=>{const b=$('#time b');if(b)b.textContent=now()},1e4);draw();
