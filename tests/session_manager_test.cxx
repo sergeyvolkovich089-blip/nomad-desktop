@@ -745,7 +745,7 @@ void test_column_panel() {
   // Of three empty workspaces only the active one is worth showing.
   auto visible = [&] {
     std::vector<std::string> names;
-    for (const auto &b : sm.build_shell_model()->boards) {
+    for (const auto model = sm.build_shell_model(); const auto &b : model->boards) {
       if (!b.hidden) names.push_back(b.name);
     }
     return names;
@@ -777,7 +777,7 @@ void test_column_panel() {
   next.restore_space_names({"Диплом", "", "", "Почта"});
   CHECK_W(next.config().boards.size() == 5 && next.space_title(3) == "Почта");
   Names again;
-  for (const auto &b : next.build_shell_model()->boards) {
+  for (const auto model = next.build_shell_model(); const auto &b : model->boards) {
     if (!b.hidden) again.push_back(b.name);
   }
   CHECK_W((again == Names{"Диплом", "New space", "Почта"}));
@@ -881,7 +881,7 @@ void test_dragging_rows_in_the_column() {
   apply(sm.handle_shell_hook({wm::ShellHookKind::Minimize, 2}));
   CHECK_W(engine.scene().find_window(2)->minimized);
   CHECK_W(drop(1, "rail-tab-2") == "3 4 2 +1");
-  for (const auto &d : sm.build_shell_model()->dock) CHECK_W(!d.minimized);
+  for (const auto model = sm.build_shell_model(); const auto &d : model->dock) CHECK_W(!d.minimized);
   CHECK_W(scene_1->visible && !engine.scene().find_window(2)->minimized);
 
   // From a maximized group a tab leaves at its former size.
