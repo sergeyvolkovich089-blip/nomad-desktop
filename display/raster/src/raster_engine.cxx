@@ -943,6 +943,7 @@ bool RasterEngine::handle_client_packet_impl(
     bind.pending_css = req->css() ? req->css()->str() : std::string{};
     bind.pending_base_uri =
         req->base_uri() ? req->base_uri()->str() : std::string{};
+    bind.pending_view_key = req->view_key() ? req->view_key()->str() : std::string{};
     if (req->viewport() != nullptr) {
       bind.pending_viewport = std::make_pair(req->viewport()->width(),
                                              req->viewport()->height());
@@ -1028,11 +1029,12 @@ bool RasterEngine::handle_client_packet_impl(
                            bind.pending_viewport->second, win->scale_factor);
         }
         doc.load_document(bind.pending_html, bind.pending_css,
-                          bind.pending_base_uri);
+                          bind.pending_base_uri, bind.pending_view_key);
         bind.has_pending_doc = false;
         bind.pending_html.clear();
         bind.pending_css.clear();
         bind.pending_base_uri.clear();
+        bind.pending_view_key.clear();
         bind.pending_viewport.reset();
       }
 

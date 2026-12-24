@@ -485,7 +485,8 @@ ipc::TransportStatus Surface::attach_inline_buffer(
 ipc::TransportStatus
 Surface::load_document(std::string_view html, std::string_view css,
                        std::string_view base_uri,
-                       std::optional<protocol::Size> viewport) {
+                       std::optional<protocol::Size> viewport,
+                       std::string_view view_key) {
   if (!valid()) {
     return ipc::TransportStatus::Error;
   }
@@ -499,9 +500,12 @@ Surface::load_document(std::string_view html, std::string_view css,
                             ? flatbuffers::Offset<flatbuffers::String>{}
                             : builder.CreateString(base_uri.data(),
                                                    base_uri.size());
+  const auto key_off = view_key.empty()
+                           ? flatbuffers::Offset<flatbuffers::String>{}
+                           : builder.CreateString(view_key.data(), view_key.size());
   const protocol::Size *vp_ptr = viewport ? &(*viewport) : nullptr;
-  const auto req = protocol::CreateLoadDocument(builder, m_Id, html_off,
-                                                css_off, base_off, vp_ptr);
+  const auto req = protocol::CreateLoadDocument(builder, m_Id, html_off, css_off,
+                                                base_off, vp_ptr, key_off);
 
   return m_Connection->send_client_envelope(
       builder, protocol::ClientMessage::LoadDocument, req.Union());

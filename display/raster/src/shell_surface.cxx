@@ -396,9 +396,9 @@ struct ShellSurfaceContent::Painter {
                             (active ? "active" : "idle") +
                             "?size=" + std::to_string(px);
     if (const ImageId img_id = resources->resolve_image(uri); img_id != 0) {
-      if (const ImageBitmap *bmp = resources->acquire_bitmap(img_id, px, px);
+      if (const auto bmp = resources->acquire_bitmap(img_id, px, px);
           bmp != nullptr && bmp->valid()) {
-        const ImageId cid = img_id | kSharedImageBit;
+        const ImageId cid = bmp->id | kSharedImageBit;
         c.upload_image(cid, *bmp);
         return cid;
       }
@@ -1760,9 +1760,14 @@ struct ShellSurfaceContent::Painter {
 
   /// App-published items (PublishShellItem) above the system row: a line of
   /// icons with values, or a stack of icons. Returns the edge above them.
+  static constexpr std::size_t kMaxTray = 4;
+  static std::string tray_name(const ShellExternalItem &it) {
+    return it.value.empty() ? it.label : it.label + ": " + it.value;
+  }
+
   float tray(const RailLayout &g, float free_top) {
     const float bottom = g.collapsed ? g.system_top() - 4.0f : g.content_bottom();
-    const std::size_t n = std::min<std::size_t>(m.tray_items.size(), 4);
+    const std::size_t n = std::min(m.tray_items.size(), kMaxTray);
     const float h = g.collapsed ? static_cast<float>(n) * 34.0f : 34.0f;
     if (n == 0 || bottom - h < free_top) return bottom;
     float x = g.x + g.inset();
@@ -1775,8 +1780,7 @@ struct ShellSurfaceContent::Painter {
       const RectF r{x, bottom - h + (g.collapsed ? static_cast<float>(i) * 34.0f : 0.0f), w,
                     32.0f};
       if (!g.collapsed && r.x + r.width > g.x + g.width - g.inset()) break;
-      column_button(r, it.hit_id, it.value.empty() ? it.label : (it.label + ": " + it.value),
-                    it.active);
+      column_button(r, it.hit_id, tray_name(it), it.active);
       const float ix = g.collapsed ? r.x + (r.width - 20.0f) * 0.5f : r.x + 7.0f;
       icon_named(RectF{ix, r.y + 6.0f, 20.0f, 20.0f}, it.icon, it.label,
                  it.active ? st.accent : st.muted_fg, it.active);
@@ -1839,16 +1843,31 @@ struct ShellSurfaceContent::Painter {
     label(sy, g.bar, "qs-focus", "Focus", st.muted_fg, false);
     label(sy + g.bar, g.bar, "qs-night-light", "Night Light", st.muted_fg, false);
 
-    // The latest notifications, if the list leaves room for them.
     constexpr float kNotifH = 44.0f;
     const std::size_t used_rows = rows.size() > cap ? cap : shown;
     const float used = m.column ? g.spaces_bottom() : g.row_rect(used_rows).y;
-    const float room = g.system_top() - 8.0f - used;
+    float bottom = g.system_top() - 8.0f;
+
+    // App-published items stand where tray() has put their icons.
+    if (const std::size_t n = m.column ? std::min(m.tray_items.size(), kMaxTray) : 0; n > 0) {
+      const float y = g.system_top() - 4.0f - static_cast<float>(n) * 34.0f;
+      if (y >= used) {
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto &it = m.tray_items[i];
+          label(y + static_cast<float>(i) * 34.0f, 32.0f, it.hit_id, tray_name(it),
+                it.active ? st.fg : st.muted_fg, false);
+        }
+        bottom = y - 4.0f;
+      }
+    }
+
+    // The latest notifications, if the list leaves room for them.
+    const float room = bottom - used;
     const std::size_t n = std::min({m.notifications.size(), std::size_t{3},
                                     static_cast<std::size_t>(std::max(0.0f, room / kNotifH))});
     for (std::size_t i = 0; i < n; ++i) {
       notification(RectF{box.x + 12.0f,
-                         g.system_top() - 8.0f - static_cast<float>(n - i) * kNotifH,
+                         bottom - static_cast<float>(n - i) * kNotifH,
                          box.width - 12.0f, kNotifH},
                    m.notifications[i]);
     }
@@ -2156,17 +2175,15 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
   const float top = m.panel_top();
   const float left_shut = m.on_left() ? shut_w : 0.0f;
   const RectF area = glassy ? full : RectF{left_shut, top, m_W - shut_w, m_H - top};
-  const ImageBitmap *wallpaper = nullptr;
-  ImageId wallpaper_id = 0;
+  std::shared_ptr<const ImageBitmap> wallpaper;
   RectF img_dst = area;
   if (!m.wallpaper_uri.empty() && m_SharedResources != nullptr) {
-    wallpaper_id = m_SharedResources->resolve_image(m.wallpaper_uri);
-    if (wallpaper_id != 0) {
+    if (const ImageId id = m_SharedResources->resolve_image(m.wallpaper_uri); id != 0) {
       wallpaper = m_SharedResources->acquire_bitmap(
-          wallpaper_id, static_cast<std::uint32_t>(std::max(1.0f, std::round(area.width))),
+          id, static_cast<std::uint32_t>(std::max(1.0f, std::round(area.width))),
           static_cast<std::uint32_t>(std::max(1.0f, std::round(area.height))));
     }
-    if (wallpaper != nullptr && !wallpaper->valid()) wallpaper = nullptr;
+    if (wallpaper != nullptr && !wallpaper->valid()) wallpaper.reset();
     if (wallpaper != nullptr && m.wallpaper_fit != "stretch") {
       const float iw = static_cast<float>(wallpaper->width);
       const float ih = static_cast<float>(wallpaper->height);
@@ -2177,11 +2194,12 @@ void ShellSurfaceContent::paint(ICanvas2D &canvas, RectF dst, Radii) {
     }
   }
   if (m_SharedResources != nullptr) {
-    m_SharedResources->glass().prepare(m.style, m_W, m_H, wallpaper, wallpaper_id, img_dst);
+    m_SharedResources->glass().prepare(m.style, m_W, m_H, wallpaper.get(),
+                                       wallpaper != nullptr ? wallpaper->id : 0, img_dst);
     m_SharedResources->glass().upload(canvas);
   }
   auto paint_wallpaper = [&] {
-    const ImageId cid = wallpaper_id | kSharedImageBit;
+    const ImageId cid = wallpaper->id | kSharedImageBit;
     canvas.upload_image(cid, *wallpaper);
     canvas.draw_image(cid, img_dst, Radii{}, 1.0f);
   };

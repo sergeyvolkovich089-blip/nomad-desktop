@@ -94,6 +94,17 @@ void WindowManager::set_workarea(raster::RectF workarea) {
       vit->second.rect.snap(workarea);
     }
   }
+  // So must the snapped ones; relayout_workspace() has done those in sight.
+  for (const auto &[id, zone] : m_SnappedZones) {
+    if (m_Workspaces.workspace_of(id) == m_Workspaces.active_id() || is_tiled(id)) {
+      continue;
+    }
+    const auto rect = compute_snap_rect(zone, workarea, m_LayoutCfg);
+    m_Scene.set_window_geometry(id, rect);
+    if (auto vit = m_Visuals.find(id); vit != m_Visuals.end()) {
+      vit->second.rect.snap(rect);
+    }
+  }
 }
 
 void WindowManager::follow_screen_size() {
@@ -463,6 +474,20 @@ void WindowManager::restore_window(raster::SurfaceId id) {
   }
   sync_workspace_interactivity();
   m_Animating = true;
+}
+
+void WindowManager::unsnap_if_moved(raster::SurfaceId id) {
+  const auto it = m_SnappedZones.find(id);
+  const auto *w = m_Scene.find_window(id);
+  if (it == m_SnappedZones.end() || w == nullptr) {
+    return;
+  }
+  const auto r = compute_snap_rect(it->second, m_Workarea, m_LayoutCfg);
+  const auto &g = w->geometry;
+  if (std::abs(g.x - r.x) + std::abs(g.y - r.y) + std::abs(g.width - r.width) +
+          std::abs(g.height - r.height) > 1.0f) {
+    m_SnappedZones.erase(it);
+  }
 }
 
 void WindowManager::save_floating_rect(raster::SurfaceId id) {
@@ -924,6 +949,9 @@ void WindowManager::relayout_workspace(WorkspaceId ws_id,
             sit != m_SavedFloatingRects.end()) {
           m_Scene.set_window_geometry(wid, clamp_to_workarea(sit->second));
         }
+      } else if (const auto zit = m_SnappedZones.find(wid); zit != m_SnappedZones.end()) {
+        m_Scene.set_window_geometry(wid,
+                                    compute_snap_rect(zit->second, m_Workarea, m_LayoutCfg));
       } else {
         const auto clamped = clamp_to_workarea(w->geometry);
         if (clamped.x != w->geometry.x || clamped.y != w->geometry.y) {
@@ -1225,7 +1253,7 @@ bool WindowManager::handle_wm_shortcut(
       const auto focused = m_Scene.focused_window();
       const auto *w = m_Scene.find_window(focused);
       if (w != nullptr && w->role == protocol::SurfaceRole::Toplevel &&
-          !w->morphed_widget && !w->maximized) {
+          !w->morphed_widget && (!w->maximized || beside_column())) {
         (void)move_window_to_workspace(focused, ws_id);
       }
       return true;
@@ -1889,8 +1917,8 @@ WindowManager::process_input(const input::InputEvent &event) {
             moved_id, raster::WindowChromeAction::ToggleMaximize};
       }
     } else if (const auto *w = m_Scene.find_window(moved_id)) {
-      m_SavedFloatingRects[moved_id] = w->geometry;
-      m_SnappedZones.erase(moved_id);
+      unsnap_if_moved(moved_id); // a mere click on the title keeps the zone
+      save_floating_rect(moved_id);
       m_Visuals[moved_id].rect.set_target(w->geometry);
     }
     m_TrackedMoveWin = 0;
@@ -1952,10 +1980,9 @@ WindowManager::process_input(const input::InputEvent &event) {
         if (auto it = m_Visuals.find(w->id);
             it != m_Visuals.end() && m_Scene.resizing_window() == w->id) {
           it->second.rect.snap(w->geometry);
+          unsnap_if_moved(w->id);
         }
-        if (!w->maximized && !w->morphed_widget && !is_tiled(w->id)) {
-          m_SavedFloatingRects[w->id] = w->geometry;
-        }
+        save_floating_rect(w->id);
       }
     } else if (const auto *drop = std::get_if<raster::ScenePresentationDrop>(&ev)) {
       if (const auto *target_win = m_Scene.find_window(drop->target_surface_id)) {

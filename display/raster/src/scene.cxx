@@ -186,8 +186,7 @@ void CompositorScene::set_window_theme(WindowTheme theme) {
           win->app_id,
           win->color_override ? &*win->color_override : nullptr));
     }
-    win->chrome.reset();
-    rebuild_chrome(*win);
+    rebuild_chrome(*win); // the same chrome: it has the app's translations
   }
 }
 
@@ -759,6 +758,9 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
       }
     }
   }
+  if (m_HoveredWindow != hit_id) {
+    m_HoveredContent = 0;
+  }
   m_HoveredWindow = hit_id;
   m_Highlight.reset();
 
@@ -807,6 +809,13 @@ void CompositorScene::handle_pointer_move(const input::PointerMoveEvent &ev,
       }
     }
   }
+
+  if (!in_content && m_HoveredContent == hit->id && hit->content) {
+    for (auto &ui : hit->content->on_pointer_leave()) { // into the title bar
+      out.emplace_back(SceneUiEvent{hit->id, std::move(ui)});
+    }
+  }
+  m_HoveredContent = in_content ? hit->id : 0;
 
   if (in_content) {
     if (hit->chrome) {
@@ -1165,6 +1174,9 @@ void CompositorScene::handle_pointer_button(const input::PointerButtonEvent &ev,
                ++it) {
             if (!it->titlebar_widget_id.empty() &&
                 it->bounds.contains(wx, wy)) {
+              if (!it->enabled) {
+                return;
+              }
               if (pressed) {
                 m_Grab = PendingDragGrab{hit->id, it->titlebar_widget_id,
                                          it->presentation, ev.x, ev.y,
@@ -1728,13 +1740,16 @@ void CompositorScene::paint_context_menu(ICanvas2D &canvas,
   std::string hdr = m_ContextMenu.object.label.empty()
                         ? m_ContextMenu.object.object_type
                         : m_ContextMenu.object.label;
-  if (hdr.size() > 26) {
-    std::size_t cut = 25;
-    while (cut > 0 && (static_cast<unsigned char>(hdr[cut]) & 0xC0U) == 0x80U) {
-      --cut;
-    }
-    hdr = hdr.substr(0, cut) + "\xE2\x80\xA6";
-  }
+  const auto fitted = [&](std::string_view t, float size, float max_w) {
+    FontSpec spec;
+    spec.family = m_Fonts.default_family();
+    spec.size_px = size;
+    const FontId f = m_Fonts.resolve_font(spec);
+    auto out = m_Fonts.fit_text(f, t, max_w);
+    m_Fonts.release_font(f);
+    return out;
+  };
+  hdr = fitted(hdr, 10.0f, kMenuW - 20.0f);
   {
     TextDrawParams tp;
     tp.font_size = 10.0f;
@@ -1758,12 +1773,13 @@ void CompositorScene::paint_context_menu(ICanvas2D &canvas,
     tp.font_size = 11.5f;
     tp.color = hov ? (glass.active() ? st.shell_bg : Color{255, 255, 255, 255})
                    : (it.action.destructive ? st.close_bg : st.fg);
-    tp.text = it.action.label;
+    const bool tagged = !it.translated_from_type.empty() && !hov;
+    tp.text = fitted(it.action.label, 11.5f, ir.width - (tagged ? 58.0f : 16.0f));
     tp.bounds = RectF{ir.x + 8.0f, ir.y + 4.0f, ir.width - 16.0f, 18.0f};
     tp.baseline_y = ir.y + 17.0f;
     canvas.draw_text(tp);
 
-    if (!it.translated_from_type.empty() && !hov) {
+    if (tagged) {
       TextDrawParams tag;
       tag.font_size = 8.5f;
       tag.color = st.muted_fg;

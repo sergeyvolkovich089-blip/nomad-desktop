@@ -4,6 +4,7 @@
 #include <giraffa/protocol/codec.hxx>
 #include <giraffa/raster.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -1059,6 +1060,161 @@ void test_raster_regressions() {
   std::cout << "   [PASS]\n";
 }
 
+/// Texts of a picture, in order.
+std::vector<std::string> texts_of(const raster::DisplayList &dl) {
+  std::vector<std::string> out;
+  for (const auto &c : dl.commands()) {
+    if (const auto *t = std::get_if<raster::CmdDrawText>(&c)) out.push_back(t->params.text);
+  }
+  return out;
+}
+
+void test_scroll_hover_titles_and_menus() {
+  std::cout << "7) Scroll position, hover, title-bar widgets, menus, names of tray items...\n";
+  raster::CompositorScene scene;
+  auto &fonts = scene.fonts();
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+
+  // A list loaded again keeps its place, another one starts at the top.
+  raster::DocumentSurface doc(fonts);
+  doc.set_viewport(200, 100, 1.0f);
+  const std::string tall = "<div style='height:1000px'>x</div>";
+  CHECK(doc.load_document(tall, {}, {}, "dir a"));
+  (void)doc.layout();
+  doc.set_scroll_offset(0, 300);
+  CHECK(doc.load_document(tall + "<p>one more</p>", {}, {}, "dir a"));
+  (void)doc.layout();
+  CHECK(doc.scroll_y() == 300.0f);
+  CHECK(doc.load_document("<div style='height:250px'>x</div>", {}, {}, "dir a"));
+  const float height = doc.layout();
+  CHECK(doc.scroll_y() > 0.0f && doc.scroll_y() == height - 100.0f); // it got shorter
+  CHECK(doc.load_document(tall, {}, {}, "dir b"));
+  (void)doc.layout();
+  CHECK(doc.scroll_y() == 0.0f);
+
+  // Title-bar widgets.
+  auto content = std::make_shared<raster::DocumentSurfaceContent>(fonts);
+  raster::WindowCreateParams wp;
+  wp.id = 5;
+  wp.app_id = "notes";
+  wp.decoration = protocol::DecorationMode::Themed;
+  wp.geometry = raster::RectF{0, 0, 600, 300};
+  auto *win = scene.create_window(wp, content);
+  CHECK(win != nullptr && win->chrome != nullptr);
+  objects::LiveWidget save, off;
+  save.widget_id = "save";
+  save.label = "Save";
+  save.i18n_key = "actions.save";
+  off.widget_id = "off";
+  off.label = "Off";
+  off.enabled = false;
+  CHECK(scene.set_window_titlebar_widgets(5, {save, off}));
+  const std::string uk = "actions.save = Зберегти\n";
+  CHECK(win->chrome->register_catalog(
+      "uk", {reinterpret_cast<const std::uint8_t *>(uk.data()), uk.size()}));
+  scene.set_system_locale(i18n::LocaleId::from_tag("uk"));
+  CHECK(win->chrome->widget_text("save") == "Зберегти");
+  scene.set_window_theme(raster::WindowTheme::sidebar_theme());
+  scene.set_window_theme(raster::WindowTheme{});
+  CHECK(win->chrome->widget_text("save") == "Зберегти"); // a theme is not a language
+
+  auto click = [&](std::string_view id) {
+    const auto r = win->chrome->element_rect(id);
+    CHECK(!r.empty());
+    int activated = 0;
+    for (const auto action : {input::ButtonAction::Pressed, input::ButtonAction::Released}) {
+      for (const auto &e : scene.process_input(input::PointerButtonEvent{
+               0, action, r.x + r.width * 0.5f, r.y + r.height * 0.5f, 0, 1})) {
+        activated += std::holds_alternative<raster::SceneTitlebarWidgetActivated>(e) ? 1 : 0;
+      }
+    }
+    return activated;
+  };
+  CHECK(click("wm-widget-save") == 1);
+  CHECK(click("wm-widget-off") == 0);
+
+  // From the content into the title bar: nothing in the content stays lit.
+  content->document().load_document(
+      "<div id='b' style='width:300px;height:100px;background:#111'>x</div>",
+      "#b:hover{background:#ff0000 !important}");
+  const auto cr = win->content_rect_screen();
+  auto lit = [&] {
+    for (const auto &c : content->document().ensure_display_list().commands()) {
+      if (const auto *f = std::get_if<raster::CmdFillRect>(&c); f && f->color.r == 255) return true;
+    }
+    return false;
+  };
+  (void)content->document().ensure_display_list();
+  (void)scene.process_input(input::PointerMoveEvent{cr.x + 30, cr.y + 30, 0, 2});
+  CHECK(lit());
+  (void)scene.process_input(input::PointerMoveEvent{cr.x + 30, cr.y - 5, 0, 3});
+  CHECK(!lit());
+
+  // The object menu cuts names by their width, not by bytes.
+  auto menu_title = [&](const std::string &label) {
+    scene.actions().register_actions(
+        0, {objects::ObjectAction{"t.open", "Open", {}, {}, {"giraffa/fs.file"}, false, 0}}, true);
+    content->document().load_document("<div data-obj-type='giraffa/fs.file' data-obj-ref='file:///a' "
+                                      "data-obj-label='" + label +
+                                      "' style='width:200px;height:60px'>f</div>");
+    (void)content->presentation_snapshot();
+    (void)scene.process_input(input::PointerButtonEvent{
+        1, input::ButtonAction::Pressed, cr.x + 20, cr.y + 20, 0, 4});
+    CHECK(scene.context_menu().open);
+    raster::DisplayList dl;
+    scene.paint_context_menu(dl);
+    scene.close_context_menu();
+    return texts_of(dl).at(0);
+  };
+  CHECK(menu_title("Фотографии из отпуска") == "Фотографии из отпуска");
+  const std::string longer = "Фотографии из отпуска на море, лето и осень, первая часть";
+  const auto cut = menu_title(longer);
+  CHECK(cut.ends_with("…") && cut.size() > 40);
+  CHECK(longer.starts_with(cut.substr(0, cut.size() - std::string("…").size())));
+
+  // Windows give their fonts back.
+  const auto fonts_before = fonts.instance_count();
+  for (int i = 0; i < 20; ++i) {
+    raster::WindowChrome chrome(fonts, nullptr);
+    raster::WindowFrameState st;
+    st.title = "A window";
+    (void)chrome.relayout(raster::WindowTheme{}, st, {}, 400, 300);
+    raster::DisplayList dl;
+    chrome.paint(dl);
+  }
+  CHECK(fonts.instance_count() == fonts_before);
+
+  // The narrow column names its tray items too.
+  raster::ShellSurfaceContent sh(fonts);
+  auto m = std::make_shared<raster::ShellModel>();
+  m->column = true;
+  m->rail_collapsed = true;
+  m->rail_width = 44.0f;
+  m->tray_items = {{"ext-item:1", "build", "Build", "12/12 OK", true}};
+  sh.set_viewport(1280, 720, 1.0f);
+  sh.set_peek_delay(std::chrono::milliseconds{0});
+  sh.set_model(m);
+  auto frame = [&] {
+    raster::DisplayList dl;
+    sh.paint(dl, raster::RectF{0, 0, 1280, 720});
+    raster::DisplayList top;
+    sh.paint_topmost_overlay(top);
+    return texts_of(top);
+  };
+  (void)frame();
+  raster::RectF icon{};
+  for (const auto &h : sh.hits()) {
+    if (h.id == "ext-item:1") icon = h.rect;
+  }
+  CHECK(!icon.empty());
+  sh.on_pointer_move(icon.x + 5, icon.y + 5, 0);
+  (void)frame();
+  const auto names = frame();
+  CHECK(std::ranges::find(names, "Build: 12/12 OK") != names.end());
+  std::cout << "   [PASS]\n";
+}
+
 int main() {
   test_font_engine_harfbuzz();
   test_document_surface_html_css_svg();
@@ -1067,6 +1223,7 @@ int main() {
   test_glass_themes();
   test_live_theme_switch();
   test_raster_regressions();
+  test_scroll_hover_titles_and_menus();
   std::cout << "All rasterizer tests passed.\n";
   return 0;
 }

@@ -198,7 +198,8 @@ int main(int argc, char **argv) {
       auto &ps = model.pages[view.page];
       settings::load_page(ps, read_doc(*fs, ps.path));
     }
-    (void)surface.load_document(settings::build_settings_html(model, view), css);
+    (void)surface.load_document(settings::build_settings_html(model, view), css, {},
+                                std::nullopt, "page " + std::to_string(view.page));
     (void)surface.commit(frame_token++);
   };
 

@@ -55,6 +55,12 @@ WindowChrome::WindowChrome(FontEngine &fonts, ResourceStore *shared_resources)
   m_Snapshot = std::make_shared<objects::PresentationSnapshot>();
 }
 
+WindowChrome::~WindowChrome() {
+  for (const auto &[key, id] : m_FontCache) {
+    m_Fonts.release_font(id);
+  }
+}
+
 void WindowChrome::set_locale(const i18n::LocaleId &locale) {
   m_Translator.set_locale(locale);
   rerun_layout();
@@ -150,7 +156,7 @@ std::string WindowChrome::hit_test_control(float x, float y) const {
     }
   }
   for (auto it = m_Widgets.rbegin(); it != m_Widgets.rend(); ++it) {
-    if (contains(it->rect, x, y)) return "wm-widget-" + it->w.widget_id;
+    if (it->w.enabled && contains(it->rect, x, y)) return "wm-widget-" + it->w.widget_id;
   }
   return {};
 }
@@ -397,6 +403,7 @@ void WindowChrome::build_snapshot() {
     objects::PresentationHitEntry e;
     e.element_id = "wm-widget-" + b.w.widget_id;
     e.titlebar_widget_id = b.w.widget_id;
+    e.enabled = b.w.enabled;
     e.bounds = objects::BoxF{b.rect.x, b.rect.y, b.rect.width, b.rect.height};
     e.presentation = b.w.presentation;
     e.accepted_drop_types = b.w.accepted_drop_types;
@@ -615,10 +622,9 @@ void WindowChrome::paint(ICanvas2D &c, std::optional<RectF> screen) const {
                               "?size=" + std::to_string(sz);
       if (const ImageId img_id = m_SharedResources->resolve_image(uri);
           img_id != 0) {
-        if (const ImageBitmap *bmp =
-                m_SharedResources->acquire_bitmap(img_id, sz, sz);
+        if (const auto bmp = m_SharedResources->acquire_bitmap(img_id, sz, sz);
             bmp != nullptr && bmp->valid()) {
-          const ImageId cid = img_id | kSharedImageBit;
+          const ImageId cid = bmp->id | kSharedImageBit;
           c.upload_image(cid, *bmp);
           const RectF ir{r.x + 1.0f, r.y + 1.0f,
                          std::max(1.0f, r.width - 2.0f),

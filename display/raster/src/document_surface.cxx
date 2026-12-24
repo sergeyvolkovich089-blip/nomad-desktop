@@ -586,12 +586,12 @@ public:
     const auto phys_h = static_cast<std::uint32_t>(
         std::max(1.0f, std::ceil(dst.height * m_Owner.m_ScaleFactor)));
 
-    const ImageBitmap *bmp = store->acquire_bitmap(id, phys_w, phys_h);
+    const auto bmp = store->acquire_bitmap(id, phys_w, phys_h);
     if (bmp == nullptr || !bmp->valid()) {
       return;
     }
 
-    const ImageId canvas_img_id = static_cast<ImageId>(image_id);
+    const ImageId canvas_img_id = encode_image_handle(is_shared, bmp->id);
     canvas->upload_image(canvas_img_id, *bmp);
 
     canvas->save();
@@ -861,13 +861,13 @@ public:
           "svg { color: " + format_css_color(current_color) + "; fill: none; }";
     }
 
-    const ImageBitmap *bmp =
+    const auto bmp =
         m_Owner.m_LocalResources.acquire_bitmap(id, phys_w, phys_h, override_css);
     if (bmp == nullptr || !bmp->valid()) {
       return;
     }
 
-    const ImageId canvas_img_id = static_cast<ImageId>(svg_id);
+    const ImageId canvas_img_id = encode_image_handle(is_shared, bmp->id);
     canvas->upload_image(canvas_img_id, *bmp);
 
     canvas->save();
@@ -1358,7 +1358,15 @@ void DocumentSurface::unregister_resource(std::string_view uri) {
 }
 
 bool DocumentSurface::load_document(std::string_view html, std::string_view css,
-                                    std::string_view base_uri) {
+                                    std::string_view base_uri,
+                                    std::string_view view_key) {
+  if (std::string view = std::string(base_uri) + '\n' + std::string(view_key);
+      view != m_View) {
+    m_View = std::move(view);
+    m_ScrollX = 0.0f;
+    m_ScrollY = 0.0f;
+  } // else layout() keeps the position inside the new document
+  m_LocalResources.next_document();
   m_BaseUri = std::string(base_uri);
   m_UserCss = std::string(css);
 
@@ -1389,8 +1397,6 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
     m_Document->root()->compute_styles(true);
   }
 
-  m_ScrollX = 0.0f;
-  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
@@ -1413,8 +1419,6 @@ bool DocumentSurface::set_slot_html(std::string_view slot_name,
   apply_translations();
   m_Document->root()->compute_styles(true);
   m_Document->invalidate_layout_cache();
-  m_ScrollX = 0.0f;
-  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
@@ -1455,8 +1459,6 @@ bool DocumentSurface::update_presentation_state(std::string_view object_uri,
 
   m_Document->root()->compute_styles(true);
   m_Document->invalidate_layout_cache();
-  m_ScrollX = 0.0f;
-  m_ScrollY = 0.0f;
   m_LayoutDirty = true;
   mark_dirty();
   return true;

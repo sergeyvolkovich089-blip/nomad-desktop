@@ -436,7 +436,7 @@ private:
   void handle_text_input(const input::TextInputEvent &ev,
                          std::vector<SceneEvent> &out);
 
-  FontEngine m_Fonts;
+  mutable FontEngine m_Fonts; // painting measures text with it
   ResourceStore m_SharedResources;
   objects::TypeRegistry m_Types;
   std::unique_ptr<objects::IActionRegistry> m_Actions;
@@ -449,6 +449,7 @@ private:
   std::vector<SurfaceId> m_ZOrder;
   SurfaceId m_FocusedWindow = 0;
   SurfaceId m_HoveredWindow = 0;
+  SurfaceId m_HoveredContent = 0; // the pointer is over its content, not its frame
 
   ActiveGrab m_Grab;
   InputExpectation m_ActiveExpectation;

@@ -46,6 +46,9 @@ table LoadDocument {
   base_uri: string;
   /// Optional explicit layout viewport; if unset, surface logical size is used.
   viewport: Size;
+  /// Names what the document shows (a folder, a page of settings). Loading the
+  /// same thing again keeps the scroll position; another one starts at the top.
+  view_key: string;
 }
 
 table PatchSetText {

@@ -3,6 +3,7 @@
 #include <giraffa/apps/app_registry.hxx>
 #include <giraffa/apps/app_resources.hxx>
 #include <giraffa/raster/display_list.hxx>
+#include <giraffa/raster/document_surface.hxx>
 #include <giraffa/raster/font_engine.hxx>
 #include <giraffa/raster/image_decoder.hxx>
 #include <giraffa/raster/resource_store.hxx>
@@ -11,8 +12,12 @@
 #include <giraffa/vfs/trash_policy.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -136,7 +141,7 @@ void test_content_based_decoding() {
   CHECK(png_id != 0);
   std::uint32_t w = 0, h = 0;
   CHECK(store.get_image_size(png_id, w, h) && w == 1 && h == 1);
-  const auto *bmp = store.acquire_bitmap(png_id);
+  const auto bmp = store.acquire_bitmap(png_id);
   CHECK(bmp && bmp->rgba[0] == 0xFF && bmp->rgba[1] == 0x00);
 
   // SVG with BOM, prolog, comment and doctype, registered as Image.
@@ -363,11 +368,138 @@ void test_bundled_app_manifests_and_icons() {
     const auto active_id = store.resolve_image(
         "app://" + std::string(id) + "/icon/active?size=24");
     CHECK(idle_id != 0 && active_id != 0 && idle_id != active_id);
-    const auto *bmp = store.acquire_bitmap(active_id, 24, 24);
+    const auto bmp = store.acquire_bitmap(active_id, 24, 24);
     CHECK(bmp != nullptr && bmp->valid() && bmp->width == 24 &&
           bmp->height == 24);
   }
   std::cout << "   [PASS] giraffa-filer, giraffa-demo-editor, giraffa-build icons\n";
+}
+
+/// "FLAT" + width/2 + height/2 + red + one more byte: a picture of one colour.
+class FlatDecoder final : public raster::IImageDecoder {
+public:
+  std::string_view name() const noexcept override { return "flat"; }
+  bool sniff(std::span<const std::uint8_t> b) const override {
+    return b.size() >= 4 && b[0] == 'F' && b[1] == 'L' && b[2] == 'A' && b[3] == 'T';
+  }
+  bool decode(std::span<const std::uint8_t> b, raster::ImageBitmap &out) const override {
+    if (b.size() < 8) return false; // cut short
+    out.width = b[4] * 2U;
+    out.height = b[5] * 2U;
+    out.rgba.assign(std::size_t{out.width} * out.height * 4U, b[6]);
+    return true;
+  }
+};
+
+Bytes flat(int w, int h, std::uint8_t red) {
+  return {'F', 'L', 'A', 'T', static_cast<std::uint8_t>(w / 2),
+          static_cast<std::uint8_t>(h / 2), red, 0};
+}
+
+void test_image_store_sizes_limit_and_changes() {
+  std::cout << "7) Several sizes at once, a memory limit, files that change...\n";
+  struct File {
+    Bytes bytes;
+    std::uint64_t stamp = 1;
+    int reads = 0;
+  };
+  std::map<std::string, File, std::less<>> files;
+  raster::ImageDecoderRegistry::instance().add(std::make_shared<FlatDecoder>());
+  const auto use_files = [&](raster::ResourceStore &store) {
+    store.set_uri_loader(
+        [&](std::string_view uri) -> std::optional<Bytes> {
+          const auto it = files.find(uri);
+          if (it == files.end()) return std::nullopt;
+          ++it->second.reads;
+          return it->second.bytes;
+        },
+        [&](std::string_view uri) -> std::uint64_t {
+          const auto it = files.find(uri);
+          return it == files.end() ? 0 : it->second.stamp;
+        },
+        std::chrono::milliseconds(0));
+  };
+
+  { // a wallpaper and its thumbnail in one picture
+    raster::ResourceStore store;
+    use_files(store);
+    files["wall"] = {flat(400, 200, 10)};
+    const auto id = store.resolve_image("wall");
+    const auto large = store.acquire_bitmap(id, 200, 100);
+    const auto small = store.acquire_bitmap(id, 40, 20);
+    CHECK(large && small && large->width == 200 && small->width == 40);
+    CHECK(large->id != small->id);
+    CHECK(store.acquire_bitmap(id, 200, 100) == large && files["wall"].reads == 1);
+  }
+
+  { // the limit holds, and what was dropped comes back
+    raster::ResourceStore store;
+    use_files(store);
+    constexpr std::size_t kOne = 100 * 100 * 4;
+    store.set_pixel_limit(kOne * 4);
+    std::vector<raster::ImageId> ids;
+    for (int i = 0; i < 20; ++i) {
+      const auto uri = "photo" + std::to_string(i);
+      files[uri] = {flat(100, 100, static_cast<std::uint8_t>(i))};
+      ids.push_back(store.resolve_image(uri));
+      const auto b = store.acquire_bitmap(ids.back());
+      CHECK(b && b->rgba[0] == i);
+      CHECK(store.pixel_bytes() <= kOne * 4);
+    }
+    const auto first = store.acquire_bitmap(ids[0]);
+    CHECK(first && first->rgba[0] == 0 && files["photo0"].reads == 2);
+    files.erase("photo1"); // gone together with its pixels: no picture, no retries
+    CHECK(!store.acquire_bitmap(ids[1]) && !store.acquire_bitmap(ids[1]));
+  }
+
+  { // a file still being written, then replaced
+    raster::ResourceStore store;
+    use_files(store);
+    const auto whole = flat(8, 8, 50);
+    CHECK(store.resolve_image("new") == 0); // not there yet
+    files["new"] = {Bytes(whole.begin(), whole.begin() + 5)};
+    CHECK(store.resolve_image("new") == 0);
+    CHECK(store.resolve_image("new") == 0 && files["new"].reads == 1); // not every frame
+    files["new"].bytes = whole;
+    files["new"].stamp = 2;
+    const auto id = store.resolve_image("new");
+    const auto before = store.acquire_bitmap(id);
+    CHECK(id != 0 && before && before->rgba[0] == 50);
+    files["new"].bytes = flat(8, 8, 90);
+    files["new"].stamp = 3;
+    CHECK(store.resolve_image("new") == id);
+    const auto after = store.acquire_bitmap(id);
+    CHECK(after && after->rgba[0] == 90 && after->id != before->id);
+    files["new"].bytes.resize(5); // half of the next one: keep showing this one
+    files["new"].stamp = 4;
+    CHECK(store.resolve_image("new") == id && store.acquire_bitmap(id) == after);
+  }
+
+  { // inline SVGs of documents that are gone
+    raster::FontEngine fonts;
+    raster::DocumentSurface doc(fonts);
+    doc.set_viewport(200, 100, 1.0f);
+    auto show = [&](int x) {
+      CHECK(doc.load_document("<svg width='20' height='20'><rect width='20' height='20'/></svg>"
+                              "<svg width='20' height='20'><rect x='" +
+                              std::to_string(x) + "' width='9' height='9'/></svg>"));
+      std::vector<raster::ImageId> drawn;
+      for (const auto &c : doc.ensure_display_list().commands()) {
+        if (const auto *i = std::get_if<raster::CmdDrawImage>(&c)) drawn.push_back(i->image_id);
+      }
+      CHECK(drawn.size() == 2);
+      return drawn;
+    };
+    const auto first = show(0);
+    std::size_t most = 0;
+    for (int i = 1; i < 30; ++i) {
+      const auto drawn = show(i);
+      CHECK(drawn[0] == first[0] && drawn[1] != first[1]); // the same icon is not made anew
+      most = std::max(most, doc.resources().pixel_bytes());
+    }
+    CHECK(most <= 20U * 20U * 4U * 3U); // the common one, the last two others
+  }
+  std::cout << "   [PASS] own id per size, limit, half-written and replaced files, SVGs\n";
 }
 
 } // namespace
@@ -379,6 +511,7 @@ int main() {
   test_xdg_app_resources();
   test_chrome_and_dock_icons();
   test_bundled_app_manifests_and_icons();
+  test_image_store_sizes_limit_and_changes();
   std::cout << "All resources tests passed.\n";
   return 0;
 }

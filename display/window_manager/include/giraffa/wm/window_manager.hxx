@@ -121,6 +121,8 @@ public:
 
   /// Records the window's current geometry as its saved floating rect (if not maximized).
   void save_floating_rect(raster::SurfaceId id);
+  /// A snapped window that was moved or resized by hand is an ordinary one again.
+  void unsnap_if_moved(raster::SurfaceId id);
 
   /// Returns the saved floating rect for `id`, if recorded.
   [[nodiscard]] std::optional<raster::RectF>

@@ -73,6 +73,10 @@ public:
                                     FontMetrics *out_metrics = nullptr);
 
   void release_font(FontId id);
+  [[nodiscard]] std::size_t instance_count() const noexcept { return m_Instances.size(); }
+
+  /// `text`, or as much of its beginning as fits into `max_w` with an ellipsis.
+  [[nodiscard]] std::string fit_text(FontId id, std::string_view text, float max_w) const;
 
   [[nodiscard]] FontMetrics get_metrics(FontId id) const;
   [[nodiscard]] const FontSpec *get_spec(FontId id) const noexcept;

@@ -383,6 +383,29 @@ int main() {
     CHECK(saw_partial_aa);
   }
 
+  // 1b) Half-transparent pixels of a Wayland app are already multiplied by alpha
+  {
+    DisplayList dl;
+    PostProcessParams pp;
+    pp.dither = 0.0f;
+    dl.set_post_process(pp);
+    dl.fill_rect(RectF{0, 0, 256, 256}, {}, Color{255, 255, 255, 255});
+    ImageBitmap half;
+    half.width = half.height = 16;
+    for (int i = 0; i < 16 * 16; ++i) half.rgba.insert(half.rgba.end(), {128, 0, 0, 128});
+    half.premultiplied = true;
+    dl.upload_image(1, half);
+    dl.draw_image(1, RectF{20, 20, 64, 64}, {}, 1.0f);
+    half.premultiplied = false; // the same numbers from a picture file: darker red
+    dl.upload_image(2, half);
+    dl.draw_image(2, RectF{120, 20, 64, 64}, {}, 1.0f);
+    CHECK(h.render_and_readback(dl, rgba));
+    const auto app = OffscreenHarness::px(rgba, 52, 52);
+    const auto file = OffscreenHarness::px(rgba, 152, 52);
+    CHECK(app[0] >= 252 && std::abs(app[1] - 127) <= 3 && std::abs(app[2] - 127) <= 3);
+    CHECK(std::abs(file[0] - 191) <= 3 && std::abs(file[1] - 127) <= 3);
+  }
+
   // 2) Offscreen layer group opacity & rounded mask (zero double-blending)
   {
     DisplayList dl;

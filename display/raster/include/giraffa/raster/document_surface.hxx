@@ -80,9 +80,10 @@ public:
                          std::span<const std::uint8_t> data);
   void unregister_resource(std::string_view uri);
 
-  /// Loads or replaces the HTML+CSS document.
+  /// Loads or replaces the HTML+CSS document. The scroll position stays when it
+  /// shows the same thing as before: the same `base_uri` and `view_key`.
   bool load_document(std::string_view html, std::string_view css = {},
-                     std::string_view base_uri = {});
+                     std::string_view base_uri = {}, std::string_view view_key = {});
 
   /// Applies an atomic batch of protocol DOM/CSS patch operations.
   bool apply_dom_patch(const protocol::ApplyDomPatch &patch);
@@ -166,6 +167,7 @@ private:
   std::uint64_t m_PresentationGen = 0;
 
   std::string m_BaseUri;
+  std::string m_View; // what the document shows: base_uri + view_key
   std::string m_ThemeCss;
   std::string m_UserCss;
   std::string m_Title;

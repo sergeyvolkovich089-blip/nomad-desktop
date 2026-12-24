@@ -1271,7 +1271,14 @@ int main(int argc, char **argv) {
                               all_visible, shown_entries, left_out, trashed_items,
                               trash_policy->policy_name(), crumb_paths);
     }
-    (void)surface.load_document(html, filer_css);
+    // The same list keeps its place when something in it is clicked or changes.
+    const std::string view_key =
+        state.apps_mode
+            ? "apps\n" + std::to_string(static_cast<int>(apps_view.tab)) + '\n' +
+                  apps_view.category + '\n' + apps_view.query
+            : "dir\n" + state.current_dir + '\n' +
+                  std::to_string(static_cast<int>(state.filter));
+    (void)surface.load_document(html, filer_css, {}, std::nullopt, view_key);
     (void)surface.commit(frame_token++);
   };
 

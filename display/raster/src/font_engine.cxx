@@ -318,6 +318,23 @@ FontId FontEngine::resolve_font(const FontSpec &spec,
 
 void FontEngine::release_font(FontId id) { m_Instances.erase(id); }
 
+std::string FontEngine::fit_text(FontId id, std::string_view text, float max_w) const {
+  std::string s(text);
+  if (measure_text(id, s) <= max_w) {
+    return s;
+  }
+  while (!s.empty()) {
+    while (s.size() > 1 && (static_cast<unsigned char>(s.back()) & 0xC0U) == 0x80U) {
+      s.pop_back(); // the rest of a character of several bytes
+    }
+    s.pop_back();
+    if (measure_text(id, s + "\xE2\x80\xA6") <= max_w) {
+      return s + "\xE2\x80\xA6";
+    }
+  }
+  return s;
+}
+
 FontMetrics FontEngine::get_metrics(FontId id) const {
   if (auto it = m_Instances.find(id); it != m_Instances.end()) {
     return it->second.metrics;

@@ -1140,6 +1140,53 @@ void test_focus_tiling_and_tabs_keep_their_place() {
   CHECK(std::any_of(hooks.begin(), hooks.end(), [&](const auto &h) {
     return h.kind == wm::ShellHookKind::Minimize && h.surface_id == id;
   }));
+
+  // A snapped window keeps to its half when the column gets wider, also in a
+  // space that is not shown, and a click on its title does not make it forget
+  // the size it had before.
+  {
+    raster::CompositorScene s2;
+    wm::WindowManager w2(s2, raster::RectF{44, 0, 1236, 720}, 3);
+    auto put = [&](raster::SurfaceId wid) {
+      raster::WindowCreateParams p;
+      p.id = wid;
+      p.role = protocol::SurfaceRole::Toplevel;
+      p.decoration = protocol::DecorationMode::Themed;
+      p.geometry = {300, 100, 400, 300};
+      CHECK(s2.create_window(p, nullptr) != nullptr);
+      w2.manage_window(wid);
+      (void)w2.process_input(input::KeyInputEvent{.key = input::KeyCode::Left,
+                                                  .action = input::KeyAction::Pressed,
+                                                  .modifiers = input::ModSuper});
+      const auto &g = s2.find_window(wid)->geometry;
+      CHECK(g.x < 60.0f && g.height > 600.0f);
+    };
+    put(1);
+    CHECK(w2.move_window_to_workspace(1, 1));
+    put(2);
+    const auto narrow = s2.find_window(2)->geometry;
+    for (const auto action : {input::ButtonAction::Pressed, input::ButtonAction::Released}) {
+      (void)w2.process_input(input::PointerButtonEvent{
+          .action = action, .x = narrow.x + narrow.width * 0.5f, .y = narrow.y + 12});
+    }
+    w2.set_workarea({252, 0, 1028, 720});
+    for (const raster::SurfaceId wid : {1U, 2U}) {
+      const auto &g = s2.find_window(wid)->geometry;
+      CHECK(g.x > 251.0f && g.width < narrow.width && g.height > 600.0f);
+    }
+    (void)w2.process_input(input::KeyInputEvent{.key = input::KeyCode::Down,
+                                                .action = input::KeyAction::Pressed,
+                                                .modifiers = input::ModSuper});
+    CHECK(s2.find_window(2)->geometry.width == 400.0f);
+
+    // Beside the column a maximized window goes along to another space too.
+    CHECK(w2.toggle_maximized(2));
+    (void)w2.process_input(
+        input::KeyInputEvent{.key = input::KeyCode::Digit2,
+                             .action = input::KeyAction::Pressed,
+                             .modifiers = input::ModSuper | input::ModShift});
+    CHECK(w2.workspaces().workspace_of(2) == wm::WorkspaceId{1});
+  }
   std::cout << "   [PASS] focus follows the screen, sizes survive tiling and tabs\n";
 }
 

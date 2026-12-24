@@ -347,6 +347,7 @@ private:
     std::string pending_html;
     std::string pending_css;
     std::string pending_base_uri;
+    std::string pending_view_key;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> pending_viewport;
     std::vector<std::vector<std::uint8_t>> pending_patches;
   };

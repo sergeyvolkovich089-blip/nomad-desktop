@@ -140,10 +140,13 @@ public:
       std::span<const protocol::Rect> damage = {});
 
   // ---- Mode 2: HTML+CSS Document & DOM patches ----
+  /// `view_key` names what the document shows (a folder, a page): with the same
+  /// key the scroll position stays, with another one it starts at the top.
   [[nodiscard]] ipc::TransportStatus
   load_document(std::string_view html, std::string_view css = {},
                 std::string_view base_uri = {},
-                std::optional<protocol::Size> viewport = std::nullopt);
+                std::optional<protocol::Size> viewport = std::nullopt,
+                std::string_view view_key = {});
 
   [[nodiscard]] ipc::TransportStatus
   register_resource_inline(std::string_view uri, protocol::ResourceKind kind,

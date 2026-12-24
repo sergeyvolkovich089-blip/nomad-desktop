@@ -725,6 +725,17 @@ int main(int argc, char **argv) {
                 return std::nullopt;
               }
               return apps::resolve_app_uri(uri, app_registry, *app_resources);
+            },
+            [](std::string_view uri) -> std::uint64_t {
+              // A picture that is replaced, or was still being written, is read again.
+              if (!uri.starts_with("file://")) return 0;
+              const auto p = resolve_project_path(uri.substr(7));
+              std::error_code ec;
+              const auto time = std::filesystem::last_write_time(p, ec);
+              if (ec) return 0;
+              const auto size = std::filesystem::file_size(p, ec);
+              return (static_cast<std::uint64_t>(time.time_since_epoch().count()) * 31U +
+                      (ec ? 0U : size)) | 1U;
             });
         wm.workspaces().configure_boards(session.config().boards);
         wm.set_grouping_policy(wm::make_window_grouping_policy(
@@ -748,7 +759,7 @@ int main(int argc, char **argv) {
                     {"image/*"}, false, 0},
                 objects::ObjectAction{
                     "sys.open-parent", "Open Containing Folder", {}, {},
-                    {"giraffa/fs.dir"}, false, 0},
+                    {"giraffa/fs.file", "giraffa/fs.dir"}, false, 0},
             },
             /*replace=*/true);
         auto shell_surface = std::make_shared<raster::ShellSurfaceContent>(
@@ -1428,12 +1439,14 @@ int main(int argc, char **argv) {
                     const std::string lbl = pa->object()->label()
                                                 ? pa->object()->label()->str()
                                                 : std::string{};
-                    if (aid == "sys.open" || aid == "sys.open-parent") {
-                      const bool is_dir =
-                          (otype == "giraffa/fs.dir") ||
-                          (aid == "sys.open-parent");
-                      dispatch_actions_locked(
-                          {wm::SessionActionOpenUri{uri, otype, is_dir}});
+                    if (aid == "sys.open") {
+                      dispatch_actions_locked({wm::SessionActionOpenUri{
+                          uri, otype, otype == "giraffa/fs.dir"}});
+                    } else if (aid == "sys.open-parent" && uri.starts_with("file://")) {
+                      std::filesystem::path p(uri.substr(7));
+                      if (!p.has_filename()) p = p.parent_path(); // "/a/b/"
+                      dispatch_actions_locked({wm::SessionActionOpenUri{
+                          "file://" + p.parent_path().string(), "giraffa/fs.dir", true}});
                     } else if (aid == "sys.set-wallpaper") {
                       if (const auto wp = wallpaper_backend->resolve(uri)) {
                         wallpaper_by_hand_locked();

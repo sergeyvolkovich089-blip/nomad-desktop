@@ -150,6 +150,9 @@ struct ImageBitmap {
   bool premultiplied = false;
   /// Monotonically incremented when pixels change (used by GPU texture caches).
   std::uint64_t generation = 1;
+  /// Set by ResourceStore: the id to upload and draw these pixels under. Every
+  /// size of an image has its own, so two of them can be in one picture.
+  ImageId id = 0;
 
   [[nodiscard]] bool valid() const noexcept {
     return width > 0 && height > 0 &&

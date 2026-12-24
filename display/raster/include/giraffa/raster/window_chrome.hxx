@@ -26,6 +26,10 @@ class WindowChrome {
 public:
   explicit WindowChrome(FontEngine &fonts,
                         ResourceStore *shared_resources = nullptr);
+  ~WindowChrome();
+
+  WindowChrome(const WindowChrome &) = delete;
+  WindowChrome &operator=(const WindowChrome &) = delete;
 
   void set_locale(const i18n::LocaleId &locale);
   bool register_catalog(std::string_view uri, std::span<const std::uint8_t> bytes);

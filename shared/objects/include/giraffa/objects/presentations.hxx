@@ -60,6 +60,8 @@ struct PresentationHitEntry {
   /// Set when the shell shows another window's titlebar widget (the merged
   /// header of a maximized window): clicks and drags belong to that window.
   std::uint64_t owner_surface_id = 0;
+  /// A disabled titlebar widget takes the click and does nothing with it.
+  bool enabled = true;
 };
 
 /// Immutable snapshot of all Live Presentations and drop targets in a surface.
