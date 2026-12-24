@@ -79,9 +79,13 @@ public:
                      std::span<const std::uint8_t> font_bytes);
 
   void clear_cached_images() noexcept;
-  /// Frees GPU textures not touched for more than `max_unused_frames` frames.
+  /// Frees GPU textures not touched for more than `max_unused_frames` frames, and
+  /// the oldest of those not in this frame when they take more than
+  /// `max_unused_bytes` (every step of resizing makes a new wallpaper).
   /// Must be called outside any active Vulkan command buffer recording.
-  void sweep_unused_images(std::uint64_t max_unused_frames = 120) noexcept;
+  void sweep_unused_images(std::uint64_t max_unused_frames = 120,
+                           std::size_t max_unused_bytes = std::size_t{64} << 20U) noexcept;
+  [[nodiscard]] std::size_t image_bytes() const noexcept;
 
   // ICanvas2D overrides
   void save() override;

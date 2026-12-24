@@ -131,7 +131,8 @@ private:
     Clock::time_point checked{};
   };
 
-  [[nodiscard]] std::optional<ImageEntry> load(const std::string &uri);
+  /// `measure_only`: the size is enough for now, if the header tells it.
+  [[nodiscard]] std::optional<ImageEntry> load(const std::string &uri, bool measure_only);
   void put(ImageId id, ImageEntry entry);
   void erase_image(ImageId id);
   void drop_pixels(ImageEntry &entry);

@@ -21,15 +21,27 @@ public:
   std::string_view name() const noexcept override { return "stb_image"; }
 
   bool sniff(std::span<const std::uint8_t> bytes) const override {
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    return measure(bytes, w, h);
+  }
+
+  bool measure(std::span<const std::uint8_t> bytes, std::uint32_t &out_w,
+               std::uint32_t &out_h) const override {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(INT_MAX)) {
       return false;
     }
     int w = 0;
     int h = 0;
     int n = 0;
-    return stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()),
-                                 &w, &h, &n) != 0 &&
-           w > 0 && h > 0;
+    if (stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h,
+                              &n) == 0 ||
+        w <= 0 || h <= 0) {
+      return false;
+    }
+    out_w = static_cast<std::uint32_t>(w);
+    out_h = static_cast<std::uint32_t>(h);
+    return true;
   }
 
   bool decode(std::span<const std::uint8_t> bytes,
@@ -64,11 +76,20 @@ public:
   std::string_view name() const noexcept override { return "libwebp"; }
 
   bool sniff(std::span<const std::uint8_t> bytes) const override {
-    if (bytes.size() < 12) {
+    std::uint32_t w = 0, h = 0;
+    return measure(bytes, w, h);
+  }
+
+  bool measure(std::span<const std::uint8_t> bytes, std::uint32_t &out_w,
+               std::uint32_t &out_h) const override {
+    int w = 0, h = 0;
+    if (bytes.size() < 12 || WebPGetInfo(bytes.data(), bytes.size(), &w, &h) == 0 ||
+        w <= 0 || h <= 0) {
       return false;
     }
-    int w = 0, h = 0;
-    return WebPGetInfo(bytes.data(), bytes.size(), &w, &h) != 0 && w > 0 && h > 0;
+    out_w = static_cast<std::uint32_t>(w);
+    out_h = static_cast<std::uint32_t>(h);
+    return true;
   }
 
   bool decode(std::span<const std::uint8_t> bytes,

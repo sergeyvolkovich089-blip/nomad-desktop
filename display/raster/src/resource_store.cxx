@@ -132,7 +132,10 @@ ImageId ResourceStore::resolve_image(std::string_view uri,
   }
   if (!ref.tried) {
     ref.tried = true;
-    if (auto entry = load(key)) {
+    // Layout asks for every picture of a document and painting only for those in
+    // sight, so a new one is not decoded here. One that takes the place of
+    // another is: if it is broken, the old one stays.
+    if (auto entry = load(key, /*measure_only=*/ref.id == 0)) {
       if (ref.id == 0) {
         ref.id = m_NextImageId++;
       }
@@ -142,7 +145,8 @@ ImageId ResourceStore::resolve_image(std::string_view uri,
   return ref.id;
 }
 
-std::optional<ResourceStore::ImageEntry> ResourceStore::load(const std::string &uri) {
+std::optional<ResourceStore::ImageEntry> ResourceStore::load(const std::string &uri,
+                                                             bool measure_only) {
   std::optional<std::vector<std::uint8_t>> loaded;
   std::span<const std::uint8_t> bytes;
   if (auto it = m_Registered.find(uri); it != m_Registered.end()) {
@@ -182,6 +186,10 @@ std::optional<ResourceStore::ImageEntry> ResourceStore::load(const std::string &
   } else {
     ImageBitmap bitmap;
     const auto decoder = ImageDecoderRegistry::instance().find(bytes);
+    if (measure_only && decoder &&
+        decoder->measure(bytes, entry.intrinsic_w, entry.intrinsic_h)) {
+      return entry;
+    }
     if (!decoder || !decoder->decode(bytes, bitmap) || !bitmap.valid()) {
       return std::nullopt;
     }
@@ -242,21 +250,28 @@ void ResourceStore::trim_pixels() {
     return;
   }
   struct Candidate {
+    bool shown; // false: the full size of a picture that is shown smaller
     std::uint64_t used;
     ImageEntry *entry;
   };
   std::vector<Candidate> oldest;
   for (auto &[id, entry] : m_Images) {
     for (const auto &r : entry.renditions) {
-      oldest.push_back({r.used, &entry});
+      const bool full = r.width == entry.intrinsic_w && r.height == entry.intrinsic_h;
+      oldest.push_back({!full || entry.renditions.size() == 1, r.used, &entry});
     }
   }
-  std::ranges::sort(oldest, {}, &Candidate::used);
+  std::ranges::sort(oldest, [](const Candidate &a, const Candidate &b) {
+    return a.shown != b.shown ? b.shown : a.used < b.used;
+  });
   // Some room to spare, so that this does not run for every new picture.
   const std::size_t goal = m_PixelLimit - m_PixelLimit / 4;
   for (const auto &c : oldest) {
-    if (m_PixelBytes <= goal || c.used == m_UseCount) {
-      break; // the last one used is about to be drawn
+    if (m_PixelBytes <= goal) {
+      break;
+    }
+    if (c.used == m_UseCount) {
+      continue; // about to be drawn
     }
     std::erase_if(c.entry->renditions, [&](const Rendition &r) {
       if (r.used != c.used) {
@@ -379,15 +394,17 @@ ResourceStore::acquire_bitmap(ImageId id, std::uint32_t target_w,
                     bmp.data() + static_cast<std::size_t>(out.width) * out.height * 4U);
   } else {
     const auto *source = find_rendition(entry, entry.intrinsic_w, entry.intrinsic_h, {});
-    if (source == nullptr) { // dropped by trim_pixels(): read it again
-      auto fresh = entry.unreadable ? std::nullopt : load(entry.uri);
+    if (source == nullptr) { // not decoded yet, or dropped by trim_pixels()
+      auto fresh = entry.unreadable ? std::nullopt : load(entry.uri, false);
       if (!fresh) {
         entry.unreadable = true; // until resolve_image() finds it changed
         return entry.renditions.empty() ? nullptr : entry.renditions.back().bitmap;
       }
       drop_pixels(entry);
       entry = std::move(*fresh);
-      return acquire_bitmap(id, target_w, target_h, svg_override_css);
+      auto bitmap = acquire_bitmap(id, target_w, target_h, svg_override_css);
+      trim_pixels();
+      return bitmap;
     }
     if (!downscale_rgba(*source->bitmap, w, h, out)) {
       return source->bitmap;

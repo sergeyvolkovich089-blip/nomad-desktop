@@ -149,8 +149,17 @@ bool NanoVGCanvas::register_font(FontId font_id, std::string_view name,
   return true;
 }
 
-void NanoVGCanvas::sweep_unused_images(std::uint64_t max_unused_frames) noexcept {
-  ++m_FrameIndex;
+std::size_t NanoVGCanvas::image_bytes() const noexcept {
+  std::size_t sum = 0;
+  for (const auto &[id, img] : m_Images) {
+    sum += std::size_t{img.width} * img.height * 4U;
+  }
+  return sum;
+}
+
+void NanoVGCanvas::sweep_unused_images(std::uint64_t max_unused_frames,
+                                       std::size_t max_unused_bytes) noexcept {
+  const std::uint64_t this_frame = m_FrameIndex++;
   if (m_Ctx == nullptr) {
     return;
   }
@@ -164,6 +173,31 @@ void NanoVGCanvas::sweep_unused_images(std::uint64_t max_unused_frames) noexcept
     } else {
       ++it;
     }
+  }
+
+  std::size_t unused = 0;
+  for (const auto &[id, img] : m_Images) {
+    if (img.last_used_frame != this_frame) {
+      unused += std::size_t{img.width} * img.height * 4U;
+    }
+  }
+  while (unused > max_unused_bytes) {
+    auto oldest = m_Images.end();
+    for (auto it = m_Images.begin(); it != m_Images.end(); ++it) {
+      if (it->second.last_used_frame != this_frame &&
+          (oldest == m_Images.end() ||
+           it->second.last_used_frame < oldest->second.last_used_frame)) {
+        oldest = it;
+      }
+    }
+    if (oldest == m_Images.end()) {
+      break;
+    }
+    unused -= std::size_t{oldest->second.width} * oldest->second.height * 4U;
+    if (oldest->second.nvg_handle != 0) {
+      nvgDeleteImage(m_Ctx, oldest->second.nvg_handle);
+    }
+    m_Images.erase(oldest);
   }
 }
 

@@ -378,12 +378,21 @@ void test_bundled_app_manifests_and_icons() {
 /// "FLAT" + width/2 + height/2 + red + one more byte: a picture of one colour.
 class FlatDecoder final : public raster::IImageDecoder {
 public:
+  static inline int decoded = 0;
+  bool measure(std::span<const std::uint8_t> b, std::uint32_t &w,
+               std::uint32_t &h) const override {
+    if (b.size() < 6) return false;
+    w = b[4] * 2U;
+    h = b[5] * 2U;
+    return true;
+  }
   std::string_view name() const noexcept override { return "flat"; }
   bool sniff(std::span<const std::uint8_t> b) const override {
     return b.size() >= 4 && b[0] == 'F' && b[1] == 'L' && b[2] == 'A' && b[3] == 'T';
   }
   bool decode(std::span<const std::uint8_t> b, raster::ImageBitmap &out) const override {
     if (b.size() < 8) return false; // cut short
+    ++decoded;
     out.width = b[4] * 2U;
     out.height = b[5] * 2U;
     out.rgba.assign(std::size_t{out.width} * out.height * 4U, b[6]);
@@ -429,7 +438,7 @@ void test_image_store_sizes_limit_and_changes() {
     const auto small = store.acquire_bitmap(id, 40, 20);
     CHECK(large && small && large->width == 200 && small->width == 40);
     CHECK(large->id != small->id);
-    CHECK(store.acquire_bitmap(id, 200, 100) == large && files["wall"].reads == 1);
+    CHECK(store.acquire_bitmap(id, 200, 100) == large && FlatDecoder::decoded == 1);
   }
 
   { // the limit holds, and what was dropped comes back
@@ -446,10 +455,38 @@ void test_image_store_sizes_limit_and_changes() {
       CHECK(b && b->rgba[0] == i);
       CHECK(store.pixel_bytes() <= kOne * 4);
     }
-    const auto first = store.acquire_bitmap(ids[0]);
-    CHECK(first && first->rgba[0] == 0 && files["photo0"].reads == 2);
+    for (int i = 0; i < 20; ++i) { // the same when they are read again
+      const auto b = store.acquire_bitmap(ids[static_cast<std::size_t>(i)]);
+      CHECK(b && b->rgba[0] == i);
+      CHECK(store.pixel_bytes() <= kOne * 4);
+    }
     files.erase("photo1"); // gone together with its pixels: no picture, no retries
     CHECK(!store.acquire_bitmap(ids[1]) && !store.acquire_bitmap(ids[1]));
+  }
+
+  { // layout asks for all pictures first, painting then: each is decoded once,
+    // and what is on screen outlives the full sizes it was made from
+    raster::ResourceStore store;
+    use_files(store);
+    constexpr std::size_t kOne = 200 * 200 * 4;
+    store.set_pixel_limit(kOne * 4);
+    files["back"] = {flat(200, 200, 7)};
+    const auto back = store.acquire_bitmap(store.resolve_image("back"), 100, 100);
+    std::vector<raster::ImageId> ids;
+    for (int i = 0; i < 20; ++i) {
+      const auto uri = "big" + std::to_string(i);
+      files[uri] = {flat(200, 200, static_cast<std::uint8_t>(i))};
+      ids.push_back(store.resolve_image(uri));
+      std::uint32_t w = 0, h = 0;
+      CHECK(store.get_image_size(ids.back(), w, h) && w == 200 && h == 200);
+    }
+    FlatDecoder::decoded = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const auto id : ids) CHECK(store.acquire_bitmap(id, 20, 20)->width == 20);
+    }
+    CHECK(FlatDecoder::decoded == 20);
+    CHECK(store.acquire_bitmap(store.resolve_image("back"), 100, 100) == back);
+    CHECK(FlatDecoder::decoded == 20);
   }
 
   { // a file still being written, then replaced
@@ -460,8 +497,13 @@ void test_image_store_sizes_limit_and_changes() {
     files["new"] = {Bytes(whole.begin(), whole.begin() + 5)};
     CHECK(store.resolve_image("new") == 0);
     CHECK(store.resolve_image("new") == 0 && files["new"].reads == 1); // not every frame
-    files["new"].bytes = whole;
+    files["new"].bytes.assign(whole.begin(), whole.begin() + 7); // a header by now
     files["new"].stamp = 2;
+    CHECK(!store.acquire_bitmap(store.resolve_image("new")));
+    const int reads = files["new"].reads;
+    CHECK(!store.acquire_bitmap(store.resolve_image("new")) && files["new"].reads == reads);
+    files["new"].bytes = whole;
+    files["new"].stamp = 20;
     const auto id = store.resolve_image("new");
     const auto before = store.acquire_bitmap(id);
     CHECK(id != 0 && before && before->rgba[0] == 50);

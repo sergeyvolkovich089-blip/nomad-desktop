@@ -1044,7 +1044,8 @@ void test_focus_tiling_and_tabs_keep_their_place() {
     p.role = protocol::SurfaceRole::Toplevel;
     p.decoration = protocol::DecorationMode::Themed;
     p.geometry = g;
-    CHECK(scene.create_window(p, nullptr) != nullptr);
+    auto content = std::make_shared<raster::PixelSurfaceContent>(id); // gets raw keys
+    CHECK(scene.create_window(p, content) != nullptr);
     m.manage_window(id);
   };
   auto rect = [&](raster::SurfaceId id) { return scene.find_window(id)->geometry; };
@@ -1115,6 +1116,7 @@ void test_focus_tiling_and_tabs_keep_their_place() {
   m.restore_window(1);
   m.restore_window(2);
   const bool tiled_before = rect(1).height > 600.0f;
+  CHECK(!key(input::KeyCode::J, input::KeyAction::Repeat, 0).empty()); // the app's own key
   (void)key(input::KeyCode::T, input::KeyAction::Pressed, input::ModSuper);
   CHECK((rect(1).height > 600.0f) != tiled_before);
   CHECK(key(input::KeyCode::T, input::KeyAction::Repeat, input::ModSuper).empty());

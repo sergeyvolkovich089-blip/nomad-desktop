@@ -19,6 +19,11 @@ public:
   [[nodiscard]] virtual std::string_view name() const noexcept = 0;
   /// Cheap header check; must not fully decode.
   [[nodiscard]] virtual bool sniff(std::span<const std::uint8_t> bytes) const = 0;
+  /// The size of the picture from its header alone. False: only decode() knows.
+  [[nodiscard]] virtual bool measure(std::span<const std::uint8_t> /*bytes*/,
+                                     std::uint32_t & /*w*/, std::uint32_t & /*h*/) const {
+    return false;
+  }
   /// Decodes to unpremultiplied RGBA8888. Returns false on failure.
   virtual bool decode(std::span<const std::uint8_t> bytes,
                       ImageBitmap &out) const = 0;

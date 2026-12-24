@@ -406,6 +406,25 @@ int main() {
     CHECK(std::abs(file[0] - 191) <= 3 && std::abs(file[1] - 127) <= 3);
   }
 
+  // 1c) A picture made anew at every step of resizing does not fill the memory
+  {
+    h.compositor.canvas()->clear_cached_images();
+    std::size_t most = 0;
+    for (std::uint32_t i = 0; i < 60; ++i) {
+      ImageBitmap wall;
+      wall.width = 1024 + i;
+      wall.height = 1024;
+      wall.rgba.assign(std::size_t{wall.width} * wall.height * 4U, 200);
+      DisplayList dl;
+      dl.upload_image(1000 + i, wall);
+      dl.draw_image(1000 + i, RectF{0, 0, 256, 256}, {}, 1.0f);
+      CHECK(h.render_and_readback(dl, rgba));
+      CHECK(OffscreenHarness::px(rgba, 100, 100)[0] > 100);
+      most = std::max(most, h.compositor.canvas()->image_bytes());
+    }
+    CHECK(most < (std::size_t{80} << 20U)); // 64 MiB of old ones and the current
+  }
+
   // 2) Offscreen layer group opacity & rounded mask (zero double-blending)
   {
     DisplayList dl;
