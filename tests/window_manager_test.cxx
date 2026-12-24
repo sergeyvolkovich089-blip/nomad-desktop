@@ -334,21 +334,23 @@ void test_familiar_window_muscle_memory() {
       input::KeyCode::Left, 0, 0, input::KeyAction::Pressed, input::ModSuper, 350'000'000ULL});
   CHECK(w1->geometry.width > 600.0f && w1->geometry.width < 640.0f);
 
-  // Alt+Tab activates visual switcher HUD and restores minimized window 102
+  // Alt+Tab shows the switcher and highlights minimized window 102, which
+  // comes back only when Alt is let go.
   (void)manager.process_input(input::KeyInputEvent{
       input::KeyCode::Tab, 0, '\t', input::KeyAction::Pressed, input::ModAlt, 400'000'000ULL});
   CHECK(manager.switcher_active());
-  CHECK(scene.focused_window() == 102);
-  CHECK(!w2->minimized && w2->visible);
+  CHECK(manager.switcher_selection() == 102);
+  CHECK(w2->minimized && scene.focused_window() == 101);
 
   raster::DisplayList hud_dl;
   manager.render_frame(hud_dl);
   CHECK(hud_dl.command_count() > 20);
 
-  // Releasing LeftAlt dismisses switcher HUD
   (void)manager.process_input(input::KeyInputEvent{
       input::KeyCode::LeftAlt, 0, 0, input::KeyAction::Released, 0, 450'000'000ULL});
   CHECK(!manager.switcher_active());
+  CHECK(scene.focused_window() == 102);
+  CHECK(!w2->minimized && w2->visible);
 
   // Alt+F4 closes focused window 102 smoothly
   (void)manager.process_input(input::KeyInputEvent{
@@ -829,11 +831,11 @@ void test_task_groups_shift_drag_alt_tab_and_alt_grave() {
   auto events = manager.process_input(input::KeyInputEvent{
       input::KeyCode::Tab, 0, 0, input::KeyAction::Pressed, input::ModAlt, 11});
   CHECK(manager.switcher_active());
-  CHECK(scene.focused_window() == raster::SurfaceId{53});
+  CHECK(manager.switcher_selection() == raster::SurfaceId{53});
   (void)manager.process_input(input::KeyInputEvent{
       input::KeyCode::Tab, 0, 0, input::KeyAction::Pressed, input::ModAlt, 12});
-  const auto back = scene.focused_window();
-  CHECK(back == raster::SurfaceId{52}); // the group's visible tab, not a hidden one
+  CHECK(manager.switcher_selection() ==
+        raster::SurfaceId{52}); // the group's visible tab, not a hidden one
   (void)manager.process_input(input::KeyInputEvent{
       input::KeyCode::LeftAlt, 0, 0, input::KeyAction::Released, 0, 13});
   CHECK(!manager.switcher_active());
@@ -856,6 +858,140 @@ void test_task_groups_shift_drag_alt_tab_and_alt_grave() {
   std::cout << "   [PASS] Shift+drag groups, Alt+Tab per group, Alt+` tabs\n";
 }
 
+void test_recent_windows_first_and_apps_asked_before_closing() {
+  std::cout << "7) Testing recently used order and closing by consent...\n";
+  raster::CompositorScene scene;
+  CHECK(scene.fonts().register_font_file("Roboto", 400, false,
+                                         GIRAFFA_TEST_FONT_PATH));
+  scene.fonts().set_default_family("Roboto");
+  wm::WindowManager manager(scene, raster::RectF{0, 40, 1280, 680}, 4);
+  auto open = [&](raster::SurfaceId id, const char *title, float x) {
+    raster::WindowCreateParams p;
+    p.id = id;
+    p.title = title;
+    p.geometry = raster::RectF{x, 120, 500, 360};
+    CHECK(scene.create_window(p, nullptr) != nullptr);
+    manager.manage_window(id);
+    manager.restore_window(id);
+  };
+  auto run = [&](float seconds) {
+    for (float t = 0.0f; t < seconds; t += 1.0f / 60.0f) (void)manager.tick(1.0f / 60.0f);
+  };
+  auto key = [&](input::KeyCode k, input::KeyAction a, std::uint32_t mods) {
+    (void)manager.process_input(input::KeyInputEvent{k, 0, 0, a, mods, 1});
+  };
+  auto tab = [&](std::uint32_t mods = 0) {
+    key(input::KeyCode::Tab, input::KeyAction::Pressed, input::ModAlt | mods);
+    key(input::KeyCode::Tab, input::KeyAction::Released, input::ModAlt | mods);
+  };
+  auto let_go = [&] { key(input::KeyCode::LeftAlt, input::KeyAction::Released, 0); };
+  auto click = [&](raster::RectF r) {
+    const float x = r.x + r.width * 0.5f, y = r.y + r.height * 0.5f;
+    (void)manager.process_input(input::PointerMoveEvent{x, y, 0, 2});
+    (void)manager.process_input(input::PointerButtonEvent{
+        0, input::ButtonAction::Pressed, x, y, 0, 3});
+    (void)manager.process_input(input::PointerButtonEvent{
+        0, input::ButtonAction::Released, x, y, 0, 4});
+  };
+
+  open(1, "One", 40);
+  run(0.1f);
+  open(2, "Two", 200);
+  run(0.1f);
+  open(3, "Three", 360);
+  run(0.1f);
+  manager.restore_window(1);
+  run(0.1f);
+
+  // A quick Alt+Tab goes back and forth between the last two windows.
+  tab();
+  CHECK(manager.switcher_selection() == 3 && scene.focused_window() == 1);
+  let_go();
+  CHECK(scene.focused_window() == 3);
+  tab();
+  let_go();
+  CHECK(scene.focused_window() == 1);
+
+  // Passing by leaves a minimized window alone; Escape changes nothing.
+  manager.minimize_window(3);
+  CHECK(scene.focused_window() == 1);
+  tab();
+  tab();
+  CHECK(manager.switcher_selection() == 2);
+  CHECK(scene.find_window(3)->minimized);
+  key(input::KeyCode::Escape, input::KeyAction::Pressed, input::ModAlt);
+  let_go();
+  CHECK(!manager.switcher_active() && scene.focused_window() == 1);
+  tab(input::ModShift); // backwards: the one used longest ago
+  CHECK(manager.switcher_selection() == 2);
+  let_go();
+  CHECK(scene.focused_window() == 2);
+
+  // A card can be clicked.
+  tab();
+  click(manager.switcher_card(2));
+  CHECK(!manager.switcher_active() && scene.focused_window() == 3);
+  CHECK(!scene.find_window(3)->minimized);
+
+  // More windows than fit: the highlighted card is always in view.
+  for (raster::SurfaceId id = 10; id < 22; ++id) open(id, "Many", 60);
+  tab();
+  for (int i = 0; i < 14; ++i) {
+    std::size_t in_view = 0;
+    for (std::size_t c = 0; c < 15; ++c) in_view += manager.switcher_card(c).empty() ? 0 : 1;
+    CHECK(in_view > 3 && in_view < 15);
+    raster::DisplayList dl;
+    manager.render_frame(dl);
+    tab();
+  }
+  key(input::KeyCode::Escape, input::KeyAction::Pressed, input::ModAlt);
+  for (raster::SurfaceId id = 10; id < 22; ++id) manager.close_window_now(id);
+  run(1.0f);
+  CHECK(scene.focused_window() == 3); // back to what was used before them
+
+  // An app that closes itself is asked once and keeps its window meanwhile.
+  manager.restore_window(1);
+  run(0.1f);
+  scene.find_window(1)->closes_itself = true;
+  (void)manager.drain_shell_hooks();
+  key(input::KeyCode::F4, input::KeyAction::Pressed, input::ModAlt);
+  manager.request_close_window(1);
+  CHECK(manager.take_close_questions() == std::vector<raster::SurfaceId>{1});
+  CHECK(manager.take_close_questions().empty());
+  manager.app_answered(1); // alive, but shows "Save changes?"
+  run(4.0f);
+  CHECK(scene.find_window(1) != nullptr && !manager.visual_state(1)->closing);
+  CHECK(!manager.no_answer_card(1).has_value());
+
+  // No answer for a while: the user may wait on or close it anyway.
+  manager.request_close_window(1);
+  CHECK(manager.take_close_questions().size() == 1);
+  run(2.5f);
+  CHECK(!manager.no_answer_card(1).has_value());
+  run(1.0f);
+  CHECK(manager.no_answer_card(1).has_value());
+  raster::DisplayList dl;
+  manager.render_frame(dl);
+  click(manager.no_answer_card(1)->wait);
+  CHECK(!manager.no_answer_card(1).has_value() && scene.find_window(1) != nullptr);
+  manager.request_close_window(1);
+  run(3.5f);
+  (void)manager.take_close_questions();
+  click(manager.no_answer_card(1)->close);
+  CHECK(manager.take_abandoned_windows() == std::vector<raster::SurfaceId>{1});
+  CHECK(manager.visual_state(1)->closing);
+  CHECK(scene.focused_window() == 3); // the focus does not get lost
+  (void)manager.drain_shell_hooks();
+  run(1.0f);
+  CHECK(scene.find_window(1) == nullptr);
+  bool told = false;
+  for (const auto &h : manager.drain_shell_hooks()) {
+    told = told || (h.kind == wm::ShellHookKind::WindowClosed && h.surface_id == 1);
+  }
+  CHECK(told);
+  std::cout << "   [PASS] Alt+Tab by recent use, asked / waiting / closed anyway\n";
+}
+
 } // namespace
 
 int main() {
@@ -865,6 +1001,7 @@ int main() {
   test_familiar_window_muscle_memory();
   test_overview_live_previews_and_drag_to_workspace();
   test_task_groups_shift_drag_alt_tab_and_alt_grave();
+  test_recent_windows_first_and_apps_asked_before_closing();
   std::cout << "All WindowManager tests passed.\n";
   return 0;
 }

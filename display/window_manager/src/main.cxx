@@ -627,7 +627,13 @@ int main(int argc, char **argv) {
   if (wl_frontend) {
     // After every WM iteration: tell Wayland apps their new sizes / states,
     // and ask them to close windows the compositor removed.
-    wm_thread.set_iteration_hook([&](raster::RasterEngine &eng, wm::WindowManager &) {
+    wm_thread.set_iteration_hook([&](raster::RasterEngine &eng, wm::WindowManager &wm) {
+      for (const auto id : wm.take_close_questions()) {
+        wl_frontend->post(wayland::CloseToplevel{id});
+      }
+      for (const auto id : wm.take_abandoned_windows()) {
+        wl_frontend->post(wayland::DisconnectClient{id});
+      }
       for (auto &rq : wl_sync.poll(eng.scene())) {
         wl_frontend->post(std::move(rq));
       }
@@ -1102,8 +1108,20 @@ int main(int argc, char **argv) {
                                    raster::RasterEngine &eng, wm::WindowManager &wm) {
           for (const auto &ev : evs) {
             if (const auto *u = std::get_if<wayland::ToplevelUnmapped>(&ev)) {
-              wm.unmanage_window(u->id);
               wl_sync.forget(u->id);
+              if (wm.visual_state(u->id) != nullptr) { // not a popup: fades out
+                wm.close_window_now(u->id);
+                continue;
+              }
+            } else if (const auto *m = std::get_if<wayland::ToplevelMapped>(&ev)) {
+              // Back while its old window still fades out.
+              if (const auto *v = wm.visual_state(m->id); v != nullptr && v->closing) {
+                wm.unmanage_window(m->id);
+                eng.scene().destroy_window(m->id);
+              }
+              wl_sync.welcome(m->id);
+            } else if (const auto *a = std::get_if<wayland::ToplevelAnswered>(&ev)) {
+              wm.app_answered(a->id);
             }
             // Popups (menus) are kept inside the workarea; they are not
             // managed (no workspace / task bar / focus).

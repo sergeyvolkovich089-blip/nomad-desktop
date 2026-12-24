@@ -37,6 +37,8 @@ enum class ShellHookKind : std::uint8_t {
   TitlebarWidgetsChanged = 10,
   /// A maximized window was snapped or tiled out of maximized state by the WM.
   MaximizedCleared = 11,
+  /// The WM took the window off the scene (closed, or its app gave no answer).
+  WindowClosed = 12,
 };
 
 struct ShellHookEvent {
@@ -82,8 +84,30 @@ public:
   void manage_window(raster::SurfaceId id,
                      std::optional<WorkspaceId> workspace = std::nullopt);
 
-  /// Starts smooth spring close animation; removes window from scene once settled.
+  /// The user asked to close a window. An app that decides for itself
+  /// (Window::closes_itself) is only asked, see take_close_questions(): it may
+  /// show "Save changes?" first. Any other window is closed at once.
   void request_close_window(raster::SurfaceId id);
+
+  /// Fades the window out and removes it from the scene once settled.
+  void close_window_now(raster::SurfaceId id);
+
+  /// Windows whose apps are to be asked to close, since the last call.
+  [[nodiscard]] std::vector<raster::SurfaceId> take_close_questions();
+
+  /// The app is alive: no more waiting for it, whatever it decided.
+  void app_answered(raster::SurfaceId id);
+
+  /// Windows the user closed although their apps did not answer, since the
+  /// last call. Those apps are to be disconnected.
+  [[nodiscard]] std::vector<raster::SurfaceId> take_abandoned_windows();
+
+  /// "Not responding" over a window whose app did not answer in time.
+  struct NoAnswerCard {
+    raster::RectF rect, wait, close;
+  };
+  [[nodiscard]] std::optional<NoAnswerCard>
+  no_answer_card(raster::SurfaceId id) const;
 
   /// Minimizes a window (hides from stage and focuses next visible window).
   void minimize_window(raster::SurfaceId id);
@@ -238,6 +262,14 @@ public:
   }
   [[nodiscard]] bool is_animating() const noexcept { return m_Animating; }
   [[nodiscard]] bool switcher_active() const noexcept { return m_SwitcherActive; }
+  /// Alt+Tab: the window that gets the focus when Alt is let go (0: none).
+  [[nodiscard]] raster::SurfaceId switcher_selection() const noexcept {
+    return m_SwitcherActive && m_SwitcherIndex < m_SwitcherOrder.size()
+               ? m_SwitcherOrder[m_SwitcherIndex]
+               : 0;
+  }
+  /// Card of the i-th window in the switcher; empty when scrolled out of view.
+  [[nodiscard]] raster::RectF switcher_card(std::size_t i) const;
 
   /// Syncs workspace interactivity (hides/disables windows on inactive boards).
   void sync_workspace_interactivity();
@@ -245,6 +277,18 @@ public:
 private:
   void apply_snap(raster::SurfaceId id, SnapZone zone);
   void render_switcher_hud(raster::ICanvas2D &canvas);
+  void open_switcher();
+  void close_switcher(bool pick);
+  /// Hover and click on the switcher's cards. True: the event was for them.
+  bool handle_switcher_pointer(const input::InputEvent &event);
+  bool handle_no_answer_card(const input::InputEvent &event);
+  void render_no_answer_cards(raster::ICanvas2D &canvas);
+  void draw_label(raster::ICanvas2D &canvas, raster::RectF r, std::string text,
+                  float size, int weight, raster::Color color, bool centered);
+  /// Keeps m_FocusOrder in step with the scene, whoever moved the focus.
+  void note_focus();
+  /// `leaving` had the focus and goes away: the window used before it gets it.
+  void pass_focus_on(raster::SurfaceId leaving);
   void render_overview_strip(raster::ICanvas2D &canvas);
   void render_overview_drag_ghost(raster::ICanvas2D &canvas);
   /// Overview click / drag-to-workspace. Returns true if the event was consumed.
@@ -284,6 +328,15 @@ private:
   std::unordered_map<raster::SurfaceId, raster::RectF> m_SavedFloatingRects;
   std::unordered_map<raster::SurfaceId, SnapZone> m_SnappedZones;
   std::vector<ShellHookEvent> m_PendingShellHooks;
+  std::vector<raster::SurfaceId> m_FocusOrder; // most recently used first
+
+  struct CloseQuestion {
+    float waited = 0.0f; // seconds
+    bool no_answer = false;
+  };
+  std::unordered_map<raster::SurfaceId, CloseQuestion> m_CloseQuestions;
+  std::vector<raster::SurfaceId> m_CloseQuestionsToSend;
+  std::vector<raster::SurfaceId> m_AbandonedWindows;
   std::function<void(raster::ICanvas2D &)> m_TopmostOverlay;
   raster::SurfaceId m_OverlaySurface = 0;
   std::function<bool(float, float)> m_OverlayCaptures;
@@ -333,8 +386,9 @@ private:
 
   // Visual Alt+Tab window switcher HUD
   bool m_SwitcherActive = false;
-  std::vector<raster::SurfaceId> m_SwitcherOrder;
+  std::vector<raster::SurfaceId> m_SwitcherOrder; // most recently used first
   std::size_t m_SwitcherIndex = 0;
+  bool m_SwallowRelease = false; // of a press a card or the switcher took
   std::vector<input::KeyCode> m_ConsumedShortcutKeys;
 
   // Magnetic edge snap state while interactively moving a window

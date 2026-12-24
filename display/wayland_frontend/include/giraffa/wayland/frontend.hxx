@@ -92,10 +92,16 @@ struct ToplevelUnmapped {
   raster::SurfaceId id = 0;
 };
 
+/// The app is alive: it answered the ping sent along with CloseToplevel. It
+/// may still keep the window, for example to ask "Save changes?".
+struct ToplevelAnswered {
+  raster::SurfaceId id = 0;
+};
+
 using FrontendEvent = std::variant<ToplevelMapped, ToplevelCommitted,
                                    ToplevelTitleChanged, ToplevelAppIdChanged,
                                    ToplevelUnmapped, PopupMapped, CursorChanged,
-                                   ToplevelAttentionRequested>;
+                                   ToplevelAttentionRequested, ToplevelAnswered>;
 
 // ---- Host -> frontend (thread-safe, see WaylandFrontend::post) -------------
 
@@ -107,9 +113,14 @@ struct ConfigureToplevel {
   bool activated = false;
   bool maximized = false;
 };
-/// The user asked to close the window (title-bar X, Alt+F4, ...).
+/// The user asked to close the window (title-bar X, Alt+F4, ...). The app
+/// decides; ToplevelAnswered tells whether it is alive at all.
 struct CloseToplevel {
   raster::SurfaceId id = 0;
+};
+/// The user gave up on an app that does not answer: drop its connection.
+struct DisconnectClient {
+  raster::SurfaceId id = 0; // any window of that app
 };
 
 /// Raw input for a window, already in its content coordinates (the scene's
@@ -127,7 +138,8 @@ struct PointerPressed {
 };
 
 using HostRequest =
-    std::variant<ConfigureToplevel, CloseToplevel, InputToToplevel, PointerPressed>;
+    std::variant<ConfigureToplevel, CloseToplevel, DisconnectClient,
+                 InputToToplevel, PointerPressed>;
 
 struct FrontendOptions {
   std::uint32_t output_width = 1920;

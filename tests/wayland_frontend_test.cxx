@@ -58,8 +58,16 @@ struct TestClient {
   std::int32_t cfg_w = -1, cfg_h = -1;
   bool cfg_activated = false, cfg_maximized = false;
   bool closed = false;
+  bool hung = false; // does not answer pings
   int frames_done = 0;
   int buffers_released = 0;
+};
+
+const xdg_wm_base_listener kWmBase = {
+    .ping =
+        [](void *data, xdg_wm_base *base, std::uint32_t serial) {
+          if (!static_cast<TestClient *>(data)->hung) xdg_wm_base_pong(base, serial);
+        },
 };
 
 const wl_registry_listener kRegistry = {
@@ -76,6 +84,7 @@ const wl_registry_listener kRegistry = {
           } else if (i == "xdg_wm_base") {
             c->wm_base = static_cast<xdg_wm_base *>(
                 wl_registry_bind(reg, name, &xdg_wm_base_interface, 1));
+            xdg_wm_base_add_listener(c->wm_base, &kWmBase, c);
           } else if (i == "wl_output") {
             c->output = static_cast<wl_output *>(
                 wl_registry_bind(reg, name, &wl_output_interface, 2));
@@ -294,7 +303,13 @@ void test_first_window() {
 
   fe->post(*wayland::host_request_for(
       raster::SceneWindowAction{mapped->id, raster::WindowChromeAction::Close}));
-  CHECK(pump_until(*fe, c, [&] { return c.closed; }));
+  events.clear();
+  CHECK(pump_until(*fe, c, [&] {
+    for (auto &e : fe->take_events()) events.push_back(std::move(e));
+    return c.closed && !events.empty();
+  }));
+  const auto *alive = std::get_if<wayland::ToplevelAnswered>(&events[0]);
+  CHECK(alive != nullptr && alive->id == mapped->id);
 
   // The app quits its window: the scene window goes away.
   xdg_toplevel_destroy(c.toplevel);
@@ -358,6 +373,12 @@ void test_scene_sync() {
   CHECK(reqs.size() == 1 && std::get_if<wayland::CloseToplevel>(&reqs[0]) &&
         std::get<wayland::CloseToplevel>(reqs[0]).id == b);
   CHECK(sync.poll(scene).empty());
+
+  // While A's window fades out after the app left, the app hears nothing.
+  sync.forget(a);
+  CHECK(sync.poll(scene).empty());
+  sync.welcome(a); // it came back
+  CHECK(sync.poll(scene).size() == 1);
 
   // The app unmapped A itself: no close request back to it.
   CHECK(wayland::apply_frontend_event(scene, wayland::ToplevelUnmapped{a}).destroyed.has_value());
@@ -931,7 +952,60 @@ extern "C" const char *__lsan_default_suppressions() {
   return "leak:libwayland-client\n";
 }
 
+void test_hung_app_is_disconnected() {
+  std::cout << "6) A hung app never answers; disconnecting it removes its window...\n";
+  auto fe = wayland::WaylandFrontend::create({1280, 720});
+  int sv[2];
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(fe->add_client_fd(sv[0]));
+  TestClient c;
+  c.hung = true;
+  c.display = wl_display_connect_to_fd(sv[1]);
+  c.registry = wl_display_get_registry(c.display);
+  wl_registry_add_listener(c.registry, &kRegistry, &c);
+  CHECK(pump_until(*fe, c, [&] { return c.compositor && c.shm && c.wm_base; }));
+  c.surface = wl_compositor_create_surface(c.compositor);
+  c.xsurface = xdg_wm_base_get_xdg_surface(c.wm_base, c.surface);
+  xdg_surface_add_listener(c.xsurface, &kXdgSurface, &c);
+  c.toplevel = xdg_surface_get_toplevel(c.xsurface);
+  xdg_toplevel_add_listener(c.toplevel, &kToplevel, &c);
+  wl_surface_commit(c.surface);
+  CHECK(pump_until(*fe, c, [&] { return c.configures == 1; }));
+  xdg_surface_ack_configure(c.xsurface, c.last_serial);
+  wl_surface_attach(c.surface, make_buffer(c, 64, 48, 0x336699), 0, 0);
+  wl_surface_commit(c.surface);
+  raster::SurfaceId id = 0;
+  CHECK(pump_until(*fe, c, [&] {
+    for (const auto &e : fe->take_events()) {
+      if (const auto *m = std::get_if<wayland::ToplevelMapped>(&e)) id = m->id;
+    }
+    return id != 0;
+  }));
+
+  fe->post(wayland::CloseToplevel{id});
+  CHECK(pump_until(*fe, c, [&] { return c.closed; }));
+  for (int i = 0; i < 20; ++i) {
+    pump_client(c);
+    fe->dispatch(2);
+  }
+  CHECK(fe->take_events().empty());
+
+  fe->post(wayland::DisconnectClient{id});
+  bool gone = false;
+  for (int i = 0; i < 50 && !gone; ++i) {
+    fe->dispatch(2);
+    for (const auto &e : fe->take_events()) {
+      const auto *u = std::get_if<wayland::ToplevelUnmapped>(&e);
+      gone = gone || (u != nullptr && u->id == id);
+    }
+  }
+  CHECK(gone && fe->client_count() == 0);
+  wl_display_disconnect(c.display);
+  std::cout << "   [PASS] no answer, disconnected, unmapped\n";
+}
+
 int main() {
+  test_hung_app_is_disconnected();
   test_first_window();
   test_scene_sync();
   test_input();

@@ -64,6 +64,7 @@ BridgeOutcome apply_frontend_event(CompositorScene &scene, const FrontendEvent &
           if (w == nullptr) {
             return;
           }
+          w->closes_itself = true;
           fit_content(scene, *w, e.pixels.width, e.pixels.height);
           out.created = e.id;
         } else if constexpr (std::is_same_v<T, PopupMapped>) {
@@ -168,13 +169,19 @@ std::vector<HostRequest> InputRouter::route(const input::InputEvent &in,
   return out;
 }
 
-void SceneSync::forget(raster::SurfaceId id) { m_Sent.erase(id); }
+void SceneSync::forget(raster::SurfaceId id) {
+  m_Sent.erase(id);
+  m_Gone.insert(id);
+}
+
+void SceneSync::welcome(raster::SurfaceId id) { m_Gone.erase(id); }
 
 std::vector<HostRequest> SceneSync::poll(const CompositorScene &scene) {
   std::vector<HostRequest> out;
   std::vector<raster::SurfaceId> alive;
+  std::erase_if(m_Gone, [&](auto id) { return scene.find_window(id) == nullptr; });
   for (const auto id : scene.z_order()) {
-    if (!is_wayland_surface(id)) continue;
+    if (!is_wayland_surface(id) || m_Gone.contains(id)) continue;
     const auto *w = scene.find_window(id);
     if (w == nullptr) continue;
     alive.push_back(id);

@@ -905,14 +905,8 @@ SessionManager::handle_shell_click(std::string_view tid,
   }
 
   if (tid == "btn-merged-close" && m_MaximizedSurface != 0) {
-    const auto sid = m_MaximizedSurface;
-    m_MaximizedSurface = 0;
-    if (m_Config.auto_collapse_widgets_on_max) {
-      m_RailCollapsed = m_RailCollapsedBeforeMax;
-    }
-    actions.push_back(SessionActionSetWorkarea{compute_workarea()});
-    actions.push_back(SessionActionCloseWindow{sid});
-    append_redock_actions(actions);
+    // It stays maximized until it is really gone: the app may refuse.
+    actions.push_back(SessionActionCloseWindow{m_MaximizedSurface});
     return actions;
   }
 
@@ -1465,7 +1459,15 @@ SessionManager::handle_shell_hook(ShellHookEvent ev) {
     return actions;
   }
 
+  if (ev.kind == ShellHookKind::WindowClosed) {
+    return on_window_destroyed(sid);
+  }
+
   if (ev.kind == ShellHookKind::FocusChanged) {
+    // Alt+Tab to a window that was maximized before it was minimized.
+    if (const auto *w = find_window(sid); w && w->minimized && w->was_maximized) {
+      return handle_shell_click("dock-win-" + std::to_string(sid));
+    }
     for (auto &w : m_Windows) {
       if (!w.is_widget) {
         w.focused = (w.id == sid);

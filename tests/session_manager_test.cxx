@@ -1669,6 +1669,19 @@ void test_shell_bugfix_regressions() {
   }
   CHECK_W(saw_max);
 
+  // The same through Alt+Tab.
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::Minimize, 301});
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::FocusChanged, 301});
+  CHECK_W(sm.maximized_surface() == 301);
+
+  // The header stays until the window is really gone: its app may refuse.
+  const auto close_acts = sm.handle_shell_click("btn-merged-close");
+  CHECK_W(close_acts.size() == 1 &&
+          std::holds_alternative<wm::SessionActionCloseWindow>(close_acts[0]));
+  CHECK_W(sm.maximized_surface() == 301 && sm.build_shell_model()->merged.active);
+  (void)sm.handle_shell_hook(wm::ShellHookEvent{wm::ShellHookKind::WindowClosed, 301});
+  CHECK_W(sm.maximized_surface() == 0 && !sm.build_shell_model()->merged.active);
+
   // apply_wm_action(SessionActionCloseWindow) queues ServerMessage::SurfaceClosed
   raster::RasterEngine engine(ipc::create_in_memory_shm_allocator());
   wm::WindowManager wm_inst(engine.scene(), sm.compute_workarea());

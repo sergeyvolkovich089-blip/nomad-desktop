@@ -593,6 +593,7 @@ private:
   void handle(const CloseToplevel &req) {
     if (auto *t = find_toplevel(req.id)) {
       xdg_toplevel_send_close(t->res);
+      ping(*t);
       return;
     }
     if (const auto it = m_Roles.find(req.id);
@@ -600,6 +601,24 @@ private:
       Popup *p = it->second->popup;
       popup_released(*p);
       xdg_popup_send_popup_done(p->res);
+    }
+  }
+
+  void handle(const DisconnectClient &req) {
+    if (auto *t = find_toplevel(req.id)) {
+      wl_client_destroy(wl_resource_get_client(t->res));
+    }
+  }
+
+  void ping(const Toplevel &t) {
+    wl_client *client = wl_resource_get_client(t.res);
+    for (auto *base : m_WmBases) {
+      if (wl_resource_get_client(base) != client) continue;
+      const std::uint32_t serial = wl_display_next_serial(m_Display);
+      std::erase_if(m_Pings, [&](const auto &p) { return p.second == t.id; });
+      m_Pings.emplace(serial, t.id);
+      xdg_wm_base_send_ping(base, serial);
+      return;
     }
   }
 
@@ -1112,7 +1131,13 @@ private:
         .destroy = destroy_resource,
         .create_positioner = &Frontend::create_positioner,
         .get_xdg_surface = &Frontend::get_xdg_surface,
-        .pong = [](wl_client *, wl_resource *, std::uint32_t) {},
+        .pong = [](wl_client *, wl_resource *res, std::uint32_t serial) {
+          auto *fe = data_of<Frontend>(res);
+          if (const auto it = fe->m_Pings.find(serial); it != fe->m_Pings.end()) {
+            fe->emit(ToplevelAnswered{it->second});
+            fe->m_Pings.erase(it);
+          }
+        },
     };
     wl_resource *r = wl_resource_create(client, &xdg_wm_base_interface,
                                         static_cast<int>(version), id);
@@ -1120,7 +1145,10 @@ private:
       wl_client_post_no_memory(client);
       return;
     }
-    wl_resource_set_implementation(r, &impl, data, nullptr);
+    static_cast<Frontend *>(data)->m_WmBases.push_back(r);
+    wl_resource_set_implementation(r, &impl, data, [](wl_resource *rr) {
+      std::erase(data_of<Frontend>(rr)->m_WmBases, rr);
+    });
   }
 
   static void create_positioner(wl_client *client, wl_resource *res, std::uint32_t id) {
@@ -1278,6 +1306,8 @@ private:
       tl->fe->unmap(tl);
       tl->fe->m_Toplevels.erase(tl->id);
       tl->fe->m_Roles.erase(tl->id);
+      std::erase_if(tl->fe->m_Pings,
+                    [&](const auto &p) { return p.second == tl->id; });
       if (tl->decoration_res != nullptr) {
         wl_resource_set_user_data(tl->decoration_res, nullptr);
         tl->decoration_res = nullptr;
@@ -1602,6 +1632,8 @@ private:
   std::uint64_t m_NextSurfaceSeq = 0;
   std::unordered_map<raster::SurfaceId, Toplevel *> m_Toplevels;
   std::unordered_map<raster::SurfaceId, XdgSurface *> m_Roles; // toplevels + popups
+  std::vector<wl_resource *> m_WmBases;
+  std::unordered_map<std::uint32_t, raster::SurfaceId> m_Pings; // serial -> window
   std::vector<Popup *> m_PopupGrabs;  // open menus, bottom to top
   wl_resource *m_FocusBeforeGrab = nullptr;
   std::vector<wl_resource *> m_ReadyFrames;

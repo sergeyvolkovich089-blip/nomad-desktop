@@ -81,6 +81,9 @@ struct Window {
   /// When true, Mode 2 surfaces also receive raw pointer/keyboard events in addition
   /// to semantic UiEvents (Mode 1 Pixel surfaces always receive raw input).
   bool want_raw_input = false;
+  /// The app itself decides about closing (it may ask "Save changes?"): the WM
+  /// only asks it, and the window goes when the app takes it away.
+  bool closes_itself = false;
 
   std::shared_ptr<ISurfaceContent> content;
 

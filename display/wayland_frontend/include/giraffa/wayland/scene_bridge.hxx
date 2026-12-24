@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace giraffa::wayland {
@@ -63,8 +64,11 @@ private:
 /// middle click...). Not thread-safe: use on the WM thread only.
 class SceneSync {
 public:
-  /// The client itself unmapped / destroyed `id`: do not ask it to close.
+  /// The client itself unmapped / destroyed `id`: do not ask it to close, and
+  /// tell it nothing while the window fades out.
   void forget(raster::SurfaceId id);
+  /// The client mapped `id`, maybe again after forget().
+  void welcome(raster::SurfaceId id);
 
   [[nodiscard]] std::vector<HostRequest> poll(const raster::CompositorScene &scene);
 
@@ -77,6 +81,7 @@ private:
     bool operator==(const Sent &) const = default;
   };
   std::unordered_map<raster::SurfaceId, Sent> m_Sent;
+  std::unordered_set<raster::SurfaceId> m_Gone;
 };
 
 } // namespace giraffa::wayland

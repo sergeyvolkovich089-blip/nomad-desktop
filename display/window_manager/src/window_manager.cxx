@@ -41,6 +41,13 @@ OverviewStripMetrics overview_strip_metrics(raster::RectF workarea,
 
 constexpr float kOverviewDragThreshold = 6.0f;
 
+/// How long an app may think about closing before it counts as hung.
+constexpr float kAnswerTimeout = 3.0f;
+
+bool inside(const raster::RectF &r, float x, float y) {
+  return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
+}
+
 } // namespace
 
 WindowManager::WindowManager(raster::CompositorScene &scene,
@@ -222,20 +229,48 @@ void WindowManager::sync_workspace_interactivity() {
 }
 
 void WindowManager::request_close_window(raster::SurfaceId id) {
-  const bool was_grouped = is_window_grouped(id);
-  remove_from_tab_group(id);
-  if (was_grouped) {
-    unmanage_window(id);
-    m_Scene.destroy_window(id);
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr || !w->closes_itself) {
+    close_window_now(id);
     return;
   }
+  // Pressing the button again while the app thinks does not ask it twice.
+  if (m_CloseQuestions.try_emplace(id).second) {
+    m_CloseQuestionsToSend.push_back(id);
+    m_Animating = true;
+  }
+}
+
+std::vector<raster::SurfaceId> WindowManager::take_close_questions() {
+  return std::exchange(m_CloseQuestionsToSend, {});
+}
+
+std::vector<raster::SurfaceId> WindowManager::take_abandoned_windows() {
+  return std::exchange(m_AbandonedWindows, {});
+}
+
+void WindowManager::app_answered(raster::SurfaceId id) {
+  if (m_CloseQuestions.erase(id) > 0) {
+    m_Animating = true;
+  }
+}
+
+void WindowManager::close_window_now(raster::SurfaceId id) {
+  m_CloseQuestions.erase(id);
   auto it = m_Visuals.find(id);
-  if (it == m_Visuals.end()) {
+  if (it != m_Visuals.end() && it->second.closing) {
+    return;
+  }
+  const bool was_grouped = is_window_grouped(id);
+  remove_from_tab_group(id);
+  if (was_grouped || it == m_Visuals.end()) {
     unmanage_window(id);
     m_Scene.destroy_window(id);
+    m_PendingShellHooks.push_back(ShellHookEvent{ShellHookKind::WindowClosed, id});
     return;
   }
   it->second.closing = true;
+  pass_focus_on(id);
   it->second.opacity.set_target(0.0f);
   it->second.scale.set_target(0.92f);
   it->second.elevation.set_target(0.0f);
@@ -255,26 +290,51 @@ void WindowManager::minimize_window(raster::SurfaceId id) {
   m_Scene.set_window_minimized(id, true);
   sync_workspace_interactivity();
   if (was_focused) {
-    if (auto *ws = m_Workspaces.active()) {
-      for (auto it = ws->windows.rbegin(); it != ws->windows.rend(); ++it) {
-        if (*it == id) continue;
-        const auto vit = m_Visuals.find(*it);
-        if (vit != m_Visuals.end() && vit->second.closing) continue;
-        if (const auto *other = m_Scene.find_window(*it);
-            other && other->visible && !other->minimized &&
-            !other->morphed_widget &&
-            other->role != protocol::SurfaceRole::Widget &&
-            other->role != protocol::SurfaceRole::Desktop) {
-          m_Scene.raise_window(*it);
-          m_Scene.set_window_focused(*it);
-          m_PendingShellHooks.push_back(
-              ShellHookEvent{ShellHookKind::FocusChanged, *it});
-          break;
-        }
-      }
-    }
+    pass_focus_on(id);
   }
   m_Animating = true;
+}
+
+void WindowManager::note_focus() {
+  const auto id = m_Scene.focused_window();
+  if (id == 0 || (!m_FocusOrder.empty() && m_FocusOrder.front() == id)) {
+    return;
+  }
+  const auto *w = m_Scene.find_window(id);
+  if (w == nullptr || w->role != protocol::SurfaceRole::Toplevel ||
+      w->morphed_widget) {
+    return;
+  }
+  std::erase(m_FocusOrder, id);
+  m_FocusOrder.insert(m_FocusOrder.begin(), id);
+  m_PendingShellHooks.push_back(ShellHookEvent{ShellHookKind::FocusChanged, id});
+}
+
+void WindowManager::pass_focus_on(raster::SurfaceId leaving) {
+  const auto *ws = m_Workspaces.active();
+  const auto focused = m_Scene.focused_window();
+  if (ws == nullptr || (focused != leaving && focused != 0)) {
+    return;
+  }
+  auto takes_it = [&](raster::SurfaceId id) {
+    const auto *w = m_Scene.find_window(id);
+    const auto vit = m_Visuals.find(id);
+    return id != leaving && w != nullptr && w->visible && !w->minimized &&
+           !w->grouped_hidden && !w->morphed_widget &&
+           w->role == protocol::SurfaceRole::Toplevel &&
+           (vit == m_Visuals.end() || !vit->second.closing) &&
+           std::find(ws->windows.begin(), ws->windows.end(), id) != ws->windows.end();
+  };
+  auto next = std::find_if(m_FocusOrder.begin(), m_FocusOrder.end(), takes_it);
+  raster::SurfaceId id = next != m_FocusOrder.end() ? *next : 0;
+  if (id == 0) { // none of them ever had the focus: the newest one
+    const auto it = std::find_if(ws->windows.rbegin(), ws->windows.rend(), takes_it);
+    if (it == ws->windows.rend()) return;
+    id = *it;
+  }
+  m_Scene.raise_window(id);
+  m_Scene.set_window_focused(id);
+  note_focus();
 }
 
 void WindowManager::restore_window(raster::SurfaceId id) {
@@ -392,7 +452,12 @@ void WindowManager::unmanage_window(raster::SurfaceId id) {
   } else if (m_SwitcherIndex >= m_SwitcherOrder.size()) {
     m_SwitcherIndex = m_SwitcherOrder.size() - 1;
   }
+  m_CloseQuestions.erase(id);
+  std::erase(m_FocusOrder, id);
   remove_from_tab_group(id);
+  if (m_Scene.focused_window() == id) {
+    pass_focus_on(id);
+  }
   const auto ws_opt = m_Workspaces.workspace_of(id);
   m_Workspaces.remove_window(id);
   m_Visuals.erase(id);
@@ -809,12 +874,11 @@ void WindowManager::trigger_drop_pulse(raster::RectF target_rect,
 bool WindowManager::handle_wm_shortcut(
     const input::KeyInputEvent &key,
     std::vector<raster::SceneEvent> &out_events) {
-  // Dismiss visual Alt+Tab HUD when Alt is released
+  // Letting go of Alt goes to the highlighted window.
   if (m_SwitcherActive && key.action == input::KeyAction::Released &&
       (key.key == input::KeyCode::LeftAlt ||
        key.key == input::KeyCode::RightAlt)) {
-    m_SwitcherActive = false;
-    m_SwitcherOrder.clear();
+    close_switcher(/*pick=*/true);
     return true;
   }
 
@@ -823,8 +887,7 @@ bool WindowManager::handle_wm_shortcut(
   }
 
   if (m_SwitcherActive && key.key == input::KeyCode::Escape) {
-    m_SwitcherActive = false;
-    m_SwitcherOrder.clear();
+    close_switcher(/*pick=*/false);
     return true;
   }
   if (m_OverviewActive && key.key == input::KeyCode::Escape) {
@@ -842,38 +905,23 @@ bool WindowManager::handle_wm_shortcut(
     return true;
   }
 
+  // Alt+Tab only highlights: windows stay as they are until Alt is let go, so
+  // Escape changes nothing and passing by does not un-minimize anything.
   if (alt && key.key == input::KeyCode::Tab) {
-    auto *ws = m_Workspaces.active();
-    if (ws != nullptr && !ws->windows.empty()) {
-      if (!m_SwitcherActive) {
-        m_SwitcherOrder.clear();
-        for (const auto wid : ws->windows) {
-          // One entry per task group: hidden tabs are reached through
-          // their group's visible tab (Alt+` cycles inside a group).
-          if (const auto *w = m_Scene.find_window(wid);
-              w && !w->morphed_widget && !w->grouped_hidden &&
-              w->role != protocol::SurfaceRole::Desktop) {
-            m_SwitcherOrder.push_back(wid);
-          }
-        }
-        const auto cur = m_Scene.focused_window();
-        m_SwitcherIndex = 0;
-        for (std::size_t i = 0; i < m_SwitcherOrder.size(); ++i) {
-          if (m_SwitcherOrder[i] == cur) {
-            m_SwitcherIndex = i;
-            break;
-          }
-        }
+    const bool opened = !m_SwitcherActive;
+    if (opened) {
+      open_switcher();
+    }
+    if (const std::size_t n = m_SwitcherOrder.size(); n > 0) {
+      // Nothing has the focus: the first step is to the last used window.
+      const bool from_focused =
+          !opened || m_SwitcherOrder.front() == m_Scene.focused_window();
+      if (shift) {
+        m_SwitcherIndex = (m_SwitcherIndex + n - 1) % n;
+      } else if (from_focused) {
+        m_SwitcherIndex = (m_SwitcherIndex + 1) % n;
       }
-      if (!m_SwitcherOrder.empty()) {
-        const bool forward = (key.modifiers & input::ModShift) == 0;
-        m_SwitcherIndex =
-            forward ? ((m_SwitcherIndex + 1) % m_SwitcherOrder.size())
-                    : ((m_SwitcherIndex + m_SwitcherOrder.size() - 1) %
-                       m_SwitcherOrder.size());
-        m_SwitcherActive = true;
-        restore_window(m_SwitcherOrder[m_SwitcherIndex]);
-      }
+      m_Animating = true;
     }
     return true;
   }
@@ -1321,10 +1369,6 @@ constexpr SnapZone kSnapMenuZones[] = {
     SnapZone::Maximize};
 constexpr int kSnapMenuCount = static_cast<int>(std::size(kSnapMenuZones));
 
-bool inside(const raster::RectF &r, float x, float y) {
-  return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
-}
-
 } // namespace
 
 std::optional<raster::RectF> WindowManager::snap_menu_rect() const noexcept {
@@ -1493,6 +1537,7 @@ WindowManager::route_overlay_input(const input::InputEvent &event) {
 
 std::vector<raster::SceneEvent>
 WindowManager::process_input(const input::InputEvent &event) {
+  note_focus();
   if (const auto *key = std::get_if<input::KeyInputEvent>(&event)) {
     if (key->action == input::KeyAction::Released &&
         std::erase(m_ConsumedShortcutKeys, key->key) > 0) {
@@ -1539,14 +1584,22 @@ WindowManager::process_input(const input::InputEvent &event) {
   } else if (const auto *pb = std::get_if<input::PointerButtonEvent>(&event)) {
     m_LastPointerX = pb->x;
     m_LastPointerY = pb->y;
-    if (m_SwitcherActive && pb->action == input::ButtonAction::Pressed) {
-      m_SwitcherActive = false;
-      m_SwitcherOrder.clear();
+    if (m_SwallowRelease && pb->action == input::ButtonAction::Released) {
+      m_SwallowRelease = false;
+      return {};
     }
+  }
+
+  if (handle_switcher_pointer(event)) {
+    return {};
   }
 
   if (auto routed = route_overlay_input(event)) {
     return std::move(*routed);
+  }
+
+  if (handle_no_answer_card(event)) {
+    return {};
   }
 
   if (std::vector<raster::SceneEvent> picked; handle_snap_menu(event, picked)) {
@@ -1853,7 +1906,16 @@ bool WindowManager::tick(float dt_sec) {
   for (const auto id : finished_closing) {
     unmanage_window(id);
     m_Scene.destroy_window(id);
+    m_PendingShellHooks.push_back(ShellHookEvent{ShellHookKind::WindowClosed, id});
   }
+
+  for (auto &[id, q] : m_CloseQuestions) {
+    if (q.no_answer) continue;
+    q.waited += std::max(0.0f, dt_sec);
+    q.no_answer = q.waited >= kAnswerTimeout;
+    active = true;
+  }
+  note_focus();
 
   if (m_WorkareaShown.step(dt_sec)) {
     active = true;
@@ -2205,6 +2267,7 @@ void WindowManager::render_frame(raster::ICanvas2D &canvas) {
   }
 
   render_snap_menu(canvas);
+  render_no_answer_cards(canvas);
 
   // 7a) Shift-drag grouping target
   render_group_drop_target(canvas);
@@ -2395,22 +2458,112 @@ void WindowManager::render_overview_drag_ghost(raster::ICanvas2D &canvas) {
   canvas.restore();
 }
 
+namespace {
+
+/// The switcher: one row of cards, scrolled so that the highlighted one shows.
+struct SwitcherLayout {
+  static constexpr float kCardW = 152.0f, kCardH = 84.0f, kGap = 12.0f, kPad = 16.0f;
+  raster::RectF hud;
+  std::size_t first = 0, shown = 0;
+
+  SwitcherLayout(raster::RectF area, std::size_t n, std::size_t selected) {
+    const float room = std::max(kCardW, area.width - 48.0f - 2.0f * kPad);
+    const auto fit = static_cast<std::size_t>((room + kGap) / (kCardW + kGap));
+    shown = std::min(n, std::max<std::size_t>(1, fit));
+    first = selected < shown ? 0 : selected - shown + 1;
+    const float w = 2.0f * kPad - kGap + static_cast<float>(shown) * (kCardW + kGap);
+    const float h = 2.0f * kPad + kCardH;
+    hud = raster::RectF{area.x + (area.width - w) * 0.5f,
+                        area.y + (area.height - h) * 0.5f, w, h};
+  }
+  [[nodiscard]] raster::RectF card(std::size_t i) const {
+    if (i < first || i >= first + shown) return {};
+    return raster::RectF{
+        hud.x + kPad + static_cast<float>(i - first) * (kCardW + kGap),
+        hud.y + kPad, kCardW, kCardH};
+  }
+};
+
+} // namespace
+
+raster::RectF WindowManager::switcher_card(std::size_t i) const {
+  if (!m_SwitcherActive || i >= m_SwitcherOrder.size()) return {};
+  return SwitcherLayout(m_Workarea, m_SwitcherOrder.size(), m_SwitcherIndex).card(i);
+}
+
+void WindowManager::open_switcher() {
+  note_focus();
+  m_SwitcherOrder.clear();
+  m_SwitcherIndex = 0;
+  const auto *ws = m_Workspaces.active();
+  if (ws == nullptr) {
+    return;
+  }
+  // One entry per task group: hidden tabs are reached through their group's
+  // visible tab (Alt+` cycles inside a group).
+  for (const auto wid : ws->windows) {
+    const auto vit = m_Visuals.find(wid);
+    if (const auto *w = m_Scene.find_window(wid);
+        w && !w->morphed_widget && !w->grouped_hidden &&
+        w->role == protocol::SurfaceRole::Toplevel &&
+        (vit == m_Visuals.end() || !vit->second.closing)) {
+      m_SwitcherOrder.push_back(wid);
+    }
+  }
+  auto rank = [&](raster::SurfaceId id) { // a group is as recent as its last used tab
+    auto members = group_members_of(id);
+    if (members.empty()) members.push_back(id);
+    return std::find_first_of(m_FocusOrder.begin(), m_FocusOrder.end(),
+                              members.begin(), members.end()) -
+           m_FocusOrder.begin();
+  };
+  std::stable_sort(m_SwitcherOrder.begin(), m_SwitcherOrder.end(),
+                   [&](auto a, auto b) { return rank(a) < rank(b); });
+  m_SwitcherActive = !m_SwitcherOrder.empty();
+}
+
+void WindowManager::close_switcher(bool pick) {
+  const auto id = pick ? switcher_selection() : raster::SurfaceId{0};
+  m_SwitcherActive = false;
+  m_SwitcherOrder.clear();
+  m_SwitcherIndex = 0;
+  m_Animating = true;
+  if (id != 0) {
+    restore_window(id);
+    note_focus();
+  }
+}
+
+bool WindowManager::handle_switcher_pointer(const input::InputEvent &event) {
+  if (!m_SwitcherActive) {
+    return false;
+  }
+  const bool moved = std::holds_alternative<input::PointerMoveEvent>(event);
+  const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
+  const bool pressed = pb != nullptr && pb->action == input::ButtonAction::Pressed;
+  if (!moved && !pressed) {
+    return false;
+  }
+  for (std::size_t i = 0; i < m_SwitcherOrder.size(); ++i) {
+    if (!inside(switcher_card(i), m_LastPointerX, m_LastPointerY)) continue;
+    m_SwitcherIndex = i;
+    m_Animating = true;
+    m_SwallowRelease = pressed;
+    if (pressed) close_switcher(/*pick=*/true);
+    return true;
+  }
+  if (pressed) { // a click past the cards is for the window under it
+    close_switcher(/*pick=*/false);
+  }
+  return false;
+}
+
 void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
   const auto st =
       raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
   const std::size_t n = m_SwitcherOrder.size();
-  const float card_w = 152.0f;
-  const float card_h = 84.0f;
-  const float gap = 12.0f;
-  const float pad = 16.0f;
-  const float hud_w = std::min(
-      std::max(220.0f, m_Workarea.width - 48.0f),
-      pad * 2.0f + static_cast<float>(n) * card_w +
-          static_cast<float>(n > 0 ? n - 1 : 0) * gap);
-  const float hud_h = card_h + pad * 2.0f;
-  const float hx = m_Workarea.x + (m_Workarea.width - hud_w) * 0.5f;
-  const float hy = m_Workarea.y + (m_Workarea.height - hud_h) * 0.5f;
-  const raster::RectF hud{hx, hy, hud_w, hud_h};
+  const SwitcherLayout layout(m_Workarea, n, m_SwitcherIndex);
+  const raster::RectF &hud = layout.hud;
   const raster::Radii hud_r{18.0f, 18.0f, 18.0f, 18.0f};
 
   raster::BoxShadow sh;
@@ -2442,16 +2595,11 @@ void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
   m_Scene.fonts().release_font(fid);
   const float wr = static_cast<float>(m_Scene.window_theme().tokens.window_radius);
 
-  float cx = hx + pad;
-  const float cy = hy + pad;
-  for (std::size_t i = 0; i < n; ++i) {
-    if (cx + card_w > hx + hud_w - pad + 1.0f) {
-      break;
-    }
+  for (std::size_t i = layout.first; i < layout.first + layout.shown; ++i) {
     const auto wid = m_SwitcherOrder[i];
     const auto *w = m_Scene.find_window(wid);
     const bool selected = (i == m_SwitcherIndex);
-    const raster::RectF cr{cx, cy, card_w, card_h};
+    const raster::RectF cr = layout.card(i);
     const raster::Radii card_r{wr, wr, wr, wr};
 
     canvas.fill_rect(cr, card_r, selected ? st.card_bg : st.surface_low_bg);
@@ -2498,8 +2646,117 @@ void WindowManager::render_switcher_hud(raster::ICanvas2D &canvas) {
       mp.baseline_y = cr.y + 64.0f;
       canvas.draw_text(mp);
     }
+  }
+}
 
-    cx += card_w + gap;
+void WindowManager::draw_label(raster::ICanvas2D &canvas, raster::RectF r,
+                               std::string text, float size, int weight,
+                               raster::Color color, bool centered) {
+  auto &fonts = m_Scene.fonts();
+  raster::FontSpec spec;
+  spec.family = fonts.default_family();
+  spec.size_px = size;
+  spec.weight = weight;
+  const auto fid = fonts.resolve_font(spec);
+  const auto face = fonts.face_id(fid);
+  raster::TextDrawParams tp;
+  tp.font_id = face != 0 ? face : fid;
+  tp.font_size = size;
+  tp.color = color;
+  tp.bounds = r;
+  if (centered) {
+    const float w = fonts.measure_text(fid, text);
+    tp.bounds.x += std::max(0.0f, (r.width - w) * 0.5f);
+  }
+  tp.baseline_y = r.y + r.height * 0.5f + size * 0.35f;
+  tp.text = std::move(text);
+  fonts.release_font(fid);
+  canvas.draw_text(tp);
+}
+
+std::optional<WindowManager::NoAnswerCard>
+WindowManager::no_answer_card(raster::SurfaceId id) const {
+  const auto q = m_CloseQuestions.find(id);
+  const auto *w = m_Scene.find_window(id);
+  if (q == m_CloseQuestions.end() || !q->second.no_answer || w == nullptr ||
+      !w->visible || w->minimized || w->grouped_hidden || m_OverviewActive ||
+      m_Workspaces.workspace_of(id) != std::optional{m_Workspaces.active_id()}) {
+    return std::nullopt;
+  }
+  constexpr float kW = 320.0f, kH = 108.0f, kButtonW = 116.0f, kButtonH = 32.0f;
+  const raster::RectF &g = w->geometry;
+  const raster::RectF &a = m_Workarea;
+  NoAnswerCard c;
+  c.rect = raster::RectF{
+      std::clamp(g.x + (g.width - kW) * 0.5f, a.x, std::max(a.x, a.x + a.width - kW)),
+      std::clamp(g.y + (g.height - kH) * 0.5f, a.y, std::max(a.y, a.y + a.height - kH)),
+      kW, kH};
+  const float by = c.rect.y + kH - kButtonH - 14.0f;
+  c.close = raster::RectF{c.rect.x + kW - kButtonW - 16.0f, by, kButtonW, kButtonH};
+  c.wait = raster::RectF{c.close.x - 88.0f, by, 80.0f, kButtonH};
+  return c;
+}
+
+bool WindowManager::handle_no_answer_card(const input::InputEvent &event) {
+  const auto *pb = std::get_if<input::PointerButtonEvent>(&event);
+  const bool pressed = pb != nullptr && pb->action == input::ButtonAction::Pressed;
+  if (!pressed && !std::holds_alternative<input::PointerMoveEvent>(event)) {
+    return false;
+  }
+  for (const auto &[id, q] : m_CloseQuestions) {
+    const auto card = no_answer_card(id);
+    if (!card || !inside(card->rect, m_LastPointerX, m_LastPointerY)) continue;
+    if (pressed) {
+      m_SwallowRelease = true;
+      const auto window = id; // the question goes away below
+      if (inside(card->close, m_LastPointerX, m_LastPointerY)) {
+        m_AbandonedWindows.push_back(window);
+        close_window_now(window);
+      } else if (inside(card->wait, m_LastPointerX, m_LastPointerY)) {
+        app_answered(window);
+      }
+    }
+    m_Animating = true;
+    return true;
+  }
+  return false;
+}
+
+void WindowManager::render_no_answer_cards(raster::ICanvas2D &canvas) {
+  if (m_CloseQuestions.empty()) {
+    return;
+  }
+  const auto st = raster::ShellStyle::from_tokens(m_Scene.window_theme().tokens);
+  for (const auto &[id, q] : m_CloseQuestions) {
+    const auto card = no_answer_card(id);
+    if (!card) continue;
+    const auto *w = m_Scene.find_window(id);
+    const raster::RectF &r = card->rect;
+    const raster::Radii rad{10, 10, 10, 10}, brad{6, 6, 6, 6};
+    canvas.draw_box_shadow(
+        raster::BoxShadow{r, rad, 0, 8, 28, 0, raster::Color{0, 0, 0, 120}, false});
+    fill_surface(canvas, m_Scene.shared_resources().glass(), r, rad,
+                 raster::GlassTint::Pop, st.card_bg);
+    raster::Borders b;
+    b.top = b.right = b.bottom = b.left =
+        raster::BorderEdge{1.0f, raster::BorderStyle::Solid, st.border};
+    b.radius = rad;
+    canvas.draw_borders(r, b);
+    const std::string name = w->title.empty() ? "This app" : w->title;
+    draw_label(canvas, raster::RectF{r.x + 18.0f, r.y + 12.0f, r.width - 36.0f, 20.0f},
+               name, 14.0f, 500, st.fg, false);
+    draw_label(canvas, raster::RectF{r.x + 18.0f, r.y + 32.0f, r.width - 36.0f, 20.0f},
+               "is not responding", 13.0f, 400, st.muted_fg, false);
+    const bool on_wait = inside(card->wait, m_LastPointerX, m_LastPointerY);
+    const bool on_close = inside(card->close, m_LastPointerX, m_LastPointerY);
+    raster::Color hover = st.fg;
+    hover.a = on_wait ? 36 : 18;
+    canvas.fill_rect(card->wait, brad, hover);
+    draw_label(canvas, card->wait, "Wait", 13.0f, 500, st.fg, true);
+    raster::Color red = st.close_bg;
+    if (!on_close) red.a = 225;
+    canvas.fill_rect(card->close, brad, red);
+    draw_label(canvas, card->close, "Close anyway", 13.0f, 500, st.close_fg, true);
   }
 }
 
