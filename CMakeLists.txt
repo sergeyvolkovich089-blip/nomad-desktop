@@ -17,11 +17,18 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GiraffaHelpers)
 
+# Где лежат исходники чужих библиотек, которых нет в этом дереве. В Nomad их
+# скачивает сборка: версии закреплены в user-servers/ports/giraffa/recipe.toml.
+set(GIRAFFA_EXTERN_DIR "${CMAKE_SOURCE_DIR}/extern" CACHE PATH "Sources of the third-party libraries")
+if(NOT EXISTS "${GIRAFFA_EXTERN_DIR}/harfbuzz/CMakeLists.txt")
+    message(FATAL_ERROR "No third-party sources in GIRAFFA_EXTERN_DIR (${GIRAFFA_EXTERN_DIR}): see tools/ci.sh")
+endif()
+
 # Регистр букв (to_upper и т. п.): Boost.Locale либо своя таблица Unicode.
-if(NOMAD)
-    option(GIRAFFA_USE_BOOST_LOCALE "Case conversion by Boost.Locale" OFF)
-else()
+if(NOT NOMAD AND EXISTS "${GIRAFFA_EXTERN_DIR}/boost/CMakeLists.txt")
     option(GIRAFFA_USE_BOOST_LOCALE "Case conversion by Boost.Locale" ON)
+else()
+    option(GIRAFFA_USE_BOOST_LOCALE "Case conversion by Boost.Locale" OFF)
 endif()
 
 # Сторонние библиотеки

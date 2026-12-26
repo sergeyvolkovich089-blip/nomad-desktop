@@ -10,7 +10,7 @@ if(GIRAFFA_USE_BOOST_LOCALE)
     set(BOOST_ENABLE_CMAKE ON CACHE BOOL "")
     set(BUILD_TESTING OFF)  # только для Boost, в области видимости extern/
 
-    add_subdirectory(boost EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory("${GIRAFFA_EXTERN_DIR}/boost" boost EXCLUDE_FROM_ALL SYSTEM)
 endif()
 # Использование: target_link_libraries(<target> PRIVATE Boost::locale)
 
@@ -32,9 +32,9 @@ if(NOMAD)
     endif()
 endif()
 
-add_library(nanovg STATIC nanovg/src/nanovg.c)
+add_library(nanovg STATIC "${GIRAFFA_EXTERN_DIR}/nanovg/src/nanovg.c")
 add_library(nanovg::nanovg ALIAS nanovg)
-target_include_directories(nanovg SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/nanovg/src")
+target_include_directories(nanovg SYSTEM PUBLIC "${GIRAFFA_EXTERN_DIR}/nanovg/src")
 set_target_properties(nanovg PROPERTIES
     C_STANDARD 99
     POSITION_INDEPENDENT_CODE ON)
@@ -119,9 +119,9 @@ set(FLATBUFFERS_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 if(NOMAD)
     # Программам нужны только заголовки, а util.cpp библиотеки — это POSIX.
     add_library(flatbuffers INTERFACE)
-    target_include_directories(flatbuffers SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers/include")
+    target_include_directories(flatbuffers SYSTEM INTERFACE "${GIRAFFA_EXTERN_DIR}/flatbuffers/include")
 else()
-    add_subdirectory(flatbuffers EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory("${GIRAFFA_EXTERN_DIR}/flatbuffers" flatbuffers EXCLUDE_FROM_ALL SYSTEM)
 endif()
 if(TARGET flatbuffers AND NOT TARGET flatbuffers::flatbuffers)
     add_library(flatbuffers::flatbuffers ALIAS flatbuffers)
@@ -152,7 +152,7 @@ set(LITEHTML_BUILD_WEBPAGE OFF CACHE BOOL "" FORCE)
 set(LITEHTML_BUILD_GTKMM4 OFF CACHE BOOL "" FORCE)
 set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
 
-add_subdirectory(litehtml EXCLUDE_FROM_ALL SYSTEM)
+add_subdirectory("${GIRAFFA_EXTERN_DIR}/litehtml" litehtml EXCLUDE_FROM_ALL SYSTEM)
 if(TARGET litehtml AND NOT TARGET litehtml::litehtml)
     add_library(litehtml::litehtml ALIAS litehtml)
 endif()
@@ -185,7 +185,7 @@ set(HB_BUILD_VECTOR OFF CACHE BOOL "" FORCE)
 set(HB_BUILD_GPU OFF CACHE BOOL "" FORCE)
 set(HB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
-add_subdirectory(harfbuzz EXCLUDE_FROM_ALL SYSTEM)
+add_subdirectory("${GIRAFFA_EXTERN_DIR}/harfbuzz" harfbuzz EXCLUDE_FROM_ALL SYSTEM)
 if(TARGET harfbuzz AND NOT TARGET harfbuzz::harfbuzz)
     add_library(harfbuzz::harfbuzz ALIAS harfbuzz)
 endif()
@@ -197,7 +197,7 @@ endif()
 # libwebp (extern/libwebp) — декодирование WebP (подключается в ImageDecoderRegistry).
 #   WebP::webpdecoder — #include <webp/decode.h>
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libwebp/CMakeLists.txt")
+if(EXISTS "${GIRAFFA_EXTERN_DIR}/libwebp/CMakeLists.txt")
     set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
     set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
     set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
@@ -216,7 +216,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libwebp/CMakeLists.txt")
         set(WEBP_USE_THREAD ON CACHE BOOL "" FORCE)
     endif()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    add_subdirectory(libwebp EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory("${GIRAFFA_EXTERN_DIR}/libwebp" libwebp EXCLUDE_FROM_ALL SYSTEM)
     foreach(_t webpdecoder webp webpdspdecode webputilsdecode sharpyuv)
         if(TARGET ${_t} AND NOT MSVC)
             target_compile_options(${_t} PRIVATE -w)
@@ -232,10 +232,10 @@ endif()
 # SQLite3 amalgamation (extern/sqlite) — опциональный бэкенд индекса/кэша/брокера.
 #   sqlite::sqlite3 — #include <sqlite3.h>
 # ---------------------------------------------------------------------------
-if(NOT NOMAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
-    add_library(sqlite3_lib STATIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
+if(NOT NOMAD AND EXISTS "${GIRAFFA_EXTERN_DIR}/sqlite/sqlite3.c")
+    add_library(sqlite3_lib STATIC "${GIRAFFA_EXTERN_DIR}/sqlite/sqlite3.c")
     add_library(sqlite::sqlite3 ALIAS sqlite3_lib)
-    target_include_directories(sqlite3_lib SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite")
+    target_include_directories(sqlite3_lib SYSTEM PUBLIC "${GIRAFFA_EXTERN_DIR}/sqlite")
     set_target_properties(sqlite3_lib PROPERTIES
         C_STANDARD 99
         POSITION_INDEPENDENT_CODE ON
@@ -257,22 +257,22 @@ endif()
 # libvterm (extern/libvterm) — эмулятор VT100/ANSI без GUI (для терминала/Listener).
 #   vterm::vterm — #include <vterm.h>
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/src/vterm.c")
+if(EXISTS "${GIRAFFA_EXTERN_DIR}/libvterm/src/vterm.c")
     add_library(vterm_lib STATIC
-        libvterm/src/encoding.c
-        libvterm/src/keyboard.c
-        libvterm/src/mouse.c
-        libvterm/src/parser.c
-        libvterm/src/pen.c
-        libvterm/src/screen.c
-        libvterm/src/state.c
-        libvterm/src/unicode.c
-        libvterm/src/vterm.c
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/encoding.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/keyboard.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/mouse.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/parser.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/pen.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/screen.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/state.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/unicode.c"
+        "${GIRAFFA_EXTERN_DIR}/libvterm/src/vterm.c"
     )
     add_library(vterm::vterm ALIAS vterm_lib)
     target_include_directories(vterm_lib SYSTEM
-        PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/include"
-        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libvterm/src")
+        PUBLIC  "${GIRAFFA_EXTERN_DIR}/libvterm/include"
+        PRIVATE "${GIRAFFA_EXTERN_DIR}/libvterm/src")
     set_target_properties(vterm_lib PROPERTIES
         C_STANDARD 99
         POSITION_INDEPENDENT_CODE ON
@@ -287,7 +287,7 @@ endif()
 # libarchive (extern/libarchive) — чтение/запись архивов (под ArchiveVfsBackend).
 #   archive_static — #include <archive.h>, <archive_entry.h>
 # ---------------------------------------------------------------------------
-if(NOT NOMAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libarchive/CMakeLists.txt")
+if(NOT NOMAD AND EXISTS "${GIRAFFA_EXTERN_DIR}/libarchive/CMakeLists.txt")
     set(ENABLE_TEST OFF CACHE BOOL "" FORCE)
     set(ENABLE_TAR OFF CACHE BOOL "" FORCE)
     set(ENABLE_CPIO OFF CACHE BOOL "" FORCE)
@@ -308,7 +308,7 @@ if(NOT NOMAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libarchive/CMakeLists.txt")
     set(ENABLE_ICONV OFF CACHE BOOL "" FORCE)
     set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTING OFF)
-    add_subdirectory(libarchive EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory("${GIRAFFA_EXTERN_DIR}/libarchive" libarchive EXCLUDE_FROM_ALL SYSTEM)
     if(TARGET archive_static)
         set_target_properties(archive_static PROPERTIES EXCLUDE_FROM_ALL ON)
         if(NOT MSVC)

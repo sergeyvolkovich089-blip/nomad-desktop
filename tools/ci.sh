@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Local CI for GiraffaDesktop.
+# Builds GiraffaDesktop for this machine and runs its tests.
 #
-#   tools/ci.sh          fast: incremental build in build/ + ctest
-#   tools/ci.sh --full   fast + clean ASan/UBSan build in build-asan/ + ctest
+#   tools/ci.sh          fast: incremental build in out/giraffa-host + ctest
+#   tools/ci.sh --full   fast + ASan/UBSan build in out/giraffa-asan + ctest
 #
-# The pre-commit hook (tools/git-hooks/pre-commit) runs the fast mode.
-# Enable hooks once per clone:  git config core.hooksPath tools/git-hooks
+# The third-party sources are the ones the Nomad build has downloaded: the
+# port is prepared first if they are not there yet.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="$(cd "$ROOT/.." && pwd)/out"
+EXTERN="$OUT/common/ports/giraffa/work/extern"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 FULL=0
 
 for arg in "$@"; do
   case "$arg" in
     --full) FULL=1 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "ci.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -26,7 +28,7 @@ run_suite() { # <build-dir> [extra cmake args...]
   local dir="$1"; shift
   if [[ ! -f "$dir/CMakeCache.txt" ]]; then
     step "Configure $dir"
-    cmake -S "$ROOT" -B "$dir" -DGIRAFFA_BUILD_TESTS=ON "$@" >/dev/null
+    cmake -S "$ROOT" -B "$dir" -G Ninja -DGIRAFFA_EXTERN_DIR="$EXTERN" -DGIRAFFA_BUILD_TESTS=ON "$@" >/dev/null
   fi
   step "Build $dir"
   cmake --build "$dir" -j"$JOBS"
@@ -34,12 +36,12 @@ run_suite() { # <build-dir> [extra cmake args...]
   ctest --test-dir "$dir" --output-on-failure -j"$JOBS"
 }
 
-if [[ ! -f "$ROOT/extern/harfbuzz/CMakeLists.txt" ]]; then
-  echo "ci.sh: submodules missing, run: git submodule update --init" >&2
-  exit 1
+if [[ ! -f "$EXTERN/harfbuzz/CMakeLists.txt" ]]; then
+  step "Prepare the port"
+  python3 "$ROOT/../scripts/build.py" port giraffa
 fi
 
-run_suite "$ROOT/build"
+run_suite "$OUT/giraffa-host"
 
 if [[ "$FULL" == 1 ]]; then
   # Fail early with a hint instead of hundreds of linker errors.
@@ -54,7 +56,7 @@ if [[ "$FULL" == 1 ]]; then
   rm -rf "$probe"
   export ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"
   export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
-  run_suite "$ROOT/build-asan" -DCMAKE_BUILD_TYPE=Debug -DGIRAFFA_SANITIZE=ON
+  run_suite "$OUT/giraffa-asan" -DCMAKE_BUILD_TYPE=Debug -DGIRAFFA_SANITIZE=ON
 fi
 
 step "CI passed"

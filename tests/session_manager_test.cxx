@@ -656,7 +656,7 @@ void test_overlay_input_goes_past_windows() {
   wm::WindowManager wm_inst(engine.scene(), raster::RectF{0, 40, 1240, 680});
   CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
                                             std::string(GIRAFFA_PROJECT_ROOT) +
-                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+                                                "/fonts/Roboto-Regular.ttf"));
   auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
   auto m = std::make_shared<raster::ShellModel>();
   m->search_open = true;
@@ -1035,7 +1035,7 @@ void test_column_input() {
   raster::RasterEngine engine;
   CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
                                             std::string(GIRAFFA_PROJECT_ROOT) +
-                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+                                                "/fonts/Roboto-Regular.ttf"));
   wm::WindowManager w(engine.scene(), sm.compute_workarea());
   w.workspaces().configure_boards(sm.config().boards);
   auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
@@ -1307,7 +1307,7 @@ void test_merged_header_hosts_app_widgets() {
   raster::RasterEngine engine;
   CHECK_W(engine.fonts().register_font_file("Roboto", 400, false,
                                             std::string(GIRAFFA_PROJECT_ROOT) +
-                                                "/extern/nanovg/example/Roboto-Regular.ttf"));
+                                                "/fonts/Roboto-Regular.ttf"));
   wm::WindowManager w(engine.scene(), sm.compute_workarea());
   auto shell = std::make_shared<raster::ShellSurfaceContent>(engine.fonts());
   CHECK_W(engine.register_native_surface(9000, raster::RectF{0, 0, 1280, 720}, shell,

@@ -26,7 +26,7 @@ giraffa_add_module(raster_engine_test EXECUTABLE
 
 target_compile_definitions(raster_engine_test PRIVATE
     GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME raster_engine_test COMMAND raster_engine_test)
@@ -40,7 +40,7 @@ giraffa_add_module(i18n_presentations_test EXECUTABLE
 )
 
 target_compile_definitions(i18n_presentations_test PRIVATE
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME i18n_presentations_test COMMAND i18n_presentations_test)
@@ -54,7 +54,7 @@ giraffa_add_module(input_pipeline_test EXECUTABLE
 )
 
 target_compile_definitions(input_pipeline_test PRIVATE
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME input_pipeline_test COMMAND input_pipeline_test)
@@ -67,7 +67,7 @@ giraffa_add_module(window_manager_test EXECUTABLE
 )
 
 target_compile_definitions(window_manager_test PRIVATE
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME window_manager_test COMMAND window_manager_test)
@@ -89,7 +89,7 @@ giraffa_add_module(software_renderer_test EXECUTABLE
 )
 
 target_compile_definitions(software_renderer_test PRIVATE
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME software_renderer_test COMMAND software_renderer_test)
@@ -162,7 +162,7 @@ giraffa_add_module(folder_art_test EXECUTABLE
 )
 target_include_directories(folder_art_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/filer)
 target_compile_definitions(folder_art_test PRIVATE
-    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf"
 )
 
 add_test(NAME folder_art_test COMMAND folder_art_test)
@@ -212,7 +212,7 @@ if(TARGET wayland_frontend AND PkgConfig_FOUND)
         add_dependencies(wayland_frontend_test wayland_frontend_client_protocol)
         target_include_directories(wayland_frontend_test PRIVATE "${GIRAFFA_WL_GENERATED_DIR}")
         target_compile_definitions(wayland_frontend_test PRIVATE
-            GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf")
+            GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf")
         add_test(NAME wayland_frontend_test COMMAND wayland_frontend_test)
     endif()
 endif()
@@ -234,7 +234,7 @@ if(TARGET nanovg::vk)
     add_executable(nanovg_vk_atlas_test nanovg_vk_atlas_test.cxx)
     target_link_libraries(nanovg_vk_atlas_test PRIVATE nanovg::vk)
     target_compile_definitions(nanovg_vk_atlas_test PRIVATE
-        GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf")
+        GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf")
     add_test(NAME nanovg_vk_atlas_test COMMAND nanovg_vk_atlas_test)
     # The GPU driver and D-Bus leak on their own; memory errors still fail.
     set_tests_properties(nanovg_vk_atlas_test PROPERTIES

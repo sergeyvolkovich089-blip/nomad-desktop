@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# Runs the fast local CI (incremental build + ctest) before every commit.
-# Note: it checks the working tree, not only the staged changes.
-# Skip once with: git commit --no-verify
-exec "$(git rev-parse --show-toplevel)/tools/ci.sh"
