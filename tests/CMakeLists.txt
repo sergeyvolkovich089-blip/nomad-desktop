@@ -72,6 +72,19 @@ giraffa_add_module(backend_input_test EXECUTABLE
 
 add_test(NAME backend_input_test COMMAND backend_input_test)
 
+giraffa_add_module(software_renderer_test EXECUTABLE
+    SOURCES
+        software_renderer_test.cxx
+    DEPENDS
+        Giraffa::backend
+)
+
+target_compile_definitions(software_renderer_test PRIVATE
+    GIRAFFA_TEST_FONT_PATH="${CMAKE_SOURCE_DIR}/extern/nanovg/example/Roboto-Regular.ttf"
+)
+
+add_test(NAME software_renderer_test COMMAND software_renderer_test)
+
 giraffa_add_module(config_vfs_test EXECUTABLE
     SOURCES
         config_vfs_test.cxx

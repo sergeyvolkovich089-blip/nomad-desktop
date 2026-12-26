@@ -5,11 +5,13 @@
 # (boost-1.93.0-cmake.tar.xz): только Boost.Locale и его зависимости.
 # Бэкенды: ICU — если найден в системе, иначе iconv + std + posix.
 # ---------------------------------------------------------------------------
-set(BOOST_INCLUDE_LIBRARIES locale CACHE STRING "Boost libraries to build")
-set(BOOST_ENABLE_CMAKE ON CACHE BOOL "")
-set(BUILD_TESTING OFF)  # только для Boost, в области видимости extern/
+if(GIRAFFA_USE_BOOST_LOCALE)
+    set(BOOST_INCLUDE_LIBRARIES locale CACHE STRING "Boost libraries to build")
+    set(BOOST_ENABLE_CMAKE ON CACHE BOOL "")
+    set(BUILD_TESTING OFF)  # только для Boost, в области видимости extern/
 
-add_subdirectory(boost EXCLUDE_FROM_ALL SYSTEM)
+    add_subdirectory(boost EXCLUDE_FROM_ALL SYSTEM)
+endif()
 # Использование: target_link_libraries(<target> PRIVATE Boost::locale)
 
 # ---------------------------------------------------------------------------
@@ -22,6 +24,14 @@ add_subdirectory(boost EXCLUDE_FROM_ALL SYSTEM)
 #                       #include <nanovg_gl.h>
 #                     Перед этим должен быть подключён загрузчик GL (glad/GLEW) или GL/gl.h.
 # ---------------------------------------------------------------------------
+if(NOMAD)
+    # Чужие библиотеки на C ждут <strings.h> и <memory.h>, а libc из SDK — чистый ISO C.
+    include_directories(SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/nomad_compat")
+    if(NOT TARGET m)
+        add_library(m INTERFACE)  # математика внутри libc SDK, отдельной libm нет
+    endif()
+endif()
+
 add_library(nanovg STATIC nanovg/src/nanovg.c)
 add_library(nanovg::nanovg ALIAS nanovg)
 target_include_directories(nanovg SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/nanovg/src")
@@ -78,6 +88,9 @@ endif()
 #   lunasvg::lunasvg  — #include <lunasvg.h>
 # ---------------------------------------------------------------------------
 set(LUNASVG_BUILD_EXAMPLES OFF CACHE BOOL "Build LunaSVG examples")
+if(NOMAD)  # поиск системных шрифтов обходит каталоги через POSIX
+    set(PLUTOVG_DISABLE_FONT_FACE_CACHE_LOAD ON CACHE BOOL "" FORCE)
+endif()
 add_subdirectory(lunasvg EXCLUDE_FROM_ALL SYSTEM)
 
 # ---------------------------------------------------------------------------
@@ -89,20 +102,35 @@ add_subdirectory(lunasvg EXCLUDE_FROM_ALL SYSTEM)
 set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
 set(FLATBUFFERS_BUILD_FLATLIB ON CACHE BOOL "" FORCE)
-set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "" FORCE)
+# При кросс-сборке flatc запускается на машине сборки, его путь даёт GIRAFFA_HOST_FLATC.
+if(GIRAFFA_HOST_FLATC)
+    set(FLATBUFFERS_BUILD_FLATC OFF CACHE BOOL "" FORCE)
+    add_executable(flatc IMPORTED GLOBAL)
+    set_target_properties(flatc PROPERTIES IMPORTED_LOCATION "${GIRAFFA_HOST_FLATC}")
+elseif(CMAKE_CROSSCOMPILING)
+    message(FATAL_ERROR "GIRAFFA_HOST_FLATC must name a flatc that runs on this machine")
+else()
+    set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "" FORCE)
+endif()
 set(FLATBUFFERS_BUILD_SHAREDLIB OFF CACHE BOOL "" FORCE)
 set(FLATBUFFERS_BUILD_FLATHASH OFF CACHE BOOL "" FORCE)
 set(FLATBUFFERS_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 
-add_subdirectory(flatbuffers EXCLUDE_FROM_ALL SYSTEM)
+if(NOMAD)
+    # Программам нужны только заголовки, а util.cpp библиотеки — это POSIX.
+    add_library(flatbuffers INTERFACE)
+    target_include_directories(flatbuffers SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/flatbuffers/include")
+else()
+    add_subdirectory(flatbuffers EXCLUDE_FROM_ALL SYSTEM)
+endif()
 if(TARGET flatbuffers AND NOT TARGET flatbuffers::flatbuffers)
     add_library(flatbuffers::flatbuffers ALIAS flatbuffers)
 endif()
 if(NOT MSVC)
-    if(TARGET flatbuffers)
+    if(TARGET flatbuffers AND NOT NOMAD)
         target_compile_options(flatbuffers PRIVATE -w)
     endif()
-    if(TARGET flatc)
+    if(TARGET flatc AND NOT GIRAFFA_HOST_FLATC)
         target_compile_options(flatc PRIVATE -w)
     endif()
 endif()
@@ -182,7 +210,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libwebp/CMakeLists.txt")
     set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
     set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
     set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
-    set(WEBP_USE_THREAD ON CACHE BOOL "" FORCE)
+    if(NOMAD)  # потоки libwebp — это pthread, в нативном SDK его нет
+        set(WEBP_USE_THREAD OFF CACHE BOOL "" FORCE)
+    else()
+        set(WEBP_USE_THREAD ON CACHE BOOL "" FORCE)
+    endif()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     add_subdirectory(libwebp EXCLUDE_FROM_ALL SYSTEM)
     foreach(_t webpdecoder webp webpdspdecode webputilsdecode sharpyuv)
@@ -200,7 +232,7 @@ endif()
 # SQLite3 amalgamation (extern/sqlite) — опциональный бэкенд индекса/кэша/брокера.
 #   sqlite::sqlite3 — #include <sqlite3.h>
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
+if(NOT NOMAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
     add_library(sqlite3_lib STATIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite/sqlite3.c")
     add_library(sqlite::sqlite3 ALIAS sqlite3_lib)
     target_include_directories(sqlite3_lib SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sqlite")
@@ -255,7 +287,7 @@ endif()
 # libarchive (extern/libarchive) — чтение/запись архивов (под ArchiveVfsBackend).
 #   archive_static — #include <archive.h>, <archive_entry.h>
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libarchive/CMakeLists.txt")
+if(NOT NOMAD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libarchive/CMakeLists.txt")
     set(ENABLE_TEST OFF CACHE BOOL "" FORCE)
     set(ENABLE_TAR OFF CACHE BOOL "" FORCE)
     set(ENABLE_CPIO OFF CACHE BOOL "" FORCE)

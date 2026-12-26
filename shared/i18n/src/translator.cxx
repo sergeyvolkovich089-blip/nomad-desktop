@@ -1,6 +1,10 @@
 #include <giraffa/i18n/translator.hxx>
 
+#if defined(GIRAFFA_HAS_BOOST_LOCALE)
 #include <boost/locale.hpp>
+#else
+#include "unicode_case.hxx"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -268,6 +272,7 @@ void Translator::set_locale(LocaleId locale) {
 }
 
 void Translator::rebuild_boost_locale() {
+#if defined(GIRAFFA_HAS_BOOST_LOCALE)
   try {
     boost::locale::generator gen;
     // Try exact requested UTF-8 locale first, then C.UTF-8 / en_US.UTF-8 fallback.
@@ -285,6 +290,7 @@ void Translator::rebuild_boost_locale() {
   } catch (...) {
     m_StdLocale = std::locale::classic();
   }
+#endif
 }
 
 bool Translator::register_catalog_memory(std::string_view language_tag,
@@ -349,15 +355,27 @@ std::string Translator::translate(std::string_view key,
 }
 
 std::string Translator::to_upper(std::string_view utf8) const {
+#if defined(GIRAFFA_HAS_BOOST_LOCALE)
   return boost::locale::to_upper(std::string(utf8), m_StdLocale);
+#else
+  return unicode_to_upper(utf8);
+#endif
 }
 
 std::string Translator::to_lower(std::string_view utf8) const {
+#if defined(GIRAFFA_HAS_BOOST_LOCALE)
   return boost::locale::to_lower(std::string(utf8), m_StdLocale);
+#else
+  return unicode_to_lower(utf8);
+#endif
 }
 
 std::string Translator::to_title(std::string_view utf8) const {
+#if defined(GIRAFFA_HAS_BOOST_LOCALE)
   return boost::locale::to_title(std::string(utf8), m_StdLocale);
+#else
+  return unicode_to_title(utf8);
+#endif
 }
 
 } // namespace giraffa::i18n

@@ -2,6 +2,8 @@ giraffa_add_module(raster
     SOURCES
         src/display_list.cxx
         src/nanovg_canvas.cxx
+        src/software_canvas.cxx
+        src/frame_damage.cxx
         src/font_engine.cxx
         src/resource_store.cxx
         src/image_decoder.cxx

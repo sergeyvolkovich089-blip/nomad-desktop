@@ -3,6 +3,7 @@
 #include <giraffa/apps/launcher.hxx>
 #include <giraffa/backend/libinput_source.hxx>
 #include <giraffa/backend/platform_backend.hxx>
+#include <giraffa/backend/snapshot_backend.hxx>
 #include <giraffa/config/session_config.hxx>
 #include <giraffa/config/settings_registry.hxx>
 #include <giraffa/config/theme_pack.hxx>
@@ -29,6 +30,10 @@
 
 #if defined(GIRAFFA_HAS_WAYLAND_VULKAN)
 #include <giraffa/backend/wayland_vulkan_backend.hxx>
+#endif
+
+#if defined(__nomad__)
+#include <giraffa/backend/nomad_backend.hxx>
 #endif
 
 #if defined(GIRAFFA_HAS_POSIX_IPC)
@@ -164,6 +169,7 @@ int main(int argc, char **argv) {
   std::string wallpaper_override;
   std::string socket_path = "/tmp/giraffa-display.sock";
   std::string open_project_path;
+  std::string snapshot_path; // draw without a display, keep the last frame
 
   if (const char *env_cfg = std::getenv("GIRAFFA_CONFIG");
       env_cfg != nullptr && env_cfg[0] != '\0') {
@@ -192,6 +198,8 @@ int main(int argc, char **argv) {
       socket_path = argv[++i];
     } else if (arg == "--frames" && i + 1 < argc) {
       max_frames = std::atoi(argv[++i]);
+    } else if (arg == "--snapshot" && i + 1 < argc) {
+      snapshot_path = argv[++i];
     } else if (arg == "--open-project" && i + 1 < argc) {
       open_project_path = argv[++i];
     }
@@ -543,10 +551,24 @@ int main(int argc, char **argv) {
     std::cout << "[WM] Keyboard layouts: " << names << "\n";
   }
 
-  // 2) Optional nested Wayland + Vulkan backend
+  // 2) The screen: srv-display on Nomad, else a nested Wayland + Vulkan window
   std::unique_ptr<backend::IPlatformBackend> display_backend;
-  if (!headless) {
-#if defined(GIRAFFA_HAS_WAYLAND_VULKAN)
+  if (!snapshot_path.empty()) {
+    display_backend = std::make_unique<backend::SnapshotBackend>(snapshot_path);
+    if (!display_backend->initialize(session.viewport_width(), session.viewport_height(), "")) {
+      std::cerr << "[WM] Nothing to draw on for --snapshot\n";
+      return 1;
+    }
+  } else if (!headless) {
+#if defined(__nomad__)
+    display_backend = std::make_unique<backend::NomadBackend>();
+    if (!display_backend->initialize(session.viewport_width(), session.viewport_height(), "")) {
+      std::cerr << "[WM] No screen from srv-display\n";
+      return 1;
+    }
+    display_backend->set_keymap_service(keymap_service);
+    (void)session.set_viewport(display_backend->width(), display_backend->height());
+#elif defined(GIRAFFA_HAS_WAYLAND_VULKAN)
     auto wl_vk = std::make_unique<backend::WaylandVulkanBackend>();
     if (wl_vk->initialize(
             session.viewport_width(), session.viewport_height(),
@@ -1242,8 +1264,9 @@ int main(int argc, char **argv) {
 #endif
 
   std::thread ipc_thread;
+  std::unique_ptr<ipc::ITransportServer> ipc_server; // none: no apps can come
 #if defined(GIRAFFA_HAS_POSIX_IPC)
-  auto ipc_server = ipc::posix::create_unix_server(socket_path);
+  ipc_server = ipc::posix::create_unix_server(socket_path);
   // Another session listens there already: take the next free name. Apps get
   // it from their environment.
   for (int n = 1; !ipc_server && n < 10; ++n) {
@@ -1259,9 +1282,16 @@ int main(int argc, char **argv) {
   if (ipc_server) {
     std::cout << "[WM] Listening for Giraffa libdisplay clients on "
               << socket_path << "\n";
+  }
+#endif
+  // The thread carries the shell's own clicks and drops too, so it runs
+  // without a server as well.
+  {
     ipc_thread = std::thread([&]() {
       while (!stop_ipc.load(std::memory_order_relaxed)) {
-        if (auto ch = ipc_server->accept(5)) {
+        if (!ipc_server) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } else if (auto ch = ipc_server->accept(5)) {
           std::lock_guard lock(state_mutex);
           const auto cid = next_client_id++;
           auto sess = std::make_unique<ClientSession>();
@@ -1791,7 +1821,6 @@ int main(int argc, char **argv) {
       }
     });
   }
-#endif
 
   if (!open_project_path.empty()) {
     std::lock_guard lock(state_mutex);
@@ -1983,11 +2012,9 @@ int main(int argc, char **argv) {
     wl_thread.join();
   }
 #endif
-#if defined(GIRAFFA_HAS_POSIX_IPC)
   if (ipc_server) {
     ipc_server->close();
   }
-#endif
   shell.detach();
   wm_thread.stop();
   if (display_backend) {

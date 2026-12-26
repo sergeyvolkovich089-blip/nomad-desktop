@@ -2,11 +2,18 @@ find_package(PkgConfig QUIET)
 
 set(BACKEND_SOURCES
     src/libinput_source.cxx
+    src/software_renderer.cxx
+    src/snapshot_backend.cxx
 )
 set(BACKEND_DEPENDS
     Giraffa::input
     Giraffa::raster
+    lunasvg::lunasvg
 )
+if(NOMAD)  # экран srv-display, клавиатуры и мыши srv-input
+    list(APPEND BACKEND_SOURCES src/nomad_backend.cxx)
+    list(APPEND BACKEND_DEPENDS "${NOMAD_SDK}/lib/libnomad.a")
+endif()
 
 # ---------------------------------------------------------------------------
 # Optional native libinput + libudev support

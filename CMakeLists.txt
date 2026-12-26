@@ -17,6 +17,13 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GiraffaHelpers)
 
+# Регистр букв (to_upper и т. п.): Boost.Locale либо своя таблица Unicode.
+if(NOMAD)
+    option(GIRAFFA_USE_BOOST_LOCALE "Case conversion by Boost.Locale" OFF)
+else()
+    option(GIRAFFA_USE_BOOST_LOCALE "Case conversion by Boost.Locale" ON)
+endif()
+
 # Сторонние библиотеки
 add_subdirectory(extern)
 
@@ -32,7 +39,9 @@ endif()
 add_subdirectory(shared)
 add_subdirectory(toolkit)
 add_subdirectory(display)
-add_subdirectory(examples)
+if(NOT NOMAD)  # приложениям нужен транспорт до композитора, на Nomad его пока нет
+    add_subdirectory(examples)
+endif()
 
 option(GIRAFFA_BUILD_TESTS "Build GiraffaDesktop tests" ON)
 if(GIRAFFA_BUILD_TESTS)
