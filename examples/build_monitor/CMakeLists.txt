@@ -8,7 +8,7 @@ giraffa_add_module(giraffa_build
 )
 
 target_compile_definitions(giraffa_build PRIVATE
-    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
+    GIRAFFA_PROJECT_ROOT="${GIRAFFA_RUNTIME_ROOT}"
 )
 
 giraffa_add_app_manifest(giraffa_build

@@ -1,3 +1,12 @@
+giraffa_add_module(packet_stream_test EXECUTABLE
+    SOURCES
+        packet_stream_test.cxx
+    DEPENDS
+        Giraffa::ipc
+)
+
+add_test(NAME packet_stream_test COMMAND packet_stream_test)
+
 giraffa_add_module(protocol_ipc_test EXECUTABLE
     SOURCES
         protocol_ipc_test.cxx

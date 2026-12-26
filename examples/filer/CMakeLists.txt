@@ -12,8 +12,8 @@ giraffa_add_module(giraffa_filer
 )
 
 target_compile_definitions(giraffa_filer PRIVATE
-    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
-    GIRAFFA_DEFAULT_APPS_DIR="${GIRAFFA_APPS_DIR}"
+    GIRAFFA_PROJECT_ROOT="${GIRAFFA_RUNTIME_ROOT}"
+    GIRAFFA_DEFAULT_APPS_DIR="${GIRAFFA_RUNTIME_APPS_DIR}"
 )
 
 giraffa_add_app_manifest(giraffa_filer

@@ -35,12 +35,27 @@ if(GIRAFFA_SANITIZE AND NOT MSVC)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+# Где программы ищут настройки, темы, шрифты и друг друга, когда работают.
+if(NOMAD)
+    set(GIRAFFA_RUNTIME_ROOT "/system/giraffa" CACHE STRING "Directory of the installed desktop")
+    set(GIRAFFA_RUNTIME_APPS_DIR "${GIRAFFA_RUNTIME_ROOT}/apps")
+    # nomad-clang links these by itself, so CMake has to be told of them.
+    foreach(_lib crt1.o libc.a libmalloc.a libc++.a)
+        list(APPEND GIRAFFA_RUNTIME_LIBS "${NOMAD_SDK}/lib/${_lib}")
+    endforeach()
+else()
+    set(GIRAFFA_RUNTIME_ROOT "${CMAKE_SOURCE_DIR}")
+    set(GIRAFFA_RUNTIME_APPS_DIR "${GIRAFFA_APPS_DIR}")
+endif()
+
 # Модули проекта
 add_subdirectory(shared)
 add_subdirectory(toolkit)
 add_subdirectory(display)
-if(NOT NOMAD)  # приложениям нужен транспорт до композитора, на Nomad его пока нет
-    add_subdirectory(examples)
+add_subdirectory(examples)
+
+if(NOMAD)
+    include(cmake/GiraffaToolkit.cmake)
 endif()
 
 option(GIRAFFA_BUILD_TESTS "Build GiraffaDesktop tests" ON)

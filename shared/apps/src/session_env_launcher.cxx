@@ -26,6 +26,7 @@ public:
   }
 
   std::vector<ProcessId> reap_exited() override { return m_Inner->reap_exited(); }
+  std::vector<std::string> take_failed() override { return m_Inner->take_failed(); }
 
 private:
   std::unique_ptr<IAppLauncher> m_Inner;

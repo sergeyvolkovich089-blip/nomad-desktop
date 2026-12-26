@@ -36,10 +36,18 @@ public:
   /// Collects exited children (no zombies in a long-running session).
   /// Returns their ids. Never blocks.
   virtual std::vector<ProcessId> reap_exited() { return {}; }
+
+  /// The app_ids of launches that failed after launch() had answered: a
+  /// launcher that starts programs aside learns of it later. Never blocks.
+  virtual std::vector<std::string> take_failed() { return {}; }
 };
 
 /// posix_spawnp-based launcher; nullptr on platforms without it.
 [[nodiscard]] std::unique_ptr<IAppLauncher> create_posix_launcher();
+
+/// How this system starts apps: srv-exec on Nomad, the POSIX launcher
+/// elsewhere. nullptr: apps cannot be started here.
+[[nodiscard]] std::unique_ptr<IAppLauncher> create_session_launcher();
 
 /// Wraps `inner` so every launched app also gets `env` (e.g. the session's
 /// WAYLAND_DISPLAY). A variable the request sets itself wins. The session

@@ -4,8 +4,8 @@
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/objects/presentations.hxx>
 
-#if defined(GIRAFFA_HAS_POSIX_IPC)
-#include <giraffa/ipc/posix_transport.hxx>
+#if defined(GIRAFFA_HAS_SESSION_IPC)
+#include <giraffa/ipc/session_transport.hxx>
 #endif
 
 #include <charconv>
@@ -201,18 +201,18 @@ int main(int argc, char **argv) {
     }
   }
 
-#if !defined(GIRAFFA_HAS_POSIX_IPC)
-  std::cerr << "[demo_editor] Built without POSIX IPC support.\n";
+#if !defined(GIRAFFA_HAS_SESSION_IPC)
+  std::cerr << "[demo_editor] Built without IPC support.\n";
   return 1;
 #else
-  auto channel = ipc::posix::connect_unix_socket(socket_path);
+  auto channel = ipc::connect_session(socket_path);
   if (!channel) {
     std::cerr << "[demo_editor] Failed to connect to compositor at "
               << socket_path << "\n";
     return 1;
   }
 
-  auto shm = ipc::posix::create_posix_shm_allocator();
+  auto shm = ipc::create_session_shm_allocator();
   display::Connection conn(std::move(channel), shm);
 
   auto welcome = conn.handshake("giraffa-demo-editor");

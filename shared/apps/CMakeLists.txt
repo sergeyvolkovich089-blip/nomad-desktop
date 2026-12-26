@@ -10,12 +10,20 @@ if(GIRAFFA_ENABLE_POSIX_IPC)
     list(APPEND APPS_SOURCES src/posix_launcher.cxx)
 endif()
 
+set(APPS_DEPENDS
+    Giraffa::config
+    Giraffa::vfs
+)
+if(NOMAD)
+    list(APPEND APPS_SOURCES src/nomad_launcher.cxx)
+    list(APPEND APPS_DEPENDS "${NOMAD_SDK}/lib/libnomad.a")
+endif()
+
 giraffa_add_module(apps
     SOURCES
         ${APPS_SOURCES}
     DEPENDS
-        Giraffa::config
-        Giraffa::vfs
+        ${APPS_DEPENDS}
 )
 
 if(GIRAFFA_ENABLE_POSIX_IPC)

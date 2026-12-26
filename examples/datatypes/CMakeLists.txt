@@ -1,3 +1,6 @@
+if(NOMAD)  # разборщики форматов — плагины, а программы здесь статические
+    return()
+endif()
 add_library(ppm_datatype MODULE ppm_datatype.c)
 target_include_directories(ppm_datatype PRIVATE
     "${CMAKE_SOURCE_DIR}/shared/objects/include"

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -41,6 +42,8 @@ public:
     return static_cast<apps::ProcessId>(requests.size());
   }
   std::vector<apps::LaunchRequest> requests;
+  std::vector<std::string> failed;
+  std::vector<std::string> take_failed() override { return std::exchange(failed, {}); }
 };
 
 void test_manifest_parse_and_registry() {
@@ -258,6 +261,8 @@ void test_session_env_launcher() {
   };
   CHECK(value("WAYLAND_DISPLAY") == "wayland-7");
   CHECK(value("GIRAFFA_DISPLAY") == "/from-request"); // request wins
+  raw->failed = {"x"}; // a late failure comes through the wrapper, once
+  CHECK(l->take_failed() == std::vector<std::string>{"x"} && l->take_failed().empty());
   CHECK(apps::with_session_env(nullptr, {}) == nullptr);
   std::cout << "   [PASS] env added per launch, request overrides\n";
 }

@@ -7,6 +7,9 @@ namespace giraffa::apps {
 #if !defined(GIRAFFA_HAS_POSIX_LAUNCHER)
 std::unique_ptr<IAppLauncher> create_posix_launcher() { return nullptr; }
 #endif
+#if !defined(__nomad__) // nomad_launcher.cxx
+std::unique_ptr<IAppLauncher> create_session_launcher() { return create_posix_launcher(); }
+#endif
 
 ProjectOpenPlan plan_project_open(const vfs::ProjectSnapshot &snap,
                                   const AppRegistry &registry,

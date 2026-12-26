@@ -36,8 +36,8 @@
 #include <giraffa/backend/nomad_backend.hxx>
 #endif
 
-#if defined(GIRAFFA_HAS_POSIX_IPC)
-#include <giraffa/ipc/posix_transport.hxx>
+#if defined(GIRAFFA_HAS_SESSION_IPC)
+#include <giraffa/ipc/session_transport.hxx>
 #endif
 
 #if defined(GIRAFFA_HAS_WAYLAND_SERVER)
@@ -354,7 +354,10 @@ int main(int argc, char **argv) {
   std::vector<std::pair<std::string, std::string>> app_env{
       {"GIRAFFA_STATE_DIR", std::filesystem::absolute(state_dir).string()},
       {"GIRAFFA_CONFIG", std::filesystem::absolute(resolved_cfg_path).string()}};
-  auto app_launcher = apps::create_posix_launcher();
+#if defined(__nomad__)
+  app_env.emplace_back("HOME", "/home/giraffa"); // this program is born without variables
+#endif
+  auto app_launcher = apps::create_session_launcher();
 
   auto save_dock_pins = [&](const std::vector<raster::ShellAppLauncher> &pins) {
     config::ConfigDocument doc;
@@ -646,8 +649,8 @@ int main(int argc, char **argv) {
   shell.publish(session.build_shell_model());
 
   // 4) Launch WindowManagerThread
-#if defined(GIRAFFA_HAS_POSIX_IPC)
-  auto shm_alloc = ipc::posix::create_posix_shm_allocator();
+#if defined(GIRAFFA_HAS_SESSION_IPC)
+  auto shm_alloc = ipc::create_session_shm_allocator();
 #else
   auto shm_alloc = ipc::create_in_memory_shm_allocator();
 #endif
@@ -1265,13 +1268,13 @@ int main(int argc, char **argv) {
 
   std::thread ipc_thread;
   std::unique_ptr<ipc::ITransportServer> ipc_server; // none: no apps can come
-#if defined(GIRAFFA_HAS_POSIX_IPC)
-  ipc_server = ipc::posix::create_unix_server(socket_path);
+#if defined(GIRAFFA_HAS_SESSION_IPC)
+  ipc_server = ipc::listen_session(socket_path);
   // Another session listens there already: take the next free name. Apps get
   // it from their environment.
   for (int n = 1; !ipc_server && n < 10; ++n) {
     const std::string next = socket_path + "-" + std::to_string(n);
-    if ((ipc_server = ipc::posix::create_unix_server(next))) {
+    if ((ipc_server = ipc::listen_session(next))) {
       socket_path = next;
     }
   }
@@ -1950,7 +1953,12 @@ int main(int argc, char **argv) {
 #endif
     if (app_launcher) {
       const auto exited = app_launcher->reap_exited();
+      const auto failed = app_launcher->take_failed();
       std::lock_guard lock(state_mutex);
+      for (const auto &app_id : failed) {
+        session.set_status("Failed to launch " + app_id);
+        session.cancel_pending_widget_launch(app_id);
+      }
       if (!pickers.empty()) {
         for (auto &p : pickers) {
           if (std::find(exited.begin(), exited.end(), p.pid) != exited.end()) {
