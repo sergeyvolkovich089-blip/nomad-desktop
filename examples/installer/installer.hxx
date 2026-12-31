@@ -12,7 +12,7 @@
 
 namespace giraffa::installer {
 
-/// Where the engine's calls go (user-servers/native/libinstall): to the file
+/// Where the engine's calls go (lib/libinstall): to the file
 /// server, or off Nomad to disks in memory. Both run on the installer's thread.
 struct System {
   std::function<bool(nm_install_io &)> open; ///< false: this is no installer's system

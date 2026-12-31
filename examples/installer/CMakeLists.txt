@@ -1,6 +1,6 @@
-# The engine is Nomad's own (user-servers/native/libinstall). Off Nomad it
+# The engine is Nomad's own (lib/libinstall). Off Nomad it
 # works on disks in memory, for a look at the pages and for the test.
-set(LIBINSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../user-servers/native/libinstall")
+set(LIBINSTALL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../lib/libinstall")
 add_library(nomad_install STATIC "${LIBINSTALL_DIR}/src/install.c" "${LIBINSTALL_DIR}/src/places.c")
 target_include_directories(nomad_install PUBLIC "${LIBINSTALL_DIR}/include")
 set_target_properties(nomad_install PROPERTIES C_STANDARD 23)
